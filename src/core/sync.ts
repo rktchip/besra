@@ -1,0 +1,476 @@
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { openRepoStore, type BesraStore } from '../adapters/sqlite-store.js';
+import { tryExtractWithRustKernel } from '../adapters/rust-kernel.js';
+import { loadBesraConfig } from './config.js';
+import {
+  detectFileLang,
+  inferLayer,
+  isIgnoredRelPath,
+  normalizeRepoRoot,
+  walkRepoSourceFiles,
+  type SupportedLang,
+} from './paths.js';
+import { extractAiContractsFromTs } from '../extractors/ai-contract-extractor.js';
+import { extractJavaFile, extractKotlinFile } from '../extractors/android-extractor.js';
+import { extractAndroidManifestFile, extractGradleFile } from '../extractors/android-seams.js';
+import { findUnreasonedSuppressions } from '../cli/guard.js';
+import { extractCppFile } from '../extractors/cpp-extractor.js';
+import { extractCSharpFile } from '../extractors/csharp-extractor.js';
+import { extractDrizzleTablesFromTs } from '../extractors/entities/drizzle.js';
+import { extractPrismaFile } from '../extractors/entities/prisma.js';
+import { getCachedActiveProviders } from '../extractors/entities/registry.js';
+import { extractSqlFile } from '../extractors/entities/sql-ddl.js';
+import { extractGoFile } from '../extractors/go-extractor.js';
+import { extractDockerComposeFile, extractTerraformFile } from '../extractors/infra-seams.js';
+import { extractGraphQlFile, extractOpenApiFile } from '../extractors/manifest-extractor.js';
+import { extractMarkdownFile } from '../extractors/markdown-extractor.js';
+import { extractPhpFile } from '../extractors/php-extractor.js';
+import { countLines, extractInlineDocTags, sha1Hex, type ExtractedFileRecord, type ExtractedHygieneIssue } from '../extractors/protocol.js';
+import { extractPythonFile } from '../extractors/python-extractor.js';
+import { extractRustFile } from '../extractors/rust-extractor.js';
+import { extractSfcFile, extractTsFile, registerTsSourceHook } from '../extractors/ts-extractor.js';
+import { recomputeCommunities } from '../store/communities.js';
+
+export type LanguageFileExtractor = (
+  repoRoot: string,
+  relPath: string,
+  source: string,
+  stat: { mtimeMs: number; byteSize: number },
+  lang: SupportedLang,
+) => Promise<ExtractedFileRecord> | ExtractedFileRecord;
+
+const extraExtractors = new Map<SupportedLang, LanguageFileExtractor>();
+
+export function registerLanguageExtractor(langs: readonly SupportedLang[], fn: LanguageFileExtractor): void {
+  for (const lang of langs) {
+    extraExtractors.set(lang, fn);
+  }
+}
+
+// Wire built-in polyglot, entity, and AI contract extractors.
+registerTsSourceHook(extractAiContractsFromTs);
+registerTsSourceHook(extractDrizzleTablesFromTs);
+registerLanguageExtractor(['php'], extractPhpFile);
+registerLanguageExtractor(['kotlin'], extractKotlinFile);
+registerLanguageExtractor(['java'], extractJavaFile);
+registerLanguageExtractor(['sql'], extractSqlFile);
+registerLanguageExtractor(['prisma'], extractPrismaFile);
+registerLanguageExtractor(['python'], extractPythonFile);
+registerLanguageExtractor(['go'], extractGoFile);
+registerLanguageExtractor(['rust'], extractRustFile);
+registerLanguageExtractor(['csharp'], extractCSharpFile);
+registerLanguageExtractor(['c', 'cpp'], extractCppFile);
+registerLanguageExtractor(['markdown'], extractMarkdownFile);
+registerLanguageExtractor(['openapi'], extractOpenApiFile);
+registerLanguageExtractor(['graphql'], extractGraphQlFile);
+registerLanguageExtractor(['vue', 'svelte'], (root, rel, src, st, lang) =>
+  extractSfcFile(root, rel, src, st, lang === 'svelte' ? 'svelte' : 'vue'),
+);
+registerLanguageExtractor(['gradle'], extractGradleFile);
+registerLanguageExtractor(['manifest'], extractAndroidManifestFile);
+registerLanguageExtractor(['terraform'], extractTerraformFile);
+registerLanguageExtractor(['compose'], extractDockerComposeFile);
+
+function detectPolyglotSwallowedErrors(
+  lang: SupportedLang,
+  source: string,
+): ExtractedHygieneIssue[] {
+  const out: ExtractedHygieneIssue[] = [];
+  let re: RegExp | null = null;
+  if (lang === 'php' || lang === 'kotlin' || lang === 'java' || lang === 'csharp') {
+    re = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/g;
+  } else if (lang === 'go') {
+    re = /\bif\s+err\s*!=\s*nil\s*\{\s*\}/g;
+  } else if (lang === 'rust') {
+    re = /\bErr\s*\([^)]*\)\s*=>\s*\{\s*\}/g;
+  }
+  if (!re) return out;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(source)) !== null) {
+    if (/besra-ignore|allow-swallow/i.test(m[0])) continue;
+    out.push({
+      kind: 'swallowed_error',
+      line: countLines(source.slice(0, m.index)),
+      snippet: m[0].replace(/\s+/g, ' ').slice(0, 100),
+    });
+  }
+  return out;
+}
+
+export async function extractOneFileFromSource(
+  repoRoot: string,
+  relPath: string,
+  source: string,
+  meta: { mtimeMs: number; byteSize: number } = { mtimeMs: 0, byteSize: Buffer.byteLength(source, 'utf8') },
+  opts?: { fastKernel?: boolean; forceWasm?: boolean; env?: NodeJS.ProcessEnv },
+): Promise<ExtractedFileRecord | null> {
+  const lang = detectFileLang(relPath);
+  if (!lang) return null;
+  let record: ExtractedFileRecord;
+  if (lang === 'ts' || lang === 'js') {
+    record = extractTsFile(repoRoot, relPath, source, meta, lang);
+  } else {
+    const kernelRec = tryExtractWithRustKernel(repoRoot, relPath, source, meta, lang, {
+      fastKernel: opts?.fastKernel,
+      forceWasm: opts?.forceWasm,
+      env: opts?.env,
+    });
+    if (kernelRec) {
+      record = kernelRec;
+    } else {
+      const ext = extraExtractors.get(lang);
+      record = ext
+        ? await ext(repoRoot, relPath, source, meta, lang)
+        : makeStubRecord(repoRoot, relPath, meta, lang);
+    }
+  }
+  if (lang !== 'markdown' && lang !== 'openapi' && lang !== 'graphql' && lang !== 'manifest') {
+    const tags = extractInlineDocTags(source);
+    for (const tag of tags) {
+      record.edges.push({ toFqn: `doc:${tag.target}`, kind: 'documents', confidence: 'extracted', line: tag.line });
+    }
+    const extraHygiene: ExtractedHygieneIssue[] = [
+      ...detectPolyglotSwallowedErrors(lang, source),
+      ...findUnreasonedSuppressions(source).map((s) => ({
+        kind: 'unreasoned_suppression' as const,
+        line: s.line,
+        snippet: s.snippet,
+      })),
+    ];
+    if (extraHygiene.length > 0) {
+      record.hygieneIssues = [...(record.hygieneIssues ?? []), ...extraHygiene];
+    }
+  }
+  return record;
+}
+
+export interface SyncResult {
+  repoRoot: string;
+  indexed: number;
+  reparsed: number;
+  deleted: number;
+  skipped: boolean;
+  strategy: 'debounced' | 'cold' | 'git' | 'mtime' | 'touched';
+  durationMs: number;
+}
+
+const lastSyncByDb = new Map<string, { atMs: number; fileCount: number }>();
+
+function makeStubRecord(
+  relPath: string,
+  source: string,
+  stat: { mtimeMs: number; byteSize: number },
+  lang: SupportedLang,
+): ExtractedFileRecord {
+  return {
+    relPath,
+    lang,
+    mtimeMs: stat.mtimeMs,
+    byteSize: stat.byteSize,
+    contentHash: sha1Hex(source),
+    loc: countLines(source),
+    layer: inferLayer(relPath),
+    parseError: null,
+    symbols: [],
+    edges: [],
+    entities: [],
+    entityRelations: [],
+    loopIoSites: [],
+  };
+}
+
+async function extractOneFile(
+  repoRoot: string,
+  relPath: string,
+  opts?: { fastKernel?: boolean; forceWasm?: boolean; env?: NodeJS.ProcessEnv },
+): Promise<ExtractedFileRecord | null> {
+  const lang = detectFileLang(relPath);
+  if (!lang) return null;
+  const abs = path.join(repoRoot, relPath);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(abs);
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
+  const source = fs.readFileSync(abs, 'utf8');
+  const meta = { mtimeMs: Math.trunc(stat.mtimeMs), byteSize: stat.size };
+  return extractOneFileFromSource(repoRoot, relPath, source, meta, opts);
+}
+
+const gitStatusCache = new Map<string, { atMs: number; indexMtime: number; value: { head: string; dirtyPaths: string[] } | null }>();
+
+function getGitDirtyPaths(repoRoot: string, bypassCache = false): { head: string; dirtyPaths: string[] } | null {
+  try {
+    // Only use git fast-path when repoRoot IS a git working tree root.
+    const gitEntry = path.join(repoRoot, '.git');
+    if (!fs.existsSync(gitEntry)) {
+      return null;
+    }
+    let indexMtime = 0;
+    try {
+      const idxPath = path.join(gitEntry, 'index');
+      if (fs.existsSync(idxPath)) indexMtime = Math.trunc(fs.statSync(idxPath).mtimeMs);
+    } catch {
+      indexMtime = 0;
+    }
+    const cached = gitStatusCache.get(repoRoot);
+    if (!bypassCache && cached && cached.indexMtime === indexMtime && Date.now() - cached.atMs < 200) {
+      return cached.value;
+    }
+    const head = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const statusRaw = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain=v1', '-z'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const dirtyPaths: string[] = [];
+    const tokens = statusRaw.split('\0');
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const code = entry.slice(0, 2);
+      const filePart = entry.slice(3).replaceAll('\\', '/');
+      if (filePart) dirtyPaths.push(filePart);
+      if (code.includes('R') || code.includes('C')) {
+        const next = tokens[i + 1];
+        if (next) {
+          dirtyPaths.push(next.replaceAll('\\', '/'));
+          i++;
+        }
+      }
+    }
+    const value = { head, dirtyPaths };
+    gitStatusCache.set(repoRoot, { atMs: Date.now(), indexMtime, value });
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureRepoSynced(
+  rawRepoRoot: string,
+  opts?: { force?: boolean; store?: BesraStore; env?: NodeJS.ProcessEnv; fastKernel?: boolean; forceWasm?: boolean },
+): Promise<SyncResult> {
+  const t0 = performance.now();
+  const repoRoot = normalizeRepoRoot(rawRepoRoot);
+  const cfg = loadBesraConfig(repoRoot);
+  const useFastKernel = opts?.fastKernel ?? cfg.fastKernel;
+  const store = opts?.store ?? openRepoStore(repoRoot, { env: opts?.env });
+  const prevSync = lastSyncByDb.get(store.dbPath);
+  const indexedCount = store.getFileCount();
+
+  // Only debounce large repos (> 500 files) so small/medium repos reflect immediate uncommitted edits.
+  if (
+    !opts?.force &&
+    prevSync &&
+    prevSync.fileCount > 500 &&
+    indexedCount > 0 &&
+    Date.now() - prevSync.atMs < 1500
+  ) {
+    return {
+      repoRoot,
+      indexed: indexedCount,
+      reparsed: 0,
+      deleted: 0,
+      skipped: true,
+      strategy: 'debounced',
+      durationMs: Math.round((performance.now() - t0) * 10) / 10,
+    };
+  }
+
+  const storedStats = store.getAllFileStats();
+  const toReparse: string[] = [];
+  const toDelete: string[] = [];
+  let strategy: SyncResult['strategy'] = 'mtime';
+  let gitHeadToSave: string | null = null;
+  let allWalkedFiles: string[] | null = null;
+
+  if (storedStats.size === 0) {
+    strategy = 'cold';
+    allWalkedFiles = walkRepoSourceFiles(repoRoot, cfg.ignore);
+    toReparse.push(...allWalkedFiles);
+  } else {
+    const gitState = getGitDirtyPaths(repoRoot, Boolean(opts?.force));
+    const savedHead = store.getMeta('git_head');
+    if (gitState && savedHead === gitState.head) {
+      strategy = 'git';
+      gitHeadToSave = gitState.head;
+      const seen = new Set<string>();
+      for (const rel of gitState.dirtyPaths) {
+        if (seen.has(rel) || isIgnoredRelPath(rel, cfg.ignore)) continue;
+        if (!detectFileLang(rel)) continue;
+        seen.add(rel);
+        const abs = path.join(repoRoot, rel);
+        if (!fs.existsSync(abs)) {
+          if (storedStats.has(rel)) toDelete.push(rel);
+          continue;
+        }
+        const st = fs.statSync(abs);
+        const prev = storedStats.get(rel);
+        if (!prev || Math.trunc(st.mtimeMs) !== prev.mtimeMs || st.size !== prev.byteSize) {
+          toReparse.push(rel);
+        }
+      }
+    } else {
+      strategy = 'mtime';
+      if (gitState) gitHeadToSave = gitState.head;
+      const diskFiles = walkRepoSourceFiles(repoRoot, cfg.ignore);
+      allWalkedFiles = diskFiles;
+      const diskSet = new Set(diskFiles);
+      for (const rel of diskFiles) {
+        const abs = path.join(repoRoot, rel);
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(abs);
+        } catch {
+          continue;
+        }
+        const prev = storedStats.get(rel);
+        if (!prev || Math.trunc(st.mtimeMs) !== prev.mtimeMs || st.size !== prev.byteSize) {
+          toReparse.push(rel);
+        }
+      }
+      for (const existingRel of storedStats.keys()) {
+        // Keep provider-synthesized records (e.g., pb_data/data.db, pb_schema.json, pb_hooks/*.pb.js) managed by provider.extractRepo.
+        if (existingRel.startsWith('pb_data/') || existingRel === 'pb_schema.json' || existingRel.startsWith('pb_migrations/') || existingRel.startsWith('pb_hooks/')) {
+          continue;
+        }
+        if (!diskSet.has(existingRel)) {
+          toDelete.push(existingRel);
+        }
+      }
+    }
+  }
+
+  const records: ExtractedFileRecord[] = [];
+  for (const rel of toReparse) {
+    const rec = await extractOneFile(repoRoot, rel, {
+      fastKernel: useFastKernel,
+      forceWasm: opts?.forceWasm,
+      env: opts?.env,
+    });
+    if (rec) {
+      const prev = storedStats.get(rel);
+      if (prev && prev.contentHash === rec.contentHash && prev.mtimeMs === rec.mtimeMs && prev.byteSize === rec.byteSize) {
+        continue;
+      }
+      records.push(rec);
+    }
+  }
+
+  // Run repo-level EntityProviders (e.g., PocketBase 3-tier schema + hooks) ONLY when detected (cached in SQLite meta).
+  const knownFiles = allWalkedFiles ?? [...storedStats.keys()];
+  if (strategy === 'cold' || records.length > 0 || toDelete.length > 0) {
+    store.setMeta('active_providers_json', '');
+  }
+  const activeProviders = getCachedActiveProviders(store, repoRoot, knownFiles);
+  for (const provider of activeProviders) {
+    if (!provider.extractRepo) continue;
+    const providerRecords = await provider.extractRepo(repoRoot, storedStats);
+    for (const rec of providerRecords) {
+      records.push(rec);
+    }
+  }
+
+  if (toDelete.length > 0) {
+    store.deleteFiles(toDelete);
+  }
+  let upsertedIds: number[] = [];
+  if (records.length > 0) {
+    upsertedIds = store.upsertFiles(records);
+  }
+  if (records.length > 0 || toDelete.length > 0) {
+    store.resolveCrossFileLinks(strategy === 'cold' ? undefined : upsertedIds);
+    if (!(strategy !== 'cold' && records.length + toDelete.length <= 5 && indexedCount > 2500)) {
+      recomputeCommunities(store);
+    }
+    gitStatusCache.delete(repoRoot);
+  }
+  if (gitHeadToSave) {
+    store.setMeta('git_head', gitHeadToSave);
+  }
+
+  const finalCount = store.getFileCount();
+  lastSyncByDb.set(store.dbPath, { atMs: Date.now(), fileCount: finalCount });
+
+  return {
+    repoRoot,
+    indexed: finalCount,
+    reparsed: records.length,
+    deleted: toDelete.length,
+    skipped: false,
+    strategy,
+    durationMs: Math.round((performance.now() - t0) * 10) / 10,
+  };
+}
+
+export async function syncTouchedFiles(
+  rawRepoRoot: string,
+  relPaths: readonly string[],
+  opts?: { store?: BesraStore; env?: NodeJS.ProcessEnv; forceWasm?: boolean },
+): Promise<SyncResult> {
+  const t0 = performance.now();
+  const repoRoot = normalizeRepoRoot(rawRepoRoot);
+  const cfg = loadBesraConfig(repoRoot);
+  const store = opts?.store ?? openRepoStore(repoRoot, { env: opts?.env });
+
+  const unique = [...new Set(relPaths.map((p) => p.replaceAll('\\', '/')))].filter(
+    (rel) => !isIgnoredRelPath(rel, cfg.ignore) && detectFileLang(rel) !== null,
+  );
+  const toDelete: string[] = [];
+  const records: ExtractedFileRecord[] = [];
+
+  for (const rel of unique) {
+    const abs = path.join(repoRoot, rel);
+    if (!fs.existsSync(abs)) {
+      toDelete.push(rel);
+      continue;
+    }
+    const rec = await extractOneFile(repoRoot, rel, {
+      fastKernel: false,
+      forceWasm: opts?.forceWasm ?? true,
+      env: opts?.env,
+    });
+    if (rec) records.push(rec);
+  }
+
+  if (toDelete.length > 0) store.deleteFiles(toDelete);
+  const upsertedIds = records.length > 0 ? store.upsertFiles(records) : [];
+  if (records.length > 0 || toDelete.length > 0) {
+    store.resolveCrossFileLinks(upsertedIds.length > 0 ? upsertedIds : undefined);
+    store.setMeta('active_providers_json', '');
+    if (store.getFileCount() <= 2500) {
+      recomputeCommunities(store);
+    }
+  }
+
+  const finalCount = store.getFileCount();
+  gitStatusCache.delete(repoRoot);
+  lastSyncByDb.set(store.dbPath, { atMs: Date.now(), fileCount: finalCount });
+
+  return {
+    repoRoot,
+    indexed: finalCount,
+    reparsed: records.length,
+    deleted: toDelete.length,
+    skipped: false,
+    strategy: 'touched',
+    durationMs: Math.round((performance.now() - t0) * 10) / 10,
+  };
+}
+
+export function invalidateSyncCache(dbPath?: string): void {
+  if (dbPath) lastSyncByDb.delete(dbPath);
+  else lastSyncByDb.clear();
+}

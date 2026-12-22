@@ -1,0 +1,150 @@
+import { runChecks, type CheckCommandSpec, type RunChecksInput } from '../adapters/agy-fast.js';
+import { openRepoStore } from '../adapters/sqlite-store.js';
+import { detectGitChangedFiles, runArchCheck } from '../checks/engine.js';
+import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
+import type { BesraProfile } from '../core/config.js';
+import { normalizeRepoRoot } from '../core/paths.js';
+import { ensureRepoSynced } from '../core/sync.js';
+import { extractRuntimeManifest } from '../extractors/manifest-extractor.js';
+import { queryLinkedTests } from '../store/queries.js';
+import { condenseCheckOutput } from './check-condenser.js';
+
+export const DEFAULT_SOFT_TIMEOUT_SEC = 45;
+
+export interface BesraCheckCommandSpec extends CheckCommandSpec {
+  raw?: boolean;
+}
+
+export interface BesraRunChecksInput extends Partial<Omit<RunChecksInput, 'commands'>> {
+  commands?: BesraCheckCommandSpec[];
+  affectedTests?: boolean;
+  raw?: boolean;
+  archCheck?: boolean | { scope?: 'changed' | 'all' };
+  profile?: BesraProfile;
+}
+
+function buildAffectedTestCommands(
+  repoRoot: string,
+  env?: NodeJS.ProcessEnv,
+): CheckCommandSpec[] {
+  const dirty = detectGitChangedFiles(repoRoot);
+  if (dirty.length === 0) return [];
+  const store = openRepoStore(repoRoot, { env });
+  const rows = store.db
+    .prepare(`SELECT id, rel_path FROM files WHERE rel_path IN (${dirty.map(() => '?').join(',')})`)
+    .all(...dirty) as Array<{ id: number; rel_path: string }>;
+  const fileIds = rows.map((r) => Number(r.id));
+  const rawLinked = queryLinkedTests(store, fileIds, dirty, [], [], 6);
+  const testFiles = rawLinked
+    .map((l) => /^-\s+(\S+)/.exec(l)?.[1] ?? '')
+    .filter((f) => f && !f.startsWith('Run:'));
+  const unique = [...new Set(testFiles)];
+  const cmds: CheckCommandSpec[] = [];
+  const jsTests = unique.filter((f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f));
+  const pyTests = unique.filter((f) => /(?:^|\/)test_[^/]+\.py$|_test\.py$/.test(f));
+  const goTests = unique.filter((f) => /_test\.go$/.test(f));
+  if (jsTests.length > 0) {
+    cmds.push({ name: 'affected-node-tests', command: `node --no-warnings=ExperimentalWarning --test ${jsTests.map((f) => `"${f}"`).join(' ')}` });
+  }
+  if (pyTests.length > 0) {
+    cmds.push({ name: 'affected-pytest', command: `pytest ${pyTests.map((f) => `"${f}"`).join(' ')}` });
+  }
+  if (goTests.length > 0) {
+    const pkgs = [...new Set(goTests.map((f) => `./${f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.'}`))];
+    cmds.push({ name: 'affected-go-tests', command: `go test ${pkgs.join(' ')}` });
+  }
+  if (cmds.length === 0) {
+    const manifest = extractRuntimeManifest(repoRoot);
+    if (manifest.scripts.test) cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
+  }
+  return cmds;
+}
+
+export async function runBasicArchCheck(
+  repoRoot: string,
+  scope: 'changed' | 'all',
+  env?: NodeJS.ProcessEnv,
+  fastKernel?: boolean,
+  profile?: BesraProfile,
+): Promise<{ ok: boolean; text: string; findingCount: number }> {
+  const report = await runArchCheck(repoRoot, { scope, env, fastKernel, profile });
+  return {
+    ok: report.ok,
+    text: report.formatted,
+    findingCount: report.findings.length,
+  };
+}
+
+export async function runChecksTool(
+  input: BesraRunChecksInput,
+  opts?: { defaultCwd?: string; env?: NodeJS.ProcessEnv; fastKernel?: boolean; profile?: BesraProfile },
+): Promise<{ text: string; isError: boolean }> {
+  const cwd = normalizeRepoRoot(input.cwd ?? opts?.defaultCwd ?? process.cwd());
+  const parts: string[] = [];
+  let isError = false;
+
+  let effectiveCommands: BesraCheckCommandSpec[] = Array.isArray(input.commands) ? [...input.commands] : [];
+  if (effectiveCommands.length === 0 && input.affectedTests) {
+    await ensureRepoSynced(cwd, { env: opts?.env, fastKernel: opts?.fastKernel });
+    effectiveCommands = buildAffectedTestCommands(cwd, opts?.env);
+    if (effectiveCommands.length === 0) {
+      parts.push('[affectedTests] no linked tests detected for current changed files.');
+    }
+  }
+
+  const hasCommands = effectiveCommands.length > 0;
+  if (hasCommands) {
+    const anyRaw =
+      Boolean(input.raw) ||
+      effectiveCommands.some((c) => Boolean(c.raw));
+    const effectiveTimeout =
+      typeof input.timeoutSec === 'number' && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
+        ? Math.trunc(input.timeoutSec)
+        : DEFAULT_SOFT_TIMEOUT_SEC;
+    const strippedCommands: CheckCommandSpec[] = effectiveCommands.map(({ raw: _raw, ...rest }) => rest);
+    const res = await runChecks({
+      cwd,
+      commands: strippedCommands,
+      concurrency: input.concurrency,
+      timeoutSec: effectiveTimeout,
+      outputMode: input.outputMode ?? (anyRaw ? 'full' : 'compact'),
+      maxChars: input.maxChars,
+      failFast: input.failFast,
+    });
+    const isTimeout = /\[TIMEOUT\b|timed out/i.test(res.text);
+    const hasFailure =
+      res.isError ||
+      isTimeout ||
+      /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(res.text);
+    if (hasFailure && !anyRaw) {
+      const condensed = condenseCheckOutput(res.text);
+      const timeoutNote = isTimeout
+        ? `\n[soft timeout ${effectiveTimeout}s reached — partial condensed output; narrow command or pass timeoutSec]`
+        : '';
+      const header =
+        condensed.reductionPct > 0
+          ? `${condensed.text}${timeoutNote}\n[condensed ${condensed.origBytes}B -> ${condensed.condensedBytes}B (-${condensed.reductionPct}%); pass raw: true for full output]`
+          : `${condensed.text}${timeoutNote}`;
+      parts.push(header);
+    } else {
+      parts.push(res.text);
+    }
+    if (hasFailure) isError = true;
+  }
+
+  const runArch = Boolean(input.archCheck) || !hasCommands;
+  if (runArch) {
+    const scope =
+      typeof input.archCheck === 'object' && input.archCheck?.scope === 'all' ? 'all' : 'changed';
+    const check = await runBasicArchCheck(cwd, scope, opts?.env, opts?.fastKernel, input.profile ?? opts?.profile);
+    parts.push(check.text);
+    if (!check.ok && !hasCommands) {
+      isError = false;
+    }
+  }
+
+  return {
+    text: enforceByteBudget(parts.join('\n\n'), TOOL_HARD_MAX_BYTES),
+    isError,
+  };
+}

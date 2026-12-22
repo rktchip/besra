@@ -1,0 +1,38 @@
+[
+  {
+    "id": "pb_customers_001",
+    "name": "customers",
+    "type": "base",
+    "system": false,
+    "listRule": "@request.auth.id != ''",
+    "viewRule": null,
+    "createRule": "@request.auth.id != ''",
+    "updateRule": "@request.auth.id != ''",
+    "deleteRule": null,
+    "fields": [
+      { "name": "id", "type": "text", "required": true },
+      { "name": "company_name", "type": "text", "required": true },
+      { "name": "email", "type": "email", "required": true },
+      { "name": "tier", "type": "select", "required": true, "values": ["standard", "enterprise"] }
+    ]
+  },
+  {
+    "id": "pb_deals_001",
+    "name": "deals",
+    "type": "base",
+    "system": false,
+    "listRule": "@request.auth.id != ''",
+    "viewRule": "@request.auth.id != ''",
+    "createRule": "@request.auth.id != ''",
+    "updateRule": "@request.auth.id != ''",
+    "deleteRule": null,
+    "fields": [
+      { "name": "id", "type": "text", "required": true },
+      { "name": "customer_id", "type": "relation", "required": true, "collectionId": "pb_customers_001", "maxSelect": 1 },
+      { "name": "title", "type": "text", "required": true },
+      { "name": "amount_cents", "type": "number", "required": true },
+      { "name": "stage", "type": "select", "required": true, "values": ["lead", "qualified", "proposal", "negotiation", "won", "lost"] },
+      { "name": "owner_email", "type": "email", "required": true }
+    ]
+  }
+]

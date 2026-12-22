@@ -1,0 +1,13 @@
+{
+  "name": "besra/mini-crm-fixture",
+  "description": "Polyglot mini-CRM PHP fixture for Besra acceptance gates",
+  "type": "project",
+  "autoload": {
+    "psr-4": {
+      "MiniCrm\\": "src/"
+    }
+  },
+  "require": {
+    "php": ">=8.2"
+  }
+}

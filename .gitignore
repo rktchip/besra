@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.besra/*
+!.besra/decisions.md
+*.db
+!fixtures/pb-crm/pb_data/data.db
+*.db-wal
+*.db-shm
+*.tsbuildinfo
+coverage/
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.log
+npm-debug.log*

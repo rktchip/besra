@@ -1,0 +1,550 @@
+/**
+ * Adapted from vendor/spannercg-local-win/src/db/sqlite-adapter.ts
+ * MIT License — Copyright (c) 2026 Google LLC; Copyright (c) 2026 Colby Mchenry
+ *
+ * Besra metadata-only SQLite store backed by Node's built-in `node:sqlite`.
+ * Raw source code storage (`storeSource`) is permanently disabled.
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { getRepoDbPath, normalizeRepoRoot } from '../core/paths.js';
+import type { ExtractedFileRecord } from '../extractors/protocol.js';
+
+export interface StoredFileStat {
+  id: number;
+  relPath: string;
+  lang: string;
+  mtimeMs: number;
+  byteSize: number;
+  contentHash: string;
+}
+
+export class BesraStore {
+  public readonly db: DatabaseSync;
+  public readonly dbPath: string;
+  public readonly repoRoot: string;
+  private txDepth = 0;
+  private readonly stmtCache = new Map<string, StatementSync>();
+
+  constructor(repoRoot: string, dbPath: string, opts?: { readOnly?: boolean }) {
+    this.repoRoot = normalizeRepoRoot(repoRoot);
+    this.dbPath = dbPath;
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = opts?.readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+    if (!opts?.readOnly) {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
+      this.db.exec('PRAGMA foreign_keys = ON;');
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      this.applySchema();
+    } else {
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+    }
+  }
+
+  private applySchema(): void {
+    const schemaPath = path.resolve(import.meta.dirname, '..', 'store', 'schema.sql');
+    const sql = fs.readFileSync(schemaPath, 'utf8');
+    this.db.exec(sql);
+    // Idempotent upgrade for existing DBs created before entities.meta_json existed.
+    const cols = this.db.prepare('PRAGMA table_info(entities)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'meta_json')) {
+      this.db.exec("ALTER TABLE entities ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}';");
+    }
+    // Idempotent upgrade for existing DBs created before edges.confidence existed.
+    const edgeCols = this.db.prepare('PRAGMA table_info(edges)').all() as Array<{ name: string }>;
+    if (!edgeCols.some((c) => c.name === 'confidence')) {
+      this.db.exec("ALTER TABLE edges ADD COLUMN confidence TEXT NOT NULL DEFAULT 'extracted';");
+    }
+    // Idempotent upgrade for existing DBs created before symbols.params_json / shingles / const_value existed.
+    const symCols = this.db.prepare('PRAGMA table_info(symbols)').all() as Array<{ name: string }>;
+    const symColNames = new Set(symCols.map((c) => c.name));
+    if (!symColNames.has('params_json')) {
+      this.db.exec('ALTER TABLE symbols ADD COLUMN params_json TEXT;');
+    }
+    if (!symColNames.has('shingles_json')) {
+      this.db.exec('ALTER TABLE symbols ADD COLUMN shingles_json TEXT;');
+    }
+    if (!symColNames.has('lsh_bands')) {
+      this.db.exec('ALTER TABLE symbols ADD COLUMN lsh_bands TEXT;');
+    }
+    if (!symColNames.has('const_value')) {
+      this.db.exec('ALTER TABLE symbols ADD COLUMN const_value TEXT;');
+    }
+  }
+
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      this.txDepth++;
+      try {
+        return fn();
+      } finally {
+        this.txDepth--;
+      }
+    }
+    this.db.exec('BEGIN');
+    this.txDepth = 1;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      this.txDepth = 0;
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      this.txDepth = 0;
+      throw err;
+    }
+  }
+
+  stmt(sql: string): StatementSync {
+    let s = this.stmtCache.get(sql);
+    if (!s) {
+      if (this.stmtCache.size >= 128) this.stmtCache.clear();
+      s = this.db.prepare(sql);
+      this.stmtCache.set(sql, s);
+    }
+    return s;
+  }
+
+  getMeta(key: string): string | null {
+    const row = this.stmt('SELECT value FROM meta WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    return row?.value ?? null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.stmt('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
+
+  getFileCount(): number {
+    const row = this.stmt('SELECT COUNT(*) AS cnt FROM files').get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  getAllFileStats(): Map<string, StoredFileStat> {
+    const rows = this.stmt('SELECT id, rel_path, lang, mtime_ms, byte_size, content_hash FROM files').all() as Array<{
+      id: number;
+      rel_path: string;
+      lang: string;
+      mtime_ms: number;
+      byte_size: number;
+      content_hash: string;
+    }>;
+    const map = new Map<string, StoredFileStat>();
+    for (const r of rows) {
+      map.set(r.rel_path, {
+        id: Number(r.id),
+        relPath: r.rel_path,
+        lang: r.lang,
+        mtimeMs: Number(r.mtime_ms),
+        byteSize: Number(r.byte_size),
+        contentHash: r.content_hash,
+      });
+    }
+    return map;
+  }
+
+  upsertFiles(records: readonly ExtractedFileRecord[]): number[] {
+    if (records.length === 0) return [];
+    const upsertedFileIds: number[] = [];
+
+    const findFileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
+    const delFtsStmt = this.db.prepare('DELETE FROM symbols_fts WHERE file_id = ?');
+    const delDocFtsStmt = this.db.prepare('DELETE FROM doc_sections_fts WHERE file_id = ?');
+    const delFileStmt = this.db.prepare('DELETE FROM files WHERE id = ?');
+    const insFileStmt = this.db.prepare(
+      'INSERT INTO files (rel_path, lang, mtime_ms, byte_size, content_hash, loc, layer, parse_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insSymbolStmt = this.db.prepare(
+      'INSERT INTO symbols (file_id, fqn, name, kind, signature, start_line, end_line, is_exported, body_hash, norm_ast_hash, loc, params_json, shingles_json, lsh_bands, const_value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insCallSiteStmt = this.db.prepare(
+      'INSERT INTO call_sites (file_id, callee_name, callee_file_path, positional_count, keyword_names_json, has_star_args, has_double_star, line) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insHygieneStmt = this.db.prepare(
+      'INSERT INTO hygiene_issues (file_id, kind, line, snippet) VALUES (?, ?, ?, ?)',
+    );
+    const insReexportStmt = this.db.prepare(
+      'INSERT INTO reexports (file_id, export_name, target_file_path, orig_name, is_star, line) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const insFtsStmt = this.db.prepare(
+      'INSERT INTO symbols_fts (symbol_id, file_id, rel_path, name, fqn, signature, entity_fields) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insDocStmt = this.db.prepare(
+      'INSERT INTO doc_sections (file_id, heading, slug, level, start_line, end_line, summary, status, is_decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insDocFtsStmt = this.db.prepare(
+      'INSERT INTO doc_sections_fts (section_id, file_id, rel_path, heading, summary) VALUES (?, ?, ?, ?, ?)',
+    );
+    const insEdgeStmt = this.db.prepare(
+      'INSERT INTO edges (from_file_id, from_symbol_id, to_file_id, to_symbol_id, to_fqn, kind, confidence, line) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?)',
+    );
+    const insEntityStmt = this.db.prepare(
+      'INSERT INTO entities (name, norm_name, source_kind, file_id, start_line, end_line, fields_json, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insRelStmt = this.db.prepare(
+      'INSERT INTO entity_relations (from_entity, from_norm, from_field, to_entity, to_norm, to_field, cardinality, source_file_id, line) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insLoopIoStmt = this.db.prepare(
+      'INSERT INTO loop_io_sites (file_id, symbol_id, line, io_kind, snippet) VALUES (?, ?, ?, ?, ?)',
+    );
+
+    this.transaction(() => {
+      for (const rec of records) {
+        const existing = findFileStmt.get(rec.relPath) as { id: number } | undefined;
+        if (existing) {
+          delFtsStmt.run(Number(existing.id));
+          delDocFtsStmt.run(Number(existing.id));
+          delFileStmt.run(Number(existing.id));
+        }
+
+        const fileRes = insFileStmt.run(
+          rec.relPath,
+          rec.lang,
+          rec.mtimeMs,
+          rec.byteSize,
+          rec.contentHash,
+          rec.loc,
+          rec.layer,
+          rec.parseError,
+        );
+        const fileId = Number(fileRes.lastInsertRowid);
+        upsertedFileIds.push(fileId);
+        const symbolIdByFqn = new Map<string, number>();
+
+        // Index entity field names alongside matching symbols for FTS reuse lookup.
+        const fieldsByEntityName = new Map<string, string>();
+        for (const ent of rec.entities) {
+          const fieldsText = ent.fields.map((f) => f.name).join(' ');
+          fieldsByEntityName.set(ent.name, fieldsText);
+          fieldsByEntityName.set(ent.normName, fieldsText);
+        }
+
+        for (const sym of rec.symbols) {
+          const symRes = insSymbolStmt.run(
+            fileId,
+            sym.fqn,
+            sym.name,
+            sym.kind,
+            sym.signature,
+            sym.startLine,
+            sym.endLine,
+            sym.isExported ? 1 : 0,
+            sym.bodyHash ?? null,
+            sym.normAstHash ?? null,
+            sym.loc,
+            sym.paramSpec ? JSON.stringify(sym.paramSpec) : null,
+            sym.shingles ? JSON.stringify(sym.shingles) : null,
+            sym.lshBands ?? null,
+            sym.constValue ?? null,
+          );
+          const symId = Number(symRes.lastInsertRowid);
+          symbolIdByFqn.set(sym.fqn, symId);
+          symbolIdByFqn.set(sym.name, symId);
+
+          const entFields = fieldsByEntityName.get(sym.name) ?? '';
+          insFtsStmt.run(symId, fileId, rec.relPath, sym.name, sym.fqn, sym.signature, entFields);
+        }
+
+        for (const ent of rec.entities) {
+          const fieldsJson = JSON.stringify(ent.fields);
+          const metaJson = JSON.stringify(ent.meta ?? {});
+          insEntityStmt.run(ent.name, ent.normName, ent.sourceKind, fileId, ent.startLine, ent.endLine, fieldsJson, metaJson);
+          // Also index standalone entities (e.g., SQL tables) in FTS5.
+          if (!symbolIdByFqn.has(ent.name)) {
+            insFtsStmt.run(
+              null,
+              fileId,
+              rec.relPath,
+              ent.name,
+              `${ent.sourceKind}:${ent.normName}`,
+              `${ent.sourceKind} ${ent.name}`,
+              ent.fields.map((f) => f.name).join(' '),
+            );
+          }
+        }
+
+        for (const rel of rec.entityRelations) {
+          insRelStmt.run(
+            rel.fromEntity,
+            rel.fromNorm,
+            rel.fromField,
+            rel.toEntity,
+            rel.toNorm,
+            rel.toField,
+            rel.cardinality,
+            fileId,
+            rel.line,
+          );
+        }
+
+        for (const edge of rec.edges) {
+          const fromSymId = edge.fromSymbolFqn ? (symbolIdByFqn.get(edge.fromSymbolFqn) ?? null) : null;
+          insEdgeStmt.run(
+            fileId,
+            fromSymId,
+            edge.toFqPath ?? edge.toFqn,
+            edge.kind,
+            edge.confidence ?? 'extracted',
+            edge.line,
+          );
+        }
+
+        for (const sec of rec.docSections ?? []) {
+          const secRes = insDocStmt.run(
+            fileId,
+            sec.heading,
+            sec.slug,
+            sec.level,
+            sec.startLine,
+            sec.endLine,
+            sec.summary,
+            sec.status,
+            sec.isDecision ? 1 : 0,
+          );
+          insDocFtsStmt.run(Number(secRes.lastInsertRowid), fileId, rec.relPath, sec.heading, sec.summary);
+        }
+
+        for (const io of rec.loopIoSites) {
+          const symId = io.symbolFqn ? (symbolIdByFqn.get(io.symbolFqn) ?? null) : null;
+          const clipped = io.snippet.length > 140 ? `${io.snippet.slice(0, 137)}...` : io.snippet;
+          insLoopIoStmt.run(fileId, symId, io.line, io.ioKind, clipped);
+        }
+
+        for (const cs of rec.callSites ?? []) {
+          insCallSiteStmt.run(
+            fileId,
+            cs.calleeName,
+            cs.calleeFilePath,
+            cs.positionalCount,
+            JSON.stringify(cs.keywordNames),
+            cs.hasStarArgs ? 1 : 0,
+            cs.hasDoubleStar ? 1 : 0,
+            cs.line,
+          );
+        }
+
+        for (const h of rec.hygieneIssues ?? []) {
+          insHygieneStmt.run(fileId, h.kind, h.line, h.snippet.slice(0, 140));
+        }
+
+        for (const rx of rec.reexports ?? []) {
+          insReexportStmt.run(fileId, rx.exportName, rx.targetFilePath, rx.origName, rx.isStar ? 1 : 0, rx.line);
+        }
+      }
+    });
+    return upsertedFileIds;
+  }
+
+  deleteFiles(relPaths: readonly string[]): void {
+    if (relPaths.length === 0) return;
+    const findFileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
+    const delFtsStmt = this.db.prepare('DELETE FROM symbols_fts WHERE file_id = ?');
+    const delDocFtsStmt = this.db.prepare('DELETE FROM doc_sections_fts WHERE file_id = ?');
+    const delFileStmt = this.db.prepare('DELETE FROM files WHERE id = ?');
+
+    this.transaction(() => {
+      for (const rel of relPaths) {
+        const existing = findFileStmt.get(rel) as { id: number } | undefined;
+        if (existing) {
+          delFtsStmt.run(Number(existing.id));
+          delDocFtsStmt.run(Number(existing.id));
+          delFileStmt.run(Number(existing.id));
+        }
+      }
+    });
+  }
+
+  /**
+   * Pass 2 cross-file link resolution: maps unresolved `edges.to_fqn` entries
+   * against indexed `files.rel_path`, `symbols.fqn`, and unique `symbols.name`.
+   * When `dirtyFileIds` is provided, scopes queries to touched edges + indexed point lookups
+   * so incremental 1-file edits stay fast even on 10k-file repos.
+   */
+  resolveCrossFileLinks(dirtyFileIds?: readonly number[]): void {
+    const updStmt = this.db.prepare('UPDATE edges SET to_file_id = ?, to_symbol_id = ? WHERE id = ?');
+
+    if (dirtyFileIds && dirtyFileIds.length > 0) {
+      const ph = dirtyFileIds.map(() => '?').join(',');
+      const edges = this.db
+        .prepare(
+          `SELECT id, to_fqn, kind, to_file_id, to_symbol_id
+           FROM edges
+           WHERE kind NOT IN ('queries_entity', 'mutates_entity')
+             AND (from_file_id IN (${ph}) OR to_file_id IN (${ph}) OR to_file_id IS NULL)`,
+        )
+        .all(...dirtyFileIds, ...dirtyFileIds) as Array<{
+        id: number;
+        to_fqn: string;
+        kind: string;
+        to_file_id: number | null;
+        to_symbol_id: number | null;
+      }>;
+      if (edges.length === 0) return;
+
+      const fileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
+      const symFqnStmt = this.db.prepare('SELECT id, file_id FROM symbols WHERE fqn = ? LIMIT 1');
+      const symNameStmt = this.db.prepare('SELECT id, file_id FROM symbols WHERE name = ? LIMIT 2');
+      const symNameInFileStmt = this.db.prepare('SELECT id FROM symbols WHERE file_id = ? AND name = ? LIMIT 1');
+
+      const fileCache = new Map<string, number | null>();
+      const getFileId = (rel: string): number | null => {
+        if (fileCache.has(rel)) return fileCache.get(rel)!;
+        const row = fileStmt.get(rel) as { id: number } | undefined;
+        const id = row ? Number(row.id) : null;
+        fileCache.set(rel, id);
+        return id;
+      };
+
+      this.transaction(() => {
+        for (const e of edges) {
+          let toFileId: number | null = null;
+          let toSymId: number | null = null;
+          const rawTarget = e.kind === 'documents' ? e.to_fqn.replace(/^doc:/, '') : e.to_fqn;
+          const hashIdx = e.kind === 'documents' ? rawTarget.indexOf('#') : -1;
+          const pathPart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
+
+          const directFile = getFileId(pathPart);
+          if (directFile !== null) {
+            toFileId = directFile;
+            if (hashIdx >= 0) {
+              const anchor = rawTarget.slice(hashIdx + 1);
+              const symRow = symNameInFileStmt.get(directFile, anchor) as { id: number } | undefined;
+              if (symRow) toSymId = Number(symRow.id);
+            }
+          } else {
+            const byFqn = symFqnStmt.get(rawTarget) as { id: number; file_id: number } | undefined;
+            if (byFqn) {
+              toFileId = Number(byFqn.file_id);
+              toSymId = Number(byFqn.id);
+            } else {
+              const byName = symNameStmt.all(pathPart) as Array<{ id: number; file_id: number }>;
+              if (byName.length === 1) {
+                toFileId = Number(byName[0]!.file_id);
+                toSymId = Number(byName[0]!.id);
+              }
+            }
+          }
+
+          if (toFileId !== e.to_file_id || toSymId !== e.to_symbol_id) {
+            updStmt.run(toFileId, toSymId, Number(e.id));
+          }
+        }
+      });
+      return;
+    }
+
+    const fileRows = this.db.prepare('SELECT id, rel_path FROM files').all() as Array<{
+      id: number;
+      rel_path: string;
+    }>;
+    const fileIdByPath = new Map<string, number>();
+    for (const r of fileRows) {
+      fileIdByPath.set(r.rel_path, Number(r.id));
+    }
+
+    const symRows = this.db.prepare('SELECT id, file_id, fqn, name FROM symbols').all() as Array<{
+      id: number;
+      file_id: number;
+      fqn: string;
+      name: string;
+    }>;
+    const symByFqn = new Map<string, { id: number; fileId: number }>();
+    const symByName = new Map<string, { id: number; fileId: number }[]>();
+    for (const r of symRows) {
+      const entry = { id: Number(r.id), fileId: Number(r.file_id) };
+      symByFqn.set(r.fqn, entry);
+      const list = symByName.get(r.name) ?? [];
+      list.push(entry);
+      symByName.set(r.name, list);
+    }
+
+    const edges = this.db
+      .prepare('SELECT id, to_fqn, kind, to_file_id, to_symbol_id FROM edges')
+      .all() as Array<{
+      id: number;
+      to_fqn: string;
+      kind: string;
+      to_file_id: number | null;
+      to_symbol_id: number | null;
+    }>;
+
+    this.transaction(() => {
+      for (const e of edges) {
+        if (e.kind === 'queries_entity' || e.kind === 'mutates_entity') continue;
+        let toFileId: number | null = null;
+        let toSymId: number | null = null;
+
+        const rawTarget = e.kind === 'documents' ? e.to_fqn.replace(/^doc:/, '') : e.to_fqn;
+        const hashIdx = e.kind === 'documents' ? rawTarget.indexOf('#') : -1;
+        const pathPart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
+
+        const directFile = fileIdByPath.get(pathPart);
+        if (directFile !== undefined) {
+          toFileId = directFile;
+          if (hashIdx >= 0) {
+            const anchor = rawTarget.slice(hashIdx + 1);
+            const symHit = symByName.get(anchor)?.find((s) => s.fileId === directFile);
+            if (symHit) toSymId = symHit.id;
+          }
+        } else {
+          const byFqn = symByFqn.get(rawTarget);
+          if (byFqn) {
+            toFileId = byFqn.fileId;
+            toSymId = byFqn.id;
+          } else {
+            const byName = symByName.get(pathPart);
+            if (byName && byName.length === 1) {
+              toFileId = byName[0]!.fileId;
+              toSymId = byName[0]!.id;
+            }
+          }
+        }
+
+        if (toFileId !== e.to_file_id || toSymId !== e.to_symbol_id) {
+          updStmt.run(toFileId, toSymId, Number(e.id));
+        }
+      }
+    });
+  }
+
+  close(): void {
+    this.stmtCache.clear();
+    if (this.db.isOpen) this.db.close();
+  }
+}
+
+const storeCache = new Map<string, BesraStore>();
+
+export function openRepoStore(
+  repoRoot: string,
+  opts?: { readOnly?: boolean; env?: NodeJS.ProcessEnv; dbPath?: string },
+): BesraStore {
+  const dbPath = opts?.dbPath ?? getRepoDbPath(repoRoot, opts?.env);
+  const key = `${dbPath}::${opts?.readOnly ? 'ro' : 'rw'}`;
+  const existing = storeCache.get(key);
+  if (existing && existing.db.isOpen) return existing;
+  const store = new BesraStore(repoRoot, dbPath, { readOnly: opts?.readOnly });
+  storeCache.set(key, store);
+  return store;
+}
+
+export function closeStore(repoRoot: string, env?: NodeJS.ProcessEnv): void {
+  const dbPath = getRepoDbPath(repoRoot, env);
+  for (const [key, store] of storeCache.entries()) {
+    if (key.startsWith(`${dbPath}::`)) {
+      store.close();
+      storeCache.delete(key);
+    }
+  }
+}
+
+export function closeAllStores(): void {
+  for (const store of storeCache.values()) {
+    store.close();
+  }
+  storeCache.clear();
+}

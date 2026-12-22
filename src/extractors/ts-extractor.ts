@@ -1,0 +1,846 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import ts from 'typescript';
+import { inferLayer, toPosixRelPath } from '../core/paths.js';
+import {
+  computeNormalizedAstHash,
+  computeShinglesAndBands,
+  countLines,
+  normalizeEntityName,
+  sha1Hex,
+  type ExtractedCallSite,
+  type ExtractedEdge,
+  type ExtractedEntity,
+  type ExtractedEntityField,
+  type ExtractedEntityRelation,
+  type ExtractedFileRecord,
+  type ExtractedHygieneIssue,
+  type ExtractedLoopIo,
+  type ExtractedReexport,
+  type ExtractedSymbol,
+  type SymbolParamSpec,
+} from './protocol.js';
+
+export interface TsExtraExtraction {
+  symbols: ExtractedSymbol[];
+  edges: ExtractedEdge[];
+  entities: ExtractedEntity[];
+  entityRelations: ExtractedEntityRelation[];
+}
+
+export type TsSourceHook = (
+  sf: ts.SourceFile,
+  relPath: string,
+  importedEntities: ReadonlySet<string>,
+) => TsExtraExtraction;
+
+const tsHooks: TsSourceHook[] = [];
+
+export function registerTsSourceHook(hook: TsSourceHook): void {
+  if (!tsHooks.includes(hook)) {
+    tsHooks.push(hook);
+  }
+}
+
+interface TsPathAlias {
+  prefix: string;
+  suffix: string;
+  targets: string[];
+  baseDir: string;
+}
+
+const tsconfigCache = new Map<string, { mtimeMs: number; aliases: TsPathAlias[] }>();
+
+function loadNearestTsAliases(repoRoot: string, absFile: string): TsPathAlias[] {
+  let dir = path.dirname(absFile);
+  const root = path.resolve(repoRoot);
+  while (true) {
+    const candidate = path.join(dir, 'tsconfig.json');
+    if (fs.existsSync(candidate)) {
+      try {
+        const stat = fs.statSync(candidate);
+        const cached = tsconfigCache.get(candidate);
+        if (cached && cached.mtimeMs === stat.mtimeMs) {
+          return cached.aliases;
+        }
+        const raw = fs.readFileSync(candidate, 'utf8');
+        const parsed = ts.parseConfigFileTextToJson(candidate, raw);
+        const co = (parsed.config as { compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> } } | undefined)
+          ?.compilerOptions;
+        const baseDir = path.resolve(dir, co?.baseUrl ?? '.');
+        const aliases: TsPathAlias[] = [];
+        if (co?.paths && typeof co.paths === 'object') {
+          for (const [pat, targets] of Object.entries(co.paths)) {
+            if (!Array.isArray(targets)) continue;
+            const star = pat.indexOf('*');
+            aliases.push({
+              prefix: star >= 0 ? pat.slice(0, star) : pat,
+              suffix: star >= 0 ? pat.slice(star + 1) : '',
+              targets: targets.filter((t): t is string => typeof t === 'string'),
+              baseDir,
+            });
+          }
+        }
+        tsconfigCache.set(candidate, { mtimeMs: stat.mtimeMs, aliases });
+        return aliases;
+      } catch {
+        return [];
+      }
+    }
+    if (dir === root || path.dirname(dir) === dir) break;
+    dir = path.dirname(dir);
+  }
+  return [];
+}
+
+function resolveCandidateFile(basePath: string): string | null {
+  const tryExts = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '/index.ts', '/index.tsx', '/index.js'];
+  for (const ext of tryExts) {
+    const full = `${basePath}${ext}`;
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      return full;
+    }
+  }
+  if (basePath.endsWith('.js') || basePath.endsWith('.mjs') || basePath.endsWith('.cjs')) {
+    const stem = basePath.replace(/\.[mc]?js$/, '');
+    for (const ext of ['.ts', '.tsx', '.mts', '.cts']) {
+      const full = `${stem}${ext}`;
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        return full;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveTsImport(repoRoot: string, absFile: string, specifier: string): string | null {
+  if (!specifier) return null;
+  const dir = path.dirname(absFile);
+  if (specifier.startsWith('.')) {
+    const hit = resolveCandidateFile(path.resolve(dir, specifier));
+    if (hit) {
+      try {
+        return toPosixRelPath(repoRoot, hit);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  const aliases = loadNearestTsAliases(repoRoot, absFile);
+  for (const alias of aliases) {
+    if (alias.suffix === '' && !specifier.includes('*')) {
+      if (specifier === alias.prefix) {
+        for (const t of alias.targets) {
+          const hit = resolveCandidateFile(path.resolve(alias.baseDir, t));
+          if (hit) return toPosixRelPath(repoRoot, hit);
+        }
+      }
+    }
+    if (specifier.startsWith(alias.prefix) && specifier.endsWith(alias.suffix)) {
+      const mid = specifier.slice(alias.prefix.length, specifier.length - alias.suffix.length);
+      for (const t of alias.targets) {
+        const mapped = t.replace('*', mid);
+        const hit = resolveCandidateFile(path.resolve(alias.baseDir, mapped));
+        if (hit) {
+          try {
+            return toPosixRelPath(repoRoot, hit);
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const LOOP_IO_RE = /\b(?:fetch|axios\.\w+|prisma\.\w+\.\w+|db\.\w+|knex\(|query\(|findMany|findFirst|findOne|create\(|update\(|delete\(|completions\.create|generateContent)\b/;
+const SWALLOW_IGNORE_RE = /besra-ignore|allow-swallow/i;
+const STORE_FACTORY_RE = /\b(?:createStore|defineStore|atom|writable|signal|reactive)\s*\(|\bnew\s+(?:Map|Set)\s*\(/;
+const STORE_NAME_RE = /(?:store|state|cache|registry)$/i;
+const STORE_MUT_METHODS = new Set(['set', 'delete', 'clear', 'push', 'pop', 'splice', 'dispatch', 'setState', 'update', 'add']);
+
+function isLikelyStoreDecl(name: string, init: ts.Expression | undefined, sf: ts.SourceFile): boolean {
+  if (!init) return false;
+  if (STORE_FACTORY_RE.test(init.getText(sf).slice(0, 80))) return true;
+  return STORE_NAME_RE.test(name) && (ts.isObjectLiteralExpression(init) || ts.isArrayLiteralExpression(init));
+}
+const BUILTIN_ENV_KEYS = new Set(['NODE_ENV', 'MODE', 'DEV', 'PROD', 'BASE_URL', 'SSR']);
+const SERVER_ONLY_MODS = new Set(['server-only', 'node:sqlite', 'sqlite3', 'better-sqlite3', 'pg', 'mysql2', '@prisma/client', 'drizzle-orm']);
+
+function hasLeadingDirective(source: string, directive: 'use client' | 'use server'): boolean {
+  const head = source.slice(0, 220).replace(/^\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\r\n]*\r?\n\s*)*/, '');
+  return new RegExp(`^['"]${directive}['"]\\s*;?`).test(head);
+}
+
+function getLine(sf: ts.SourceFile, pos: number): number {
+  return sf.getLineAndCharacterOfPosition(pos).line + 1;
+}
+
+function hasExportModifier(node: ts.Node): boolean {
+  if (!ts.canHaveModifiers(node)) return false;
+  const mods = ts.getModifiers(node);
+  return Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+}
+
+function isNullableTypeNode(typeNode: ts.TypeNode | undefined, typeText: string): boolean {
+  if (!typeNode) return false;
+  if (
+    typeNode.kind === ts.SyntaxKind.NullKeyword ||
+    typeNode.kind === ts.SyntaxKind.UndefinedKeyword ||
+    (ts.isLiteralTypeNode(typeNode) && typeNode.literal.kind === ts.SyntaxKind.NullKeyword)
+  ) {
+    return true;
+  }
+  if (ts.isUnionTypeNode(typeNode)) {
+    return typeNode.types.some((t) => isNullableTypeNode(t, t.getText()));
+  }
+  return /\b(?:null|undefined)\b/.test(typeText);
+}
+
+function extractTsInterfaceFields(
+  node: ts.InterfaceDeclaration | ts.ClassDeclaration | ts.TypeLiteralNode,
+  sf: ts.SourceFile,
+): ExtractedEntityField[] {
+  const fields: ExtractedEntityField[] = [];
+  for (const member of node.members) {
+    if (ts.isPropertySignature(member) || ts.isPropertyDeclaration(member)) {
+      const name = member.name.getText(sf).replace(/['"`]/g, '');
+      const type = member.type ? member.type.getText(sf).replace(/\s+/g, ' ') : 'unknown';
+      const nullable = isNullableTypeNode(member.type, type);
+      const required = !member.questionToken && !nullable;
+      fields.push({ name, type, required });
+    }
+  }
+  return fields;
+}
+
+function normalizedTsAstTokens(node: ts.Node, maxTokens = 256): string[] {
+  const tokens: string[] = [];
+  const visit = (n: ts.Node): void => {
+    if (tokens.length >= maxTokens) return;
+    if (ts.isIdentifier(n)) {
+      tokens.push('ID');
+      return;
+    }
+    if (ts.isNumericLiteral(n)) {
+      tokens.push(`NUM:${n.text}`);
+      return;
+    }
+    if (ts.isStringLiteralLike(n)) {
+      tokens.push('STR');
+      return;
+    }
+    tokens.push(ts.SyntaxKind[n.kind] ?? String(n.kind));
+    ts.forEachChild(n, visit);
+  };
+  visit(node);
+  return tokens;
+}
+
+function extractLiteralConstValue(expr: ts.Expression | undefined, sf: ts.SourceFile): string | undefined {
+  if (!expr) return undefined;
+  if (ts.isStringLiteralLike(expr)) return JSON.stringify(expr.text);
+  if (ts.isNumericLiteral(expr)) return expr.text;
+  if (expr.kind === ts.SyntaxKind.TrueKeyword) return 'true';
+  if (expr.kind === ts.SyntaxKind.FalseKeyword) return 'false';
+  if (ts.isPrefixUnaryExpression(expr) && ts.isNumericLiteral(expr.operand)) {
+    return expr.getText(sf).trim();
+  }
+  return undefined;
+}
+
+/**
+ * Single-pass TypeScript/JavaScript extractor (zero double-parse):
+ * symbols, DTOs, fuzzy k-shingle near-clones, barrel re-exports, swallowed_error hygiene,
+ * literal constants, loop_io, resolved imports & calls edges, and cross-file callSites.
+ */
+export function extractTsFile(
+  repoRoot: string,
+  relPath: string,
+  source: string,
+  stat: { mtimeMs: number; byteSize: number },
+  lang: 'ts' | 'js' | 'vue' | 'svelte',
+): ExtractedFileRecord {
+  const absFile = path.resolve(repoRoot, relPath);
+  const scriptKind =
+    relPath.endsWith('.tsx')
+      ? ts.ScriptKind.TSX
+      : relPath.endsWith('.jsx')
+        ? ts.ScriptKind.JSX
+        : lang === 'js'
+          ? ts.ScriptKind.JS
+          : ts.ScriptKind.TS;
+
+  // Single SourceFile parse (eliminates redundant second ts.createSourceFile call).
+  const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.ES2022, true, scriptKind);
+  const parseDiags = (sf as ts.SourceFile & { parseDiagnostics?: ts.Diagnostic[] }).parseDiagnostics ?? [];
+  const parseError =
+    parseDiags.length > 0
+      ? ts.flattenDiagnosticMessageText(parseDiags[0]!.messageText, ' ')
+      : null;
+
+  const symbols: ExtractedSymbol[] = [];
+  const edges: ExtractedEdge[] = [];
+  const entities: ExtractedEntity[] = [];
+  const entityRelations: ExtractedEntityRelation[] = [];
+  const loopIoSites: ExtractedLoopIo[] = [];
+  const callSites: ExtractedCallSite[] = [];
+  const hygieneIssues: ExtractedHygieneIssue[] = [];
+  const reexports: ExtractedReexport[] = [];
+  const importedEntityStems = new Set<string>();
+  const tsImportedFns = new Map<string, { file: string; name: string }>();
+  const tsImportedNs = new Map<string, string>();
+  const isClientFile = hasLeadingDirective(source, 'use client');
+  const seenEnvKeys = new Set<string>();
+  const seenCallEdges = new Set<string>();
+  const classMethodNames = new Set<string>();
+  const trackedStores = new Set<string>();
+  const seenStateMuts = new Set<string>();
+
+  const buildTsParamSpec = (params: ts.NodeArray<ts.ParameterDeclaration>): SymbolParamSpec => {
+    const names: string[] = [];
+    let minArgs = 0;
+    let hasRest = false;
+    for (const p of params) {
+      if (p.dotDotDotToken) {
+        hasRest = true;
+        continue;
+      }
+      names.push(p.name.getText(sf));
+      if (!p.questionToken && !p.initializer) minArgs++;
+    }
+    return { params: names, minArgs, maxArgs: hasRest ? null : names.length, hasKwargs: false };
+  };
+
+  const addFnSymbol = (
+    name: string,
+    owner: string | undefined,
+    params: ts.NodeArray<ts.ParameterDeclaration>,
+    retType: ts.TypeNode | undefined,
+    body: ts.Node | undefined,
+    startPos: number,
+    endPos: number,
+    exported: boolean,
+  ): void => {
+    const startLine = getLine(sf, startPos);
+    const endLine = getLine(sf, endPos);
+    const loc = Math.max(1, endLine - startLine + 1);
+    const fqn = owner ? `${owner}.${name}` : name;
+    if (owner) classMethodNames.add(fqn);
+    const paramText = params.map((p) => p.getText(sf)).join(', ');
+    const sig = `${name}(${paramText})${retType ? `: ${retType.getText(sf)}` : ''}`.slice(0, 180);
+    let normAstHash: string | undefined;
+    let shingles: string[] | undefined;
+    let lshBands: string | undefined;
+    if (body && loc >= 12) {
+      const tokens = normalizedTsAstTokens(body);
+      normAstHash = computeNormalizedAstHash(tokens);
+      if (loc >= 15) {
+        const sh = computeShinglesAndBands(tokens);
+        if (sh) {
+          shingles = sh.shingles;
+          lshBands = sh.lshBands;
+        }
+      }
+    }
+    symbols.push({
+      fqn,
+      name,
+      kind: owner ? 'method' : 'function',
+      signature: sig,
+      startLine,
+      endLine,
+      isExported: exported,
+      normAstHash,
+      shingles,
+      lshBands,
+      loc,
+      paramSpec: buildTsParamSpec(params),
+    });
+  };
+
+  // Pass 1: Top-level declarations, imports, re-exports, DTOs, constants
+  for (const st of sf.statements) {
+    if (ts.isImportDeclaration(st) && ts.isStringLiteralLike(st.moduleSpecifier)) {
+      const mod = st.moduleSpecifier.text;
+      const line = getLine(sf, st.getStart(sf));
+      const resolved = resolveTsImport(repoRoot, absFile, mod);
+      edges.push({ toFqn: resolved ?? mod, kind: 'imports', line });
+      if (isClientFile) {
+        if (SERVER_ONLY_MODS.has(mod) || mod.startsWith('drizzle-orm/')) {
+          hygieneIssues.push({ kind: 'client_server_leak', line, snippet: `'use client' imports server-only "${mod}"` });
+        } else if (resolved) {
+          try {
+            const targetAbs = path.resolve(repoRoot, resolved);
+            const fd = fs.openSync(targetAbs, 'r');
+            try {
+              const buf = Buffer.alloc(160);
+              const n = fs.readSync(fd, buf, 0, buf.length, 0);
+              if (hasLeadingDirective(buf.subarray(0, n).toString('utf8'), 'use server')) {
+                hygieneIssues.push({ kind: 'client_server_leak', line, snippet: `'use client' imports 'use server' module "${resolved}"` });
+              }
+            } finally {
+              fs.closeSync(fd);
+            }
+          } catch {
+            // ignore missing/unreadable target
+          }
+        }
+      }
+      const clause = st.importClause;
+      if (clause?.name) {
+        const nm = clause.name.text;
+        if (/(?:Dto|Entity|Model|Schema)$/.test(nm)) importedEntityStems.add(normalizeEntityName(nm));
+      }
+      if (clause?.namedBindings) {
+        const nb = clause.namedBindings;
+        if (ts.isNamedImports(nb)) {
+          for (const spec of nb.elements) {
+            const orig = spec.propertyName?.text ?? spec.name.text;
+            const local = spec.name.text;
+            if (/(?:Dto|Entity|Model|Schema)$/.test(orig)) importedEntityStems.add(normalizeEntityName(orig));
+            if (STORE_NAME_RE.test(orig)) trackedStores.add(local);
+            if (resolved) tsImportedFns.set(local, { file: resolved, name: orig });
+          }
+        } else if (ts.isNamespaceImport(nb) && resolved) {
+          tsImportedNs.set(nb.name.text, resolved);
+        }
+      }
+    } else if (ts.isExportDeclaration(st) && st.moduleSpecifier && ts.isStringLiteralLike(st.moduleSpecifier)) {
+      const mod = st.moduleSpecifier.text;
+      const line = getLine(sf, st.getStart(sf));
+      const resolved = resolveTsImport(repoRoot, absFile, mod);
+      edges.push({ toFqn: resolved ?? mod, kind: 'imports', line });
+      if (resolved) {
+        if (!st.exportClause) {
+          reexports.push({ exportName: '*', targetFilePath: resolved, origName: '*', isStar: true, line });
+        } else if (ts.isNamedExports(st.exportClause)) {
+          for (const el of st.exportClause.elements) {
+            reexports.push({
+              exportName: el.name.text,
+              targetFilePath: resolved,
+              origName: el.propertyName?.text ?? el.name.text,
+              isStar: false,
+              line,
+            });
+          }
+        }
+      }
+    } else if (ts.isInterfaceDeclaration(st)) {
+      const name = st.name.text;
+      const startLine = getLine(sf, st.getStart(sf));
+      const endLine = getLine(sf, st.getEnd());
+      const isDto = /dto$/i.test(name);
+      symbols.push({
+        fqn: `${relPath}#${name}`,
+        name,
+        kind: isDto ? 'dto' : 'interface',
+        signature: `interface ${name}`,
+        startLine,
+        endLine,
+        isExported: hasExportModifier(st),
+        loc: Math.max(1, endLine - startLine + 1),
+      });
+      const fields = extractTsInterfaceFields(st, sf);
+      if (fields.length > 0 && (/(?:Dto|Entity|Model|Record)$/i.test(name) || relPath.includes('/dto/'))) {
+        entities.push({ name, normName: normalizeEntityName(name), sourceKind: 'api_dto', startLine, endLine, fields });
+      }
+    } else if (ts.isClassDeclaration(st) && st.name) {
+      const name = st.name.text;
+      const startLine = getLine(sf, st.getStart(sf));
+      const endLine = getLine(sf, st.getEnd());
+      const isDto = /dto$/i.test(name);
+      symbols.push({
+        fqn: `${relPath}#${name}`,
+        name,
+        kind: isDto ? 'dto' : 'class',
+        signature: `class ${name}`,
+        startLine,
+        endLine,
+        isExported: hasExportModifier(st),
+        loc: Math.max(1, endLine - startLine + 1),
+      });
+      const fields = extractTsInterfaceFields(st, sf);
+      if (fields.length > 0 && (/(?:Dto|Entity|Model|Record)$/i.test(name) || relPath.includes('/dto/'))) {
+        entities.push({ name, normName: normalizeEntityName(name), sourceKind: 'api_dto', startLine, endLine, fields });
+      }
+      for (const m of st.members) {
+        if (ts.isMethodDeclaration(m) && m.name) {
+          addFnSymbol(m.name.getText(sf), name, m.parameters, m.type, m.body, m.getStart(sf), m.getEnd(), true);
+        }
+      }
+    } else if (ts.isTypeAliasDeclaration(st)) {
+      const name = st.name.text;
+      const startLine = getLine(sf, st.getStart(sf));
+      const endLine = getLine(sf, st.getEnd());
+      symbols.push({
+        fqn: `${relPath}#${name}`,
+        name,
+        kind: /dto$/i.test(name) ? 'dto' : 'interface',
+        signature: `type ${name}`,
+        startLine,
+        endLine,
+        isExported: hasExportModifier(st),
+        loc: Math.max(1, endLine - startLine + 1),
+      });
+    } else if (ts.isFunctionDeclaration(st) && st.name) {
+      addFnSymbol(
+        st.name.text,
+        undefined,
+        st.parameters,
+        st.type,
+        st.body,
+        st.getStart(sf),
+        st.getEnd(),
+        hasExportModifier(st),
+      );
+    } else if (ts.isVariableStatement(st)) {
+      const exported = hasExportModifier(st);
+      for (const decl of st.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name)) continue;
+        const name = decl.name.text;
+        const init = decl.initializer;
+        if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+          addFnSymbol(name, undefined, init.parameters, init.type, init.body, decl.getStart(sf), decl.getEnd(), exported);
+        } else {
+          const line = getLine(sf, decl.getStart(sf));
+          const endLine = getLine(sf, decl.getEnd());
+          if (exported && isLikelyStoreDecl(name, init, sf)) trackedStores.add(name);
+          const constValue = /^[A-Z][A-Z0-9_]{2,}$/.test(name) ? extractLiteralConstValue(init, sf) : undefined;
+          symbols.push({
+            fqn: `${relPath}#${name}`,
+            name,
+            kind: 'constant',
+            signature: `const ${name}`,
+            startLine: line,
+            endLine,
+            isExported: exported,
+            loc: Math.max(1, endLine - line + 1),
+            constValue,
+          });
+        }
+      }
+    }
+  }
+
+  // Pass 2: Single recursive AST walk for routes, loop_io, calls, callSites, env_key, and swallowed_error hygiene.
+  const walkAll = (node: ts.Node, inLoop: boolean, fnName?: string, ownerClass?: string): void => {
+    const isLoop =
+      ts.isForStatement(node) ||
+      ts.isForInStatement(node) ||
+      ts.isForOfStatement(node) ||
+      ts.isWhileStatement(node) ||
+      ts.isDoStatement(node);
+    const nextInLoop = inLoop || isLoop;
+    let nextFn = fnName;
+    let nextClass = ownerClass;
+    if (ts.isClassDeclaration(node) && node.name) nextClass = node.name.text;
+    if (ts.isFunctionDeclaration(node) && node.name) nextFn = node.name.text;
+    else if (ts.isMethodDeclaration(node) && node.name) nextFn = node.name.getText(sf);
+
+    // Web seam: env_key usage (process.env.KEY / import.meta.env.KEY) for env_drift check vs .env.example
+    if (ts.isPropertyAccessExpression(node) && /^[A-Z][A-Z0-9_]{2,}$/.test(node.name.text)) {
+      const exprText = node.expression.getText(sf).replace(/\s+/g, '');
+      if (exprText === 'process.env' || exprText === 'import.meta.env') {
+        const key = node.name.text;
+        if (!BUILTIN_ENV_KEYS.has(key) && !seenEnvKeys.has(key)) {
+          seenEnvKeys.add(key);
+          hygieneIssues.push({ kind: 'env_key', line: getLine(sf, node.getStart(sf)), snippet: key });
+        }
+      }
+    }
+
+    // Route object literal pattern
+    if (ts.isObjectLiteralExpression(node)) {
+      let method = '';
+      let routePath = '';
+      let handler = '';
+      let entity = '';
+      for (const prop of node.properties) {
+        if (!ts.isPropertyAssignment(prop)) continue;
+        const key = prop.name.getText(sf).replace(/['"`]/g, '');
+        if (!ts.isStringLiteralLike(prop.initializer)) continue;
+        const val = prop.initializer.text;
+        if (key === 'method') method = val.toUpperCase();
+        else if (key === 'path') routePath = val;
+        else if (key === 'handler') handler = val;
+        else if (key === 'entity') entity = val;
+      }
+      if (method && routePath.startsWith('/')) {
+        const line = getLine(sf, node.getStart(sf));
+        const sig = `${method} ${routePath}`;
+        const fqn = `${sig}:${handler || 'route'}`;
+        symbols.push({
+          fqn,
+          name: handler || sig,
+          kind: 'route',
+          signature: sig,
+          startLine: line,
+          endLine: getLine(sf, node.getEnd()),
+          isExported: true,
+          loc: 1,
+        });
+        if (entity) {
+          edges.push({
+            fromSymbolFqn: fqn,
+            toFqn: normalizeEntityName(entity),
+            kind: 'queries_entity',
+            confidence: 'inferred',
+            line,
+          });
+        }
+      }
+    }
+
+    // TS shared-state dataflow: track cross-file mutations on exported/imported stores for forbid_multi_writer_state.
+    if (trackedStores.size > 0) {
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        ts.isIdentifier(node.left.expression) &&
+        trackedStores.has(node.left.expression.text)
+      ) {
+        const sName = node.left.expression.text;
+        const key = `${sName}:assign`;
+        if (!seenStateMuts.has(key)) {
+          seenStateMuts.add(key);
+          edges.push({ fromSymbolFqn: nextFn, toFqn: `state:${sName}`, kind: 'mutates_entity', confidence: 'extracted', line: getLine(sf, node.getStart(sf)) });
+        }
+      }
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        trackedStores.has(node.expression.expression.text) &&
+        STORE_MUT_METHODS.has(node.expression.name.text)
+      ) {
+        const sName = node.expression.expression.text;
+        const key = `${sName}:call`;
+        if (!seenStateMuts.has(key)) {
+          seenStateMuts.add(key);
+          edges.push({ fromSymbolFqn: nextFn, toFqn: `state:${sName}`, kind: 'mutates_entity', confidence: 'extracted', line: getLine(sf, node.getStart(sf)) });
+        }
+      }
+    }
+
+    // Swallowed error hygiene: empty catch {} block without opt-out comment
+    if (ts.isCatchClause(node) && node.block.statements.length === 0) {
+      const blockText = source.slice(node.block.getStart(sf), node.block.getEnd());
+      if (!SWALLOW_IGNORE_RE.test(blockText)) {
+        hygieneIssues.push({
+          kind: 'swallowed_error',
+          line: getLine(sf, node.getStart(sf)),
+          snippet: node.getText(sf).replace(/\s+/g, ' ').slice(0, 100),
+        });
+      }
+    }
+
+    if (ts.isCallExpression(node)) {
+      const line = getLine(sf, node.getStart(sf));
+
+      // app.get('/api/...', ...) route pattern
+      if (
+        ts.isPropertyAccessExpression(node.expression) &&
+        /^(get|post|put|patch|delete)$/.test(node.expression.name.text.toLowerCase()) &&
+        node.arguments.length >= 1 &&
+        ts.isStringLiteralLike(node.arguments[0]!) &&
+        node.arguments[0]!.text.startsWith('/')
+      ) {
+        const sig = `${node.expression.name.text.toUpperCase()} ${node.arguments[0]!.text}`;
+        symbols.push({
+          fqn: sig,
+          name: sig,
+          kind: 'route',
+          signature: sig,
+          startLine: line,
+          endLine: getLine(sf, node.getEnd()),
+          isExported: true,
+          loc: 1,
+        });
+      }
+
+      // loop_io detection
+      if (nextInLoop) {
+        const text = node.getText(sf).replace(/\s+/g, ' ').slice(0, 120);
+        if (LOOP_IO_RE.test(text)) {
+          const ioKind = /\b(?:fetch|axios)\b/i.test(text)
+            ? 'http'
+            : /\b(?:completions|generateContent)\b/i.test(text)
+              ? 'llm'
+              : 'db_query';
+          loopIoSites.push({ symbolFqn: nextFn, line, ioKind, snippet: text });
+        }
+      }
+
+      // Same-class `this.method(...)` callSites for pure-WASM broken_call
+      if (
+        nextClass &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+      ) {
+        const methodFqn = `${nextClass}.${node.expression.name.text}`;
+        if (classMethodNames.has(methodFqn)) {
+          let hasSpread = false;
+          for (const arg of node.arguments) if (ts.isSpreadElement(arg)) hasSpread = true;
+          callSites.push({
+            calleeName: methodFqn,
+            calleeFilePath: relPath,
+            positionalCount: node.arguments.length,
+            keywordNames: [],
+            hasStarArgs: hasSpread,
+            hasDoubleStar: false,
+            line,
+          });
+        }
+      }
+
+      // Cross-file callSites + resolved `calls` edges
+      if (tsImportedFns.size > 0 || tsImportedNs.size > 0) {
+        let target: { file: string; name: string } | null = null;
+        if (ts.isIdentifier(node.expression)) {
+          target = tsImportedFns.get(node.expression.text) ?? null;
+        } else if (
+          ts.isPropertyAccessExpression(node.expression) &&
+          ts.isIdentifier(node.expression.expression)
+        ) {
+          const nsFile = tsImportedNs.get(node.expression.expression.text);
+          if (nsFile) target = { file: nsFile, name: node.expression.name.text };
+        }
+        if (target) {
+          let hasSpread = false;
+          for (const arg of node.arguments) {
+            if (ts.isSpreadElement(arg)) hasSpread = true;
+          }
+          callSites.push({
+            calleeName: target.name,
+            calleeFilePath: target.file,
+            positionalCount: node.arguments.length,
+            keywordNames: [],
+            hasStarArgs: hasSpread,
+            hasDoubleStar: false,
+            line,
+          });
+          const ck = `${target.file}#${target.name}`;
+          if (!seenCallEdges.has(ck)) {
+            seenCallEdges.add(ck);
+            edges.push({
+              fromSymbolFqn: nextFn,
+              toFqPath: target.file,
+              toFqn: target.name,
+              kind: 'calls',
+              confidence: 'extracted',
+              line,
+            });
+          }
+        }
+      }
+    }
+
+    ts.forEachChild(node, (child) => walkAll(child, nextInLoop, nextFn, nextClass));
+  };
+  walkAll(sf, false, undefined, undefined);
+
+  // Run registered TS hooks (AI contracts, Drizzle tables, etc.)
+  for (const hook of tsHooks) {
+    const extra = hook(sf, relPath, importedEntityStems);
+    symbols.push(...extra.symbols);
+    edges.push(...extra.edges);
+    entities.push(...extra.entities);
+    entityRelations.push(...extra.entityRelations);
+  }
+
+  for (const stem of importedEntityStems) {
+    if (!edges.some((e) => e.kind === 'queries_entity' && e.toFqn === stem)) {
+      edges.push({ toFqn: stem, kind: 'queries_entity', confidence: 'inferred', line: 1 });
+    }
+  }
+
+  return {
+    relPath,
+    lang,
+    mtimeMs: stat.mtimeMs,
+    byteSize: stat.byteSize,
+    contentHash: sha1Hex(source),
+    loc: countLines(source),
+    layer: inferLayer(relPath),
+    parseError,
+    symbols,
+    edges,
+    entities,
+    entityRelations,
+    loopIoSites,
+    callSites,
+    hygieneIssues,
+    reexports,
+  };
+}
+
+/**
+ * Extracts <script ...> blocks from Vue / Svelte single-file components while padding
+ * preceding lines with newlines so extracted symbol line numbers match the original SFC 1-to-1.
+ */
+export function extractSfcFile(
+  repoRoot: string,
+  relPath: string,
+  source: string,
+  stat: { mtimeMs: number; byteSize: number },
+  lang: 'vue' | 'svelte',
+): ExtractedFileRecord {
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  const parts: string[] = [];
+  let cursorLine = 0;
+  let hasTs = false;
+  let m: RegExpExecArray | null;
+  while ((m = scriptRe.exec(source)) !== null) {
+    const attrs = m[1] ?? '';
+    const body = m[2] ?? '';
+    if (/lang\s*=\s*["']ts["']/i.test(attrs)) hasTs = true;
+    const openEndIdx = m.index + m[0].indexOf('>') + 1;
+    const lineBefore = countLines(source.slice(0, openEndIdx)) - 1;
+    const pad = Math.max(0, lineBefore - cursorLine);
+    parts.push('\n'.repeat(pad) + body);
+    cursorLine = lineBefore + countLines(body) - 1;
+  }
+
+  if (parts.length === 0) {
+    return {
+      relPath,
+      lang,
+      mtimeMs: stat.mtimeMs,
+      byteSize: stat.byteSize,
+      contentHash: sha1Hex(source),
+      loc: countLines(source),
+      layer: inferLayer(relPath),
+      parseError: null,
+      symbols: [],
+      edges: [],
+      entities: [],
+      entityRelations: [],
+      loopIoSites: [],
+      callSites: [],
+      hygieneIssues: [],
+      reexports: [],
+    };
+  }
+
+  const virtualName = hasTs ? `${relPath}.ts` : `${relPath}.js`;
+  const virtualSource = parts.join('\n');
+  const rec = extractTsFile(repoRoot, virtualName, virtualSource, stat, lang);
+  // Restore real SFC path and contentHash / loc.
+  const fixedSymbols = rec.symbols.map((s) => ({
+    ...s,
+    fqn: s.fqn.replace(virtualName, relPath),
+  }));
+  return {
+    ...rec,
+    relPath,
+    lang,
+    contentHash: sha1Hex(source),
+    loc: countLines(source),
+    symbols: fixedSymbols,
+  };
+}

@@ -1,0 +1,183 @@
+import type { Node as SyntaxNode } from 'web-tree-sitter';
+import { inferLayer } from '../../core/paths.js';
+import {
+  countLines,
+  normalizeEntityName,
+  sha1Hex,
+  type ExtractedEntity,
+  type ExtractedEntityField,
+  type ExtractedEntityRelation,
+  type ExtractedFileRecord,
+} from '../protocol.js';
+import { parseSource } from '../wasm-loader.js';
+import type { EntityProvider } from './protocol.js';
+
+function cleanSqlIdent(raw: string): string {
+  return raw.replace(/^[`"[]|[`"\]]$/g, '').trim();
+}
+
+function parseSqlColumnDef(
+  colNode: SyntaxNode,
+  tableName: string,
+  tableNorm: string,
+): { field: ExtractedEntityField; relation?: ExtractedEntityRelation } | null {
+  const nameNode = colNode.childForFieldName('name') ?? colNode.namedChildren.find((c) => c.type === 'identifier');
+  if (!nameNode) return null;
+  const colName = cleanSqlIdent(nameNode.text);
+  const typeNode = colNode.childForFieldName('type');
+  const colType = typeNode?.text.replace(/\s+/g, ' ') ?? 'unknown';
+  const upper = colNode.text.toUpperCase();
+  const isPk = /\bPRIMARY\s+KEY\b/.test(upper);
+  const required = isPk || /\bNOT\s+NULL\b/.test(upper);
+  const line = colNode.startPosition.row + 1;
+
+  const refIdx = colNode.namedChildren.findIndex((c) => c.type === 'keyword_references');
+  let relation: ExtractedEntityRelation | undefined;
+  let refEntity: string | undefined;
+  let refField: string | undefined;
+  if (refIdx >= 0) {
+    const objRef = colNode.namedChildren.slice(refIdx + 1).find((c) => c.type === 'object_reference');
+    const colRef = colNode.namedChildren.slice(refIdx + 1).find((c) => c.type === 'identifier' && c !== nameNode);
+    if (objRef) {
+      refEntity = cleanSqlIdent(objRef.text.split('.').pop() ?? objRef.text);
+      refField = colRef ? cleanSqlIdent(colRef.text) : 'id';
+      relation = {
+        fromEntity: tableName,
+        fromNorm: tableNorm,
+        fromField: colName,
+        toEntity: refEntity,
+        toNorm: normalizeEntityName(refEntity),
+        toField: refField,
+        cardinality: 'N:1',
+        line,
+      };
+    }
+  }
+
+  return {
+    field: { name: colName, type: colType, required, pk: isPk || undefined, refEntity, refField },
+    relation,
+  };
+}
+
+export async function extractSqlFile(
+  _repoRoot: string,
+  relPath: string,
+  source: string,
+  stat: { mtimeMs: number; byteSize: number },
+): Promise<ExtractedFileRecord> {
+  const parsed = await parseSource('sql', source);
+  const entities: ExtractedEntity[] = [];
+  const entityRelations: ExtractedEntityRelation[] = [];
+
+  try {
+    const root = parsed.tree.rootNode;
+    const walk = (node: SyntaxNode): void => {
+      if (node.type === 'create_table') {
+        const objRef = node.namedChildren.find((c) => c.type === 'object_reference');
+        if (!objRef) return;
+        const tableName = cleanSqlIdent(objRef.text.split('.').pop() ?? objRef.text);
+        const tableNorm = normalizeEntityName(tableName);
+        const startLine = node.startPosition.row + 1;
+        const endLine = node.endPosition.row + 1;
+        const fields: ExtractedEntityField[] = [];
+
+        const colsNode = node.namedChildren.find((c) => c.type === 'column_definitions');
+        if (colsNode) {
+          for (const child of colsNode.namedChildren) {
+            if (child.type === 'column_definition') {
+              const res = parseSqlColumnDef(child, tableName, tableNorm);
+              if (res) {
+                fields.push(res.field);
+                if (res.relation) entityRelations.push(res.relation);
+              }
+            } else {
+              const fkMatch = /FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_."`]+)\s*\(([^)]+)\)/i.exec(
+                child.text,
+              );
+              if (fkMatch) {
+                const fromField = cleanSqlIdent(fkMatch[1]!);
+                const toTable = cleanSqlIdent(fkMatch[2]!.split('.').pop() ?? fkMatch[2]!);
+                const toField = cleanSqlIdent(fkMatch[3]!);
+                entityRelations.push({
+                  fromEntity: tableName,
+                  fromNorm: tableNorm,
+                  fromField,
+                  toEntity: toTable,
+                  toNorm: normalizeEntityName(toTable),
+                  toField,
+                  cardinality: 'N:1',
+                  line: child.startPosition.row + 1,
+                });
+              }
+            }
+          }
+        }
+
+        entities.push({
+          name: tableName,
+          normName: tableNorm,
+          sourceKind: 'sql_table',
+          startLine,
+          endLine,
+          fields,
+          meta: { provider: 'sql-ddl' },
+        });
+        return;
+      }
+
+      for (let i = 0; i < node.namedChildCount; i++) {
+        const c = node.namedChild(i);
+        if (c) walk(c);
+      }
+    };
+
+    walk(root);
+
+    const alterRe =
+      /ALTER\s+TABLE\s+([A-Za-z0-9_."`]+)\s+ADD\s+(?:CONSTRAINT\s+\S+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_."`]+)\s*\(([^)]+)\)/gi;
+    let am: RegExpExecArray | null;
+    while ((am = alterRe.exec(source)) !== null) {
+      const fromTable = cleanSqlIdent(am[1]!.split('.').pop() ?? am[1]!);
+      const fromField = cleanSqlIdent(am[2]!);
+      const toTable = cleanSqlIdent(am[3]!.split('.').pop() ?? am[3]!);
+      const toField = cleanSqlIdent(am[4]!);
+      entityRelations.push({
+        fromEntity: fromTable,
+        fromNorm: normalizeEntityName(fromTable),
+        fromField,
+        toEntity: toTable,
+        toNorm: normalizeEntityName(toTable),
+        toField,
+        cardinality: 'N:1',
+        line: countLines(source.slice(0, am.index)),
+      });
+    }
+
+    return {
+      relPath,
+      lang: 'sql',
+      mtimeMs: stat.mtimeMs,
+      byteSize: stat.byteSize,
+      contentHash: sha1Hex(source),
+      loc: countLines(source),
+      layer: inferLayer(relPath),
+      parseError: root.hasError ? 'SQL syntax error detected' : null,
+      symbols: [],
+      edges: [],
+      entities,
+      entityRelations,
+      loopIoSites: [],
+    };
+  } finally {
+    parsed.dispose();
+  }
+}
+
+export const sqlDdlProvider: EntityProvider = {
+  id: 'sql-ddl',
+  label: 'SQL DDL Migrations',
+  detect(_repoRoot, relFiles) {
+    return relFiles.some((f) => f.toLowerCase().endsWith('.sql'));
+  },
+};

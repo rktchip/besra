@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+# Besra macOS / Linux Installer
+# Usage: curl -fsSL https://raw.githubusercontent.com/rktchip/besra/master/install.sh | bash
+# Options: --repo-url URL --install-dir DIR --ref REF --agents SPEC --client SPEC
+#          --readonly --local-llm --profile solo|strict --mode mcp|cli --hooks
+#          --repo-path DIR --force-rebuild --skip-mcp --uninstall --purge-data
+set -euo pipefail
+
+REPO_URL="${BESRA_REPO_URL:-https://github.com/rktchip/besra.git}"
+REF=""
+AGENTS=""
+CLIENT=""
+READONLY=0
+LOCAL_LLM=0
+PROFILE="solo"
+MODE="mcp"
+HOOKS=0
+REPO_PATH=""
+FORCE_REBUILD=0
+SKIP_MCP=0
+UNINSTALL=0
+PURGE_DATA=0
+
+OS_NAME="$(uname -s)"
+if [[ "$OS_NAME" == "Darwin" ]]; then
+  DATA_DIR="${BESRA_DATA_DIR:-$HOME/Library/Application Support/besra}"
+else
+  XDG_BASE="${XDG_DATA_HOME:-$HOME/.local/share}"
+  DATA_DIR="${BESRA_DATA_DIR:-$XDG_BASE/besra}"
+fi
+INSTALL_DIR="${BESRA_INSTALL_DIR:-$DATA_DIR/app}"
+
+usage() {
+  cat <<'EOF'
+Usage: install.sh [options]
+  --repo-url URL        Git repository URL
+  --install-dir DIR     App clone directory (default: <dataDir>/app)
+  --ref REF             Pin branch or tag
+  --agents SPEC         Comma-separated ids, "all", "none", or "auto"
+  --client SPEC         Alias for --agents
+  --readonly            Register besra serve --readonly (4 tools)
+  --local-llm           Register besra serve --local-llm (compact schemas)
+  --profile solo|strict Default profile for --repo-path init (default: solo)
+  --mode mcp|cli        Init mode (default: mcp)
+  --hooks               Wire opt-in PreToolUse/PostToolUse hooks for --repo-path
+  --repo-path DIR       Run besra init inside DIR after install
+  --force-rebuild       Rebuild even when already at latest SHA
+  --skip-mcp            Skip global MCP client wiring
+  --uninstall           Remove Besra from all global agents, npm, and app dir
+  --purge-data          With --uninstall, also delete cached DBs/undo data
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo-url) REPO_URL="$2"; shift 2 ;;
+    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    --ref) REF="$2"; shift 2 ;;
+    --agents) AGENTS="$2"; shift 2 ;;
+    --client) CLIENT="$2"; shift 2 ;;
+    --readonly) READONLY=1; shift ;;
+    --local-llm) LOCAL_LLM=1; shift ;;
+    --profile) PROFILE="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    --hooks) HOOKS=1; shift ;;
+    --repo-path) REPO_PATH="$2"; shift 2 ;;
+    --force-rebuild) FORCE_REBUILD=1; shift ;;
+    --skip-mcp) SKIP_MCP=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --purge-data) PURGE_DATA=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+if [[ -z "$AGENTS" && -n "$CLIENT" ]]; then
+  AGENTS="$CLIENT"
+fi
+if [[ -z "$AGENTS" ]]; then
+  AGENTS="auto"
+fi
+
+case "$PROFILE" in
+  solo|strict) ;;
+  *) echo "Invalid --profile '$PROFILE'. Expected: solo|strict" >&2; exit 1 ;;
+esac
+
+case "$MODE" in
+  mcp|cli) ;;
+  *) echo "Invalid --mode '$MODE'. Expected: mcp|cli" >&2; exit 1 ;;
+esac
+
+# Validate agent spec and handle global MCP wire/unwire/uninstall via inline Node ESM.
+manage_mcp() {
+  local action="$1"
+  local entry="${2:-}"
+  BESRA_ACTION="$action" \
+  BESRA_ENTRY="$entry" \
+  BESRA_AGENTS="$AGENTS" \
+  BESRA_READONLY="$READONLY" \
+  BESRA_LOCAL_LLM="$LOCAL_LLM" \
+  node --input-type=module - <<'NODE_EOF'
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const home = os.homedir();
+const action = process.env.BESRA_ACTION || 'sync';
+const entry = process.env.BESRA_ENTRY || '';
+const specRaw = (process.env.BESRA_AGENTS || 'auto').trim();
+const readOnly = process.env.BESRA_READONLY === '1';
+const localLlm = process.env.BESRA_LOCAL_LLM === '1';
+
+const defs = [
+  { id: 'antigravity', format: 'json', key: 'mcpServers', cfg: path.join(home, '.gemini', 'config', 'mcp_config.json'), detect: [path.join(home, '.gemini', 'config'), path.join(home, '.gemini', 'antigravity')] },
+  { id: 'claude', format: 'json', key: 'mcpServers', cfg: path.join(home, '.claude.json'), detect: [path.join(home, '.claude'), path.join(home, '.claude.json')] },
+  { id: 'cursor', format: 'json', key: 'mcpServers', cfg: path.join(home, '.cursor', 'mcp.json'), detect: [path.join(home, '.cursor')] },
+  { id: 'codex', format: 'toml', key: '', cfg: path.join(home, '.codex', 'config.toml'), detect: [path.join(home, '.codex')] },
+  { id: 'windsurf', format: 'json', key: 'mcpServers', cfg: path.join(home, '.codeium', 'windsurf', 'mcp_config.json'), detect: [path.join(home, '.codeium', 'windsurf'), path.join(home, '.windsurf')] },
+  { id: 'gemini-cli', format: 'json', key: 'mcpServers', cfg: path.join(home, '.gemini', 'settings.json'), detect: [path.join(home, '.gemini', 'settings.json')] },
+  { id: 'opencode', format: 'opencode', key: 'mcp', cfg: path.join(home, '.config', 'opencode', 'opencode.json'), detect: [path.join(home, '.config', 'opencode'), path.join(home, '.opencode')] },
+  { id: 'continue', format: 'json', key: 'mcpServers', cfg: path.join(home, '.continue', 'config.json'), detect: [path.join(home, '.continue')] },
+  { id: 'kiro', format: 'json', key: 'mcpServers', cfg: path.join(home, '.kiro', 'settings', 'mcp.json'), detect: [path.join(home, '.kiro')] },
+];
+
+const validIds = new Set(defs.map((d) => d.id));
+function resolveSelected() {
+  const lower = specRaw.toLowerCase();
+  if (lower === 'all') return new Set(validIds);
+  if (lower === 'none') return new Set();
+  if (lower === 'auto') {
+    const det = new Set();
+    for (const d of defs) {
+      if (d.detect.some((p) => fs.existsSync(p))) det.add(d.id);
+    }
+    if (det.size === 0) det.add('antigravity');
+    return det;
+  }
+  const out = new Set();
+  for (const part of specRaw.split(',')) {
+    let id = part.trim().toLowerCase();
+    if (!id) continue;
+    if (id === 'gemini') id = 'gemini-cli';
+    if (!validIds.has(id)) {
+      console.error(`Unknown agent id '${id}'. Known: ${[...validIds].join(', ')}`);
+      process.exit(1);
+    }
+    out.add(id);
+  }
+  return out;
+}
+
+function installAgent(d, serverArgs) {
+  fs.mkdirSync(path.dirname(d.cfg), { recursive: true });
+  const prev = fs.existsSync(d.cfg) ? fs.readFileSync(d.cfg, 'utf8') : '';
+  if (d.format === 'toml') {
+    const block = [
+      '# besra:start',
+      '[mcp_servers.besra]',
+      'command = "node"',
+      `args = [${serverArgs.map((s) => JSON.stringify(s)).join(', ')}]`,
+      '# besra:end',
+    ].join('\n');
+    const si = prev.indexOf('# besra:start');
+    const ei = prev.indexOf('# besra:end');
+    const next = si >= 0 && ei > si
+      ? prev.slice(0, si) + block + prev.slice(ei + '# besra:end'.length)
+      : prev.length === 0 ? block + '\n' : prev + (prev.endsWith('\n') ? '\n' : '\n\n') + block + '\n';
+    if (prev === next) return 'up to date';
+    fs.writeFileSync(d.cfg, next, 'utf8');
+    return 'installed';
+  }
+  let obj = {};
+  if (prev.trim()) {
+    try { obj = JSON.parse(prev); } catch { obj = {}; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) obj = {};
+  const bag = obj[d.key] && typeof obj[d.key] === 'object' && !Array.isArray(obj[d.key]) ? { ...obj[d.key] } : {};
+  bag.besra = d.format === 'opencode'
+    ? { type: 'local', command: ['node', ...serverArgs] }
+    : { command: 'node', args: serverArgs };
+  obj[d.key] = bag;
+  const next = JSON.stringify(obj, null, 2) + '\n';
+  if (prev === next) return 'up to date';
+  fs.writeFileSync(d.cfg, next, 'utf8');
+  return 'installed';
+}
+
+function uninstallAgent(d) {
+  if (!fs.existsSync(d.cfg)) return 'skipped';
+  try {
+    const prev = fs.readFileSync(d.cfg, 'utf8');
+    if (d.format === 'toml') {
+      const si = prev.indexOf('# besra:start');
+      const ei = prev.indexOf('# besra:end');
+      if (si >= 0 && ei > si) {
+        let end = ei + '# besra:end'.length;
+        if (prev[end] === '\n') end++;
+        const before = prev.slice(0, si).replace(/\n+$/, '');
+        const after = prev.slice(end).replace(/^\n+/, '');
+        const next = before && after ? `${before}\n\n${after}` : before ? `${before}\n` : after;
+        fs.writeFileSync(d.cfg, next, 'utf8');
+        return 'removed';
+      }
+      return 'skipped';
+    }
+    const obj = JSON.parse(prev);
+    if (obj && obj[d.key] && typeof obj[d.key] === 'object' && Object.prototype.hasOwnProperty.call(obj[d.key], 'besra')) {
+      delete obj[d.key].besra;
+      fs.writeFileSync(d.cfg, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+      return 'removed';
+    }
+  } catch { /* ignore malformed user config */ }
+  return 'skipped';
+}
+
+if (action === 'uninstall') {
+  const removed = [];
+  for (const d of defs) {
+    if (uninstallAgent(d) === 'removed') removed.push(d.id);
+  }
+  console.log('Agents cleaned: ' + (removed.length ? removed.join(', ') : 'none configured'));
+  process.exit(0);
+}
+
+const selected = resolveSelected();
+const serverArgs = ['--no-warnings=ExperimentalWarning', entry, 'serve'];
+if (readOnly) serverArgs.push('--readonly');
+if (localLlm) serverArgs.push('--local-llm');
+
+let wired = 0;
+let current = 0;
+let removed = 0;
+const lines = [];
+for (const d of defs) {
+  if (selected.has(d.id)) {
+    const st = installAgent(d, serverArgs);
+    if (st === 'installed') wired++; else current++;
+    lines.push(`${d.id}:${st}`);
+  } else {
+    const st = uninstallAgent(d);
+    if (st === 'removed') removed++;
+    if (st === 'removed') lines.push(`${d.id}:removed`);
+  }
+}
+console.log(`${wired} wired, ${current} current, ${removed} removed` + (lines.length ? ` (${lines.join(', ')})` : ''));
+NODE_EOF
+}
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  if command -v node >/dev/null 2>&1; then
+    manage_mcp uninstall
+  fi
+  if command -v npm >/dev/null 2>&1; then
+    npm rm -g besra >/dev/null 2>&1 || true
+  fi
+  if [[ -d "$INSTALL_DIR" ]]; then
+    rm -rf "$INSTALL_DIR"
+  fi
+  if [[ "$PURGE_DATA" -eq 1 && -d "$DATA_DIR" ]]; then
+    rm -rf "$DATA_DIR"
+    echo "Data purged: $DATA_DIR"
+  elif [[ -d "$DATA_DIR" ]]; then
+    echo "Data preserved: $DATA_DIR (pass --purge-data to delete cached DBs/undo)"
+  fi
+  echo "Uninstalled Besra from $INSTALL_DIR."
+  exit 0
+fi
+
+# 1. Prerequisites: git + node >= 22.18 + npm
+command -v git >/dev/null 2>&1 || { echo "Missing required command: git" >&2; exit 1; }
+command -v node >/dev/null 2>&1 || { echo "Missing required command: node (>= 22.18.0)" >&2; exit 1; }
+command -v npm >/dev/null 2>&1 || { echo "Missing required command: npm" >&2; exit 1; }
+
+NODE_VER="$(node -p "process.versions.node")"
+node -e '
+const [maj, min] = process.versions.node.split(".").map(Number);
+if (maj < 22 || (maj === 22 && min < 18)) {
+  console.error("Node.js >= 22.18.0 required (found " + process.versions.node + ")");
+  process.exit(1);
+}
+'
+echo "1/5  git + node >= 22.18    OK (node $NODE_VER)"
+
+# 2. Clone / update with --recurse-submodules + detached HEAD recovery to master
+mkdir -p "$(dirname "$INSTALL_DIR")"
+BEFORE_SHA=""
+AFTER_SHA=""
+REPO_STATUS=""
+if [[ -d "$INSTALL_DIR/.git" ]]; then
+  BEFORE_SHA="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  if [[ -n "$REF" ]]; then
+    git -C "$INSTALL_DIR" fetch -q origin "$REF"
+    git -C "$INSTALL_DIR" checkout -q FETCH_HEAD
+    git -C "$INSTALL_DIR" submodule update --init --recursive
+    AFTER_SHA="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+    REPO_STATUS="checked out $REF ($AFTER_SHA)"
+  else
+    if ! git -C "$INSTALL_DIR" symbolic-ref -q HEAD >/dev/null 2>&1; then
+      git -C "$INSTALL_DIR" checkout -q master
+    fi
+    git -C "$INSTALL_DIR" pull --ff-only
+    git -C "$INSTALL_DIR" submodule update --init --recursive
+    AFTER_SHA="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+    if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" == "$AFTER_SHA" ]]; then
+      REPO_STATUS="already at $AFTER_SHA"
+    else
+      REPO_STATUS="updated ($BEFORE_SHA -> $AFTER_SHA)"
+    fi
+  fi
+else
+  if [[ -n "$REF" ]]; then
+    git clone --recurse-submodules --branch "$REF" "$REPO_URL" "$INSTALL_DIR"
+  else
+    git clone --recurse-submodules "$REPO_URL" "$INSTALL_DIR"
+  fi
+  AFTER_SHA="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  REPO_STATUS="cloned ($AFTER_SHA)"
+fi
+echo "2/5  repo + submodules      $REPO_STATUS"
+
+# 3. Install, build & link (skip when already at latest SHA unless --force-rebuild)
+BESRA_ENTRY="$INSTALL_DIR/dist/bin/besra.js"
+if [[ "$FORCE_REBUILD" -eq 0 && "$REPO_STATUS" == already\ at\ * && -d "$INSTALL_DIR/node_modules" && -f "$BESRA_ENTRY" ]] && command -v besra >/dev/null 2>&1; then
+  echo "3/5  npm ci + build + link  up to date (build skipped)"
+else
+  (cd "$INSTALL_DIR" && npm ci && npm run build && npm link)
+  echo "3/5  npm ci + build + link  OK"
+fi
+
+# 4. Verify with besra doctor (+ optional --repo-path init)
+node --no-warnings=ExperimentalWarning "$BESRA_ENTRY" doctor --cwd "$INSTALL_DIR" >/dev/null
+if [[ -n "$REPO_PATH" ]]; then
+  INIT_ARGS=("--cwd" "$REPO_PATH" "--profile" "$PROFILE" "--mode" "$MODE")
+  if [[ "$HOOKS" -eq 1 ]]; then INIT_ARGS+=("--hooks"); fi
+  if [[ "$READONLY" -eq 1 ]]; then INIT_ARGS+=("--readonly"); fi
+  if [[ "$LOCAL_LLM" -eq 1 ]]; then INIT_ARGS+=("--local-llm"); fi
+  if [[ "$AGENTS" != "none" ]]; then INIT_ARGS+=("--client" "$AGENTS"); fi
+  node --no-warnings=ExperimentalWarning "$BESRA_ENTRY" init "${INIT_ARGS[@]}" >/dev/null
+  echo "4/5  besra doctor + init    OK (initialized $REPO_PATH)"
+else
+  echo "4/5  besra doctor           OK"
+fi
+
+# 5. Wire global MCP configs (never touches .git/config)
+if [[ "$SKIP_MCP" -eq 1 || "$MODE" == "cli" ]]; then
+  echo "5/5  MCP client wiring      skipped (existing configs untouched)"
+else
+  MCP_OUT="$(manage_mcp sync "$BESRA_ENTRY")"
+  echo "5/5  MCP client wiring      $MCP_OUT"
+fi
+
+echo ""
+echo "App dir:  $INSTALL_DIR ($AFTER_SHA)"
+echo "Data dir: $DATA_DIR"
+echo "Repo-scoped clients: copilot, roo, aider, zed, amazonq, junie, local"
+echo "  (run: besra init --client <name> inside the target repo)"
+echo "Done. Zero background watchers; storeSource permanently OFF."

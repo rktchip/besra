@@ -1,0 +1,14 @@
+{
+  "name": "mini-crm-fixture",
+  "version": "1.0.0",
+  "dependencies": {
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  },
+  "scripts": {
+    "test": "node --test ts/tests/deals.test.ts",
+    "typecheck": "tsc --noEmit -p ts/tsconfig.json"
+  }
+}

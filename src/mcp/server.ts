@@ -1,0 +1,234 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { McpStdioServer, type McpToolDefinition } from '../adapters/agy-fast.js';
+import { closeAllStores } from '../adapters/sqlite-store.js';
+import { readHandoffSnapshotLine } from '../cli/decide.js';
+import { detectRepoStacks, type BesraProfile } from '../core/config.js';
+import { normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
+import { extractRuntimeManifest, formatSessionManifestLine } from '../extractors/manifest-extractor.js';
+import { runApplyEditsTool } from '../tools/apply-edits.js';
+import { runArchMapTool, type ArchMapInput } from '../tools/arch-map.js';
+import { runBatchSearchTool } from '../tools/batch-search.js';
+import { runReadSlicesTool } from '../tools/read-slices.js';
+import { runChecksTool, type BesraRunChecksInput } from '../tools/run-checks.js';
+
+export const BESRA_VERSION = '0.1.0';
+
+export interface BesraServerOptions {
+  readOnly?: boolean;
+  localLlm?: boolean;
+  fastKernel?: boolean;
+  profile?: BesraProfile;
+  defaultCwd?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: boolean }): McpToolDefinition[] {
+  if (opts?.localLlm) {
+    const localDefs: McpToolDefinition[] = [
+      {
+        name: 'arch_map',
+        description: 'Map repo or `target` (<=1.5KB).',
+        inputSchema: { type: 'object', properties: { target: { type: 'string' }, cwd: { type: 'string' } } },
+      },
+      {
+        name: 'batch_search',
+        description: 'Search text/glob (<=4KB).',
+        inputSchema: { type: 'object', required: ['queries'], properties: { queries: { type: 'array', items: { type: 'object' } }, cwd: { type: 'string' } } },
+      },
+      {
+        name: 'read_slices',
+        description: 'Read symbols/lines (<=4KB).',
+        inputSchema: { type: 'object', properties: { symbols: { type: 'array', items: { type: 'string' } }, lineRanges: { type: 'array', items: { type: 'string' } }, cwd: { type: 'string' } } },
+      },
+    ];
+    if (!opts?.readOnly) {
+      localDefs.push({
+        name: 'apply_edits',
+        description: 'Edit files atomically.',
+        inputSchema: { type: 'object', required: ['edits'], properties: { edits: { type: 'array', items: { type: 'object' } }, cwd: { type: 'string' } } },
+      });
+    }
+    localDefs.push({
+      name: 'run_checks',
+      description: 'Run tests/arch_check (<=4KB).',
+      inputSchema: { type: 'object', properties: { commands: { type: 'array', items: { type: 'object' } }, cwd: { type: 'string' } } },
+    });
+    return localDefs;
+  }
+
+  const defs: McpToolDefinition[] = [
+    {
+      name: 'arch_map',
+      description: 'Overview `()` or auto card `(target)` (<=2.5KB). Explicit `mode` optional.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', enum: ['auto', 'compact', 'area', 'flow', 'entity', 'reuse', 'docs', 'path', 'file', 'impact', 'handoff'] },
+          target: { type: 'string' },
+          queries: { type: 'array', items: { type: 'object' } },
+          cwd: { type: 'string' },
+        },
+      },
+    },
+    {
+      name: 'batch_search',
+      description: '1-20 rg/glob/git queries (<=8.8KB).',
+      inputSchema: {
+        type: 'object',
+        required: ['queries'],
+        properties: {
+          cwd: { type: 'string' },
+          includeGenerated: { type: 'boolean' },
+          queries: { type: 'array', items: { type: 'object' } },
+        },
+      },
+    },
+    {
+      name: 'read_slices',
+      description: 'Symbol/range reads (<=8.8KB, deduped).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          symbols: { type: 'array', items: { type: 'string' } },
+          lineRanges: { type: 'array', items: { type: 'string' } },
+          slices: { type: 'array', items: { type: 'object' } },
+          force: { type: 'boolean' },
+        },
+      },
+    },
+  ];
+
+  if (!opts?.readOnly) {
+    defs.push({
+      name: 'apply_edits',
+      description: 'Atomic multi-edit + undo + delta.',
+      inputSchema: {
+        type: 'object',
+        required: ['edits'],
+        properties: {
+          cwd: { type: 'string' },
+          edits: { type: 'array', items: { type: 'object' } },
+          dryRun: { type: 'boolean' },
+          verify: { type: 'string' },
+        },
+      },
+    });
+  }
+
+  defs.push({
+    name: 'run_checks',
+    description: '1-12 checks + arch_check (45s, condensed).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string' },
+        commands: { type: 'array', items: { type: 'object' } },
+        affectedTests: { type: 'boolean' },
+        raw: { type: 'boolean' },
+        archCheck: { type: 'object' },
+      },
+    },
+  });
+
+  return defs;
+}
+
+export function buildSessionStartSnapshot(repoRoot: string): string {
+  const root = normalizeRepoRoot(repoRoot);
+  const files = walkRepoSourceFiles(root, [], { maxFiles: 2000 });
+  const stacks = detectRepoStacks(root, files);
+  const manifestLine = formatSessionManifestLine(extractRuntimeManifest(root));
+  const handoffLine = readHandoffSnapshotLine(root);
+  const lines = [
+    `[besra] ${root} | ${stacks.join(', ') || 'auto'} (${files.length} files)`,
+  ];
+  if (manifestLine) lines.push(manifestLine);
+  if (handoffLine) lines.push(handoffLine);
+  return lines.join('\n');
+}
+
+export function loadAgentsTemplate(): string {
+  const candidate = path.resolve(import.meta.dirname, '..', 'templates', 'AGENTS.md');
+  if (fs.existsSync(candidate)) {
+    return fs.readFileSync(candidate, 'utf8');
+  }
+  return '';
+}
+
+export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioServer {
+  let defaultCwd = normalizeRepoRoot(opts.defaultCwd ?? process.cwd());
+  const server = new McpStdioServer({
+    name: 'besra',
+    version: BESRA_VERSION,
+    onWorkspaceRoots: (roots) => {
+      if (roots.length > 0 && roots[0]) {
+        defaultCwd = normalizeRepoRoot(roots[0]);
+      }
+    },
+    shouldRequestRoots: (_toolName, args) => typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd),
+  });
+
+  const defs = getBesraToolDefinitions({ readOnly: opts.readOnly, localLlm: opts.localLlm });
+  const localCap = opts.localLlm ? 4096 : undefined;
+  const findDef = (name: string): McpToolDefinition => {
+    const d = defs.find((x) => x.name === name);
+    if (!d) throw new Error(`Missing tool definition: ${name}`);
+    return d;
+  };
+
+  server.registerTool(findDef('arch_map'), async (args) => {
+    const input = args as ArchMapInput;
+    return runArchMapTool(
+      opts.localLlm ? { target: input.target, cwd: input.cwd, maxBytes: 1536 } : input,
+      { defaultCwd, env: opts.env, fastKernel: opts.fastKernel },
+    );
+  });
+
+  server.registerTool(findDef('batch_search'), async (args) => {
+    const res = await runBatchSearchTool(args as unknown as Parameters<typeof runBatchSearchTool>[0], { defaultCwd });
+    return localCap && res.text.length > localCap ? { ...res, text: res.text.slice(0, localCap) } : res;
+  });
+
+  server.registerTool(findDef('read_slices'), async (args) => {
+    const input = args as unknown as Parameters<typeof runReadSlicesTool>[0];
+    return runReadSlicesTool(localCap ? { ...input, maxChars: Math.min(input.maxChars ?? localCap, localCap) } : input, { defaultCwd, env: opts.env });
+  });
+
+  if (!opts.readOnly) {
+    server.registerTool(findDef('apply_edits'), async (args) => {
+      return runApplyEditsTool(args as unknown as Parameters<typeof runApplyEditsTool>[0], {
+        defaultCwd,
+        env: opts.env,
+      });
+    });
+  }
+
+  server.registerTool(findDef('run_checks'), async (args) => {
+    return runChecksTool(args as BesraRunChecksInput, {
+      defaultCwd,
+      env: opts.env,
+      fastKernel: opts.fastKernel,
+      profile: opts.profile,
+    });
+  });
+
+  return server;
+}
+
+export function startBesraStdioServer(opts: BesraServerOptions = {}): void {
+  const server = createBesraMcpServer(opts);
+  const cleanup = (): void => {
+    closeAllStores();
+  };
+  process.once('SIGINT', () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.once('SIGTERM', () => {
+    cleanup();
+    process.exit(0);
+  });
+  server.listen(process.stdin, process.stdout, cleanup);
+}

@@ -1,0 +1,37 @@
+{
+  "name": "besra",
+  "version": "0.1.0",
+  "description": "Universal zero-VM local MCP server and architecture engine for coding agents",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist/bin/**/*.js",
+    "dist/src/**/*.js",
+    "dist/src/store/schema.sql",
+    "dist/src/templates/AGENTS.md",
+    "AGENTS.template.md",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "bin": {
+    "besra": "./dist/bin/besra.js"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "dependencies": {
+    "@lumis-sh/wasm-sql": "0.26.8",
+    "@repomix/tree-sitter-wasms": "0.1.19",
+    "typescript": "5.8.3",
+    "web-tree-sitter": "0.27.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node scripts/copy-assets.mjs",
+    "test": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node scripts/copy-assets.mjs && node --no-warnings=ExperimentalWarning --test dist/tests/*.test.js",
+    "besra": "node --no-warnings=ExperimentalWarning dist/bin/besra.js",
+    "serve": "node --no-warnings=ExperimentalWarning dist/bin/besra.js serve"
+  }
+}

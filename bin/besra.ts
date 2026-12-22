@@ -1,0 +1,314 @@
+#!/usr/bin/env node
+import { closeAllStores, openRepoStore } from '../src/adapters/sqlite-store.js';
+import { runBesraBench } from '../src/cli/bench.js';
+import { clearBesraHandoff, runBesraDecide, saveBesraHandoff } from '../src/cli/decide.js';
+import { runDiffVerify } from '../src/cli/diff-verify.js';
+import { runBesraDoctor } from '../src/cli/doctor.js';
+import { evaluatePreToolGuard, runPostEditGuard } from '../src/cli/guard.js';
+import { runBesraInit, ALL_CLIENT_NAMES, type BesraClient, type BesraInitMode } from '../src/cli/init.js';
+import { runBesraReport } from '../src/cli/report.js';
+import type { BesraProfile } from '../src/core/config.js';
+import { runBesraSchemaDiff } from '../src/cli/schema-diff.js';
+import { ensureRepoSynced } from '../src/core/sync.js';
+import { BESRA_VERSION, startBesraStdioServer } from '../src/mcp/server.js';
+import { queryCommunitiesAndGodNodes } from '../src/store/communities.js';
+import { undoPatch } from '../src/tools/apply-edits.js';
+import { runArchMapTool, type ArchMapMode } from '../src/tools/arch-map.js';
+import { runBasicArchCheck } from '../src/tools/run-checks.js';
+
+function getFlagValue(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
+  const eq = args.find((a) => a.startsWith(`${flag}=`));
+  return eq ? eq.slice(flag.length + 1) : undefined;
+}
+
+function printHelp(): void {
+  process.stdout.write(
+    [
+      `besra v${BESRA_VERSION} — Unified local MCP & architecture engine`,
+      '',
+      'Usage:',
+      '  besra serve [--readonly] [--local-llm] [--fast-kernel] [--profile solo|strict] [--cwd <dir>]',
+      '  besra init [--cwd <dir>] [--client auto|all|<16 clients>] [--mode mcp|cli] [--local-llm] [--profile solo|strict] [--hooks] [--hooks-strict] [--git-hook] [--readonly] [--fast-kernel] [--force]',
+      '  besra map [auto|compact|area|flow|entity|reuse|docs|path|file|impact|handoff] [target] [--cwd <dir>]',
+      '  besra check [--scope changed|all] [--profile solo|strict] [--fast-kernel] [--cwd <dir>]',
+      '  besra decide "<summary>" [--applies A,B] [--title "..."] [--cwd <dir>]',
+      '  besra handoff [--save] [--goal "..."] [--ruled-out "..."] [--next "..."] [--clear] [--cwd <dir>]',
+      '  besra diff-verify [--base <ref>] [--strict] [--cwd <dir>]',
+      '  besra report [--md] [--html] [--out <dir>] [--cwd <dir>]',
+      '  besra audit [--profile solo|strict] [--cwd <dir>]',
+      '  besra guard pre-tool [--strict] | post-edit [--file <path>] [--cwd <dir>]',
+      '  besra schema diff [--cwd <dir>] [--provider <id>] [--remote-url <url>] [--remote-file <path>]',
+      '  besra bench <path...> | --compare <baseline> <trial> [--json]',
+      '  besra undo <undoId>',
+      '  besra doctor [--cwd <dir>] [--fast-kernel]',
+      '',
+    ].join('\n'),
+  );
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const cmd = args[0];
+
+  if (!cmd || cmd === '-h' || cmd === '--help') {
+    printHelp();
+    return;
+  }
+
+  try {
+    if (cmd === 'serve') {
+      const readOnly = args.includes('--readonly');
+      const localLlm = args.includes('--local-llm');
+      const fastKernel = args.includes('--fast-kernel');
+      const rawProfile = getFlagValue(args, '--profile');
+      const profile: BesraProfile | undefined = rawProfile === 'strict' ? 'strict' : rawProfile === 'solo' ? 'solo' : undefined;
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      startBesraStdioServer({ readOnly, localLlm, fastKernel, profile, defaultCwd: cwd });
+      return;
+    }
+
+    if (cmd === 'init') {
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const force = args.includes('--force');
+      const readOnly = args.includes('--readonly');
+      const fastKernel = args.includes('--fast-kernel');
+      const rawMode = getFlagValue(args, '--mode') as BesraInitMode | undefined;
+      const mode: BesraInitMode = rawMode === 'cli' ? 'cli' : 'mcp';
+      const rawProfile = getFlagValue(args, '--profile') as BesraProfile | undefined;
+      const profile: BesraProfile = rawProfile === 'strict' ? 'strict' : 'solo';
+      const rawClient = getFlagValue(args, '--client') as BesraClient | undefined;
+      if (rawClient && !ALL_CLIENT_NAMES.includes(rawClient)) {
+        process.stderr.write(`Invalid --client "${rawClient}". Expected one of: ${ALL_CLIENT_NAMES.join(', ')}\n`);
+        process.exitCode = 1;
+        return;
+      }
+      const res = await runBesraInit(cwd, {
+        force,
+        client: rawClient,
+        mode,
+        profile,
+        hooks: args.includes('--hooks'),
+        hooksStrict: args.includes('--hooks-strict'),
+        gitHook: args.includes('--git-hook'),
+        localLlm: args.includes('--local-llm'),
+        readOnly,
+        fastKernel,
+      });
+      process.stdout.write(
+        [
+          `Initialized Besra for ${res.repoRoot}`,
+          `stacks: ${res.stacks.join(', ') || 'auto'}`,
+          `providers: ${res.providers.join(', ') || 'none'}`,
+          `mode: ${res.mode} | profile: ${res.profile} | clients: ${res.clients.join(', ')}`,
+          ...res.files.map((f) => `  [${f.client}] ${f.action}: ${f.path}`),
+          `indexed: ${res.indexedFiles} file(s) (${res.indexMs} ms)`,
+          '',
+        ].join('\n'),
+      );
+      return;
+    }
+
+    if (cmd === 'map') {
+      const mode = (args[1] && !args[1].startsWith('-') ? args[1] : 'compact') as ArchMapMode;
+      const target = args[2] && !args[2].startsWith('-') ? args[2] : undefined;
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const fastKernel = args.includes('--fast-kernel');
+      const res = await runArchMapTool({ mode, target, cwd }, { fastKernel });
+      process.stdout.write(`${res.text}\n`);
+      if (res.isError) process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === 'check') {
+      const rawScope = getFlagValue(args, '--scope');
+      const scope = rawScope === 'all' ? 'all' : 'changed';
+      const rawProfile = getFlagValue(args, '--profile');
+      const profile: BesraProfile | undefined = rawProfile === 'strict' ? 'strict' : rawProfile === 'solo' ? 'solo' : undefined;
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const fastKernel = args.includes('--fast-kernel');
+      const res = await runBasicArchCheck(cwd, scope, undefined, fastKernel, profile);
+      process.stdout.write(`${res.text}\n`);
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === 'decide') {
+      const summary = args[1];
+      if (!summary || summary.startsWith('-')) {
+        process.stderr.write('Usage: besra decide "<summary>" [--applies A,B] [--title "..."] [--cwd <dir>]\n');
+        process.exitCode = 1;
+        return;
+      }
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const title = getFlagValue(args, '--title');
+      const appliesRaw = getFlagValue(args, '--applies');
+      const appliesTo = appliesRaw ? appliesRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const res = await runBesraDecide({ cwd, summary, title, appliesTo });
+      process.stdout.write(`Recorded decision in ${res.path}\n`);
+      return;
+    }
+
+    if (cmd === 'handoff') {
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      if (args.includes('--clear')) {
+        const removed = clearBesraHandoff(cwd);
+        process.stdout.write(removed ? 'Cleared .besra/handoff.md\n' : 'No active .besra/handoff.md\n');
+        return;
+      }
+      if (args.includes('--save')) {
+        const saved = saveBesraHandoff({
+          cwd,
+          goal: getFlagValue(args, '--goal'),
+          ruledOut: getFlagValue(args, '--ruled-out'),
+          nextStep: getFlagValue(args, '--next'),
+        });
+        process.stdout.write(`Saved handoff to ${saved.path}\n`);
+        return;
+      }
+      const res = await runArchMapTool({ mode: 'handoff', cwd });
+      process.stdout.write(`${res.text}\n`);
+      return;
+    }
+
+    if (cmd === 'diff-verify') {
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const base = getFlagValue(args, '--base');
+      const strict = args.includes('--strict');
+      const res = await runDiffVerify(cwd, { base, strict });
+      process.stdout.write(`${res.text}\n`);
+      if (strict && res.hasErrors) process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === 'report') {
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const res = await runBesraReport(cwd, {
+        md: args.includes('--md'),
+        html: args.includes('--html'),
+        outDir: getFlagValue(args, '--out'),
+      });
+      process.stdout.write(
+        `Generated report (clusters=${res.clusters}, modularityQ=${res.modularityQ}, nodes=${res.nodeCount}, edges=${res.edgeCount}):\n${res.files.map((f) => `  - ${f}`).join('\n')}\n`,
+      );
+      return;
+    }
+
+    if (cmd === 'audit') {
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const rawProfile = getFlagValue(args, '--profile');
+      const profile: BesraProfile | undefined = rawProfile === 'strict' ? 'strict' : rawProfile === 'solo' ? 'solo' : undefined;
+      const store = openRepoStore(cwd);
+      await ensureRepoSynced(cwd, { store });
+      const { communities, godNodes } = queryCommunitiesAndGodNodes(store, 8, 8);
+      const check = await runBasicArchCheck(cwd, 'all', undefined, undefined, profile);
+      const out = [
+        '# Besra Audit',
+        '',
+        '## Subsystems (Label Propagation)',
+        ...communities.map((c) => `- ${c.label}: ${c.fileCount} files (hub=${c.hub}, deg=${c.hubDegree})`),
+        '',
+        '## God Nodes',
+        ...godNodes.map((g) => `- ${g.relPath} [deg=${g.degree}, bridge=${g.bridgeScore}] (${g.clusterLabel})`),
+        '',
+        check.text,
+      ];
+      process.stdout.write(`${out.join('\n')}\n`);
+      if (!check.ok) process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === 'guard') {
+      const sub = args[1];
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const readStdin = async (): Promise<string> => {
+        if (process.stdin.isTTY) return '';
+        const chunks: Buffer[] = [];
+        for await (const c of process.stdin) chunks.push(c as Buffer);
+        return Buffer.concat(chunks).toString('utf8');
+      };
+      if (sub === 'pre-tool') {
+        const raw = getFlagValue(args, '--json') ?? (await readStdin());
+        const payload = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        const decision = evaluatePreToolGuard(payload, cwd, { strict: args.includes('--strict') });
+        process.stdout.write(`${JSON.stringify(decision)}\n`);
+        return;
+      }
+      if (sub === 'post-edit') {
+        let file = getFlagValue(args, '--file') ?? '';
+        if (!file) {
+          const raw = await readStdin();
+          if (raw) {
+            try {
+              const p = JSON.parse(raw) as { tool_input?: { file_path?: string; Path?: string; path?: string } };
+              file = p.tool_input?.file_path ?? p.tool_input?.Path ?? p.tool_input?.path ?? '';
+            } catch {
+              file = '';
+            }
+          }
+        }
+        if (file) {
+          const res = await runPostEditGuard(cwd, file);
+          if (res.line) process.stdout.write(`${res.line}\n`);
+        }
+        return;
+      }
+      process.stderr.write('Usage: besra guard pre-tool|post-edit [--file <path>] [--cwd <dir>]\n');
+      process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === 'schema' && args[1] === 'diff') {
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const provider = getFlagValue(args, '--provider');
+      const remoteUrl = getFlagValue(args, '--remote-url');
+      const remoteFile = getFlagValue(args, '--remote-file');
+      const token = getFlagValue(args, '--token');
+      const res = await runBesraSchemaDiff({ cwd, provider, remoteUrl, remoteFile, token });
+      process.stdout.write(`${res.formatted}\n`);
+      if (res.result.entries.length > 0) process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === 'bench') {
+      const res = await runBesraBench(args.slice(1));
+      process.stdout.write(res.text);
+      process.exitCode = res.exitCode;
+      return;
+    }
+
+    if (cmd === 'undo') {
+      const undoId = args[1];
+      if (!undoId) {
+        process.stderr.write('Usage: besra undo <undoId>\n');
+        process.exitCode = 1;
+        return;
+      }
+      const res = await undoPatch(undoId);
+      process.stdout.write(
+        `Restored ${res.restored.length} file(s), deleted ${res.deleted.length} created file(s) in ${res.repoRoot}\n`,
+      );
+      return;
+    }
+
+    if (cmd === 'doctor') {
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const fastKernel = args.includes('--fast-kernel') ? true : undefined;
+      const report = await runBesraDoctor({ cwd, fastKernel });
+      process.stdout.write(`${report.lines.join('\n')}\n`);
+      process.exitCode = report.ok ? 0 : 1;
+      return;
+    }
+
+    process.stderr.write(`Unknown command: ${cmd}\n`);
+    printHelp();
+    process.exitCode = 1;
+  } finally {
+    if (cmd !== 'serve') {
+      closeAllStores();
+    }
+  }
+}
+
+await main();

@@ -1,0 +1,352 @@
+import * as crypto from 'node:crypto';
+import type { SupportedLang } from '../core/paths.js';
+
+export type SymbolKind =
+  | 'class'
+  | 'interface'
+  | 'struct'
+  | 'dto'
+  | 'function'
+  | 'method'
+  | 'route'
+  | 'composable'
+  | 'dao'
+  | 'ai_tool'
+  | 'constant'
+  | 'module';
+
+export type EdgeKind =
+  | 'imports'
+  | 'calls'
+  | 'extends'
+  | 'implements'
+  | 'queries_entity'
+  | 'mutates_entity'
+  | 'exposes_route'
+  | 'consumes_route'
+  | 'provides_di'
+  | 'injects_di'
+  | 'documents';
+
+export type EdgeConfidence = 'extracted' | 'inferred';
+
+export type EntitySourceKind =
+  | 'sql_table'
+  | 'laravel_migration'
+  | 'eloquent_model'
+  | 'orm_model'
+  | 'prisma_model'
+  | 'drizzle_table'
+  | 'room_entity'
+  | 'pocketbase_collection'
+  | 'api_dto'
+  | 'ai_schema';
+
+export type EntityCardinality = '1:1' | '1:N' | 'N:1' | 'M:N' | 'maps_to';
+
+export interface SymbolParamSpec {
+  params: string[];
+  minArgs: number;
+  maxArgs: number | null;
+  hasKwargs: boolean;
+}
+
+export interface ExtractedCallSite {
+  calleeName: string;
+  calleeFilePath: string;
+  positionalCount: number;
+  keywordNames: string[];
+  hasStarArgs: boolean;
+  hasDoubleStar: boolean;
+  line: number;
+}
+
+export interface ExtractedHygieneIssue {
+  kind: 'swallowed_error' | 'unreasoned_suppression' | 'env_key' | 'client_server_leak';
+  line: number;
+  snippet: string;
+}
+
+export interface ExtractedReexport {
+  exportName: string;
+  targetFilePath: string;
+  origName: string;
+  isStar: boolean;
+  line: number;
+}
+
+export interface ExtractedSymbol {
+  fqn: string;
+  name: string;
+  kind: SymbolKind;
+  signature: string;
+  startLine: number;
+  endLine: number;
+  isExported: boolean;
+  bodyHash?: string;
+  normAstHash?: string;
+  loc: number;
+  paramSpec?: SymbolParamSpec;
+  shingles?: string[];
+  lshBands?: string;
+  constValue?: string;
+}
+
+export interface ExtractedEdge {
+  fromSymbolFqn?: string;
+  toFqPath?: string;
+  toFqn: string;
+  kind: EdgeKind;
+  confidence?: EdgeConfidence;
+  line: number;
+}
+
+export interface ExtractedDocSection {
+  heading: string;
+  slug: string;
+  level: number;
+  startLine: number;
+  endLine: number;
+  summary: string;
+  status: 'accepted' | 'draft' | 'deprecated';
+  isDecision: boolean;
+}
+
+export interface ExtractedEntityField {
+  name: string;
+  type: string;
+  required: boolean;
+  pk?: boolean;
+  refEntity?: string;
+  refField?: string;
+}
+
+export interface ExtractedEntity {
+  name: string;
+  normName: string;
+  sourceKind: EntitySourceKind;
+  startLine: number;
+  endLine: number;
+  fields: ExtractedEntityField[];
+  meta?: Record<string, unknown>;
+}
+
+export interface ExtractedEntityRelation {
+  fromEntity: string;
+  fromNorm: string;
+  fromField: string;
+  toEntity: string;
+  toNorm: string;
+  toField: string;
+  cardinality: EntityCardinality;
+  line: number;
+}
+
+export interface ExtractedLoopIo {
+  symbolFqn?: string;
+  line: number;
+  ioKind: 'db_query' | 'orm_lazy' | 'http' | 'llm';
+  snippet: string;
+}
+
+export interface ExtractedFileRecord {
+  relPath: string;
+  lang: SupportedLang;
+  mtimeMs: number;
+  byteSize: number;
+  contentHash: string;
+  loc: number;
+  layer: string;
+  parseError: string | null;
+  symbols: ExtractedSymbol[];
+  edges: ExtractedEdge[];
+  entities: ExtractedEntity[];
+  entityRelations: ExtractedEntityRelation[];
+  loopIoSites: ExtractedLoopIo[];
+  docSections?: ExtractedDocSection[];
+  callSites?: ExtractedCallSite[];
+  hygieneIssues?: ExtractedHygieneIssue[];
+  reexports?: ExtractedReexport[];
+}
+
+const ENTITY_SUFFIX_RE =
+  /(?:OutputSchema|InputSchema|ResponseDto|RequestDto|Entity|Dto|DTO|Model|Schema|Table|Record|Response|Request|Tool|Prompt|Prompts)$/;
+
+export function sha1Hex(text: string): string {
+  return crypto.createHash('sha1').update(text).digest('hex');
+}
+
+export function computeNormalizedAstHash(tokens: readonly string[]): string {
+  return sha1Hex(tokens.join('|')).slice(0, 16);
+}
+
+function fnv1a32(input: string, seed = 0x811c9dc5): number {
+  let h = seed >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+const MINHASH_SEEDS: readonly number[] = [
+  0x811c9dc5, 0x9e3779b1, 0x85ebca77, 0xc2b2ae3d,
+  0x27d4eb2f, 0x165667b1, 0x9e3779b9, 0x7f4a7c15,
+];
+
+/**
+ * Computes deduplicated 3-gram AST token shingles (capped at 96) and 4 deterministic
+ * MinHash LSH band tokens (`b0:xxxx b1:xxxx b2:xxxx b3:xxxx`) for O(1)-band near-clone lookup.
+ */
+export function computeShinglesAndBands(
+  tokens: readonly string[],
+  k = 3,
+): { shingles: string[]; lshBands: string } | null {
+  if (tokens.length < k + 3) return null;
+  const set = new Set<string>();
+  for (let i = 0; i <= tokens.length - k; i++) {
+    const gram = tokens.slice(i, i + k).join(',');
+    set.add(fnv1a32(gram).toString(16).padStart(8, '0'));
+    if (set.size >= 96) break;
+  }
+  if (set.size < 4) return null;
+  const shingles = [...set].sort();
+
+  const mins = new Uint32Array(8).fill(0xffffffff);
+  for (const sh of shingles) {
+    for (let s = 0; s < 8; s++) {
+      const h = fnv1a32(sh, MINHASH_SEEDS[s]!);
+      if (h < mins[s]!) mins[s] = h;
+    }
+  }
+  const bands: string[] = [];
+  for (let b = 0; b < 4; b++) {
+    const v = ((mins[b * 2]! >>> 0) ^ Math.imul(mins[b * 2 + 1]!, 0x9e3779b1)) >>> 0;
+    bands.push(`b${b}:${v.toString(16).padStart(8, '0')}`);
+  }
+  return { shingles, lshBands: bands.join(' ') };
+}
+
+export interface WasmSyntaxNodeLike {
+  readonly type: string;
+  readonly isNamed?: boolean;
+  readonly namedChildren: ReadonlyArray<WasmSyntaxNodeLike | null>;
+}
+
+const DEFAULT_IDENT_NODE_TYPES = new Set([
+  'identifier',
+  'type_identifier',
+  'field_identifier',
+  'property_identifier',
+  'shorthand_field_identifier',
+  'namespace_identifier',
+  'name',
+  'simple_identifier',
+]);
+
+/**
+ * Walks a web-tree-sitter node and emits structural tokens with identifiers
+ * alpha-normalized to ID so structurally identical functions hash identically.
+ */
+export function normalizedWasmAstTokens(
+  node: WasmSyntaxNodeLike | null | undefined,
+  identTypes: ReadonlySet<string> = DEFAULT_IDENT_NODE_TYPES,
+  maxTokens = 256,
+): string[] {
+  const tokens: string[] = [];
+  if (!node) return tokens;
+
+  const stack: WasmSyntaxNodeLike[] = [node];
+  while (stack.length > 0 && tokens.length < maxTokens) {
+    const cur = stack.pop()!;
+    const t = cur.type;
+    if (t === 'comment' || t === 'line_comment' || t === 'block_comment' || t === 'doc_comment') {
+      continue;
+    }
+    if (identTypes.has(t)) {
+      tokens.push('ID');
+      continue;
+    }
+    tokens.push(t);
+    const children = cur.namedChildren;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const ch = children[i];
+      if (ch) stack.push(ch);
+    }
+  }
+  return tokens;
+}
+
+export function singularizeWord(word: string): string {
+  const lower = word.toLowerCase();
+  if (lower.length <= 3) return lower;
+  if (lower.endsWith('ies') && lower.length > 4) {
+    return `${lower.slice(0, -3)}y`;
+  }
+  if (
+    lower.endsWith('s') &&
+    !lower.endsWith('ss') &&
+    !lower.endsWith('us') &&
+    !lower.endsWith('is') &&
+    !lower.endsWith('os')
+  ) {
+    return lower.slice(0, -1);
+  }
+  return lower;
+}
+
+/**
+ * Normalizes table/model/DTO/tool identifiers across SQL, PHP, TS, Android, and AI
+ * into a canonical snake_case singular stem so vertical slices link cleanly.
+ */
+export function normalizeEntityName(raw: string): string {
+  let clean = raw.trim();
+  // Strip namespace/package qualifiers
+  const lastSep = Math.max(clean.lastIndexOf('\\'), clean.lastIndexOf('.'), clean.lastIndexOf('/'));
+  if (lastSep >= 0) clean = clean.slice(lastSep + 1);
+  // Strip leading action prefixes on tool names (update_deal -> deal)
+  clean = clean.replace(/^(?:get|list|create|update|delete|upsert|fetch|summarize|analyze)_+/i, '');
+  // Strip common DTO/Entity/Schema suffixes
+  clean = clean.replace(ENTITY_SUFFIX_RE, '');
+  // Convert camelCase / PascalCase to snake_case
+  clean = clean
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/[-\s]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+  // Strip trailing _analysis / _summary on AI schemas
+  clean = clean.replace(/_(?:analysis|summary|payload|output|input)$/, '');
+  if (!clean) return raw.trim().toLowerCase();
+  const parts = clean.split('_').filter(Boolean);
+  if (parts.length === 0) return clean;
+  parts[parts.length - 1] = singularizeWord(parts[parts.length - 1]!);
+  return parts.join('_');
+}
+
+export function countLines(text: string): number {
+  if (text.length === 0) return 0;
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+/**
+ * Extracts explicit inline code-to-doc links (`// @doc path/to/doc.md#slug` or `# @doc ...`).
+ */
+export function extractInlineDocTags(source: string): Array<{ target: string; line: number }> {
+  const results: Array<{ target: string; line: number }> = [];
+  if (!source.includes('@doc')) return results;
+  const re = /(?:\/\/|#)\s*@doc\s+([^\s,;)]+)/;
+  const lines = source.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const m = re.exec(lines[i]!);
+    const raw = m?.[1]?.trim();
+    if (!raw) continue;
+    if (/^https?:\/\//i.test(raw)) continue;
+    results.push({ target: raw.replaceAll('\\', '/'), line: i + 1 });
+  }
+  return results;
+}

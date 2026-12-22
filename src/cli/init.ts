@@ -1,0 +1,396 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { closeStore } from '../adapters/sqlite-store.js';
+import { detectRepoStacks, type BesraProfile } from '../core/config.js';
+import { normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
+import { ensureRepoSynced } from '../core/sync.js';
+import { detectActiveProviders } from '../extractors/entities/registry.js';
+import { loadAgentsTemplate } from '../mcp/server.js';
+
+export type BesraClient =
+  | 'auto'
+  | 'all'
+  | 'antigravity'
+  | 'claude'
+  | 'cursor'
+  | 'codex'
+  | 'windsurf'
+  | 'cline'
+  | 'roo'
+  | 'copilot'
+  | 'gemini-cli'
+  | 'opencode'
+  | 'aider'
+  | 'zed'
+  | 'continue'
+  | 'amazonq'
+  | 'junie'
+  | 'local';
+export type ConcreteBesraClient = Exclude<BesraClient, 'auto' | 'all'>;
+export type BesraInitMode = 'mcp' | 'cli';
+
+const LOCAL_LLM_TEMPLATE = `# Besra Local LLM Rules
+1. Call \`arch_map()\` or \`arch_map({ target: "name" })\` first.
+2. Call \`read_slices({ symbols: ["name"] })\` instead of reading whole files.
+3. Edit with \`apply_edits\`, verify with \`run_checks\`.
+4. Never read \`.env\` or \`.env.local\`.
+`;
+
+const CLI_MODE_TEMPLATE = `# Besra CLI Rules (0 MCP schema tokens)
+
+1. Orient: \`besra map compact\`, \`besra map entity <name>\`, \`besra map path "A -> B"\`, \`besra map file <path>\`, \`besra map docs\`.
+2. Verify: \`besra check --scope changed\` (use \`--profile strict\` for layers/broken_call/multi-writer checks).
+3. Undo: \`besra undo <id>\` | Schema diff: \`besra schema diff\`.
+4. Never read \`.env\` or \`.env.local\`; use \`.env.example\` keys from \`besra map compact\`.
+`;
+
+export interface InitFileAction {
+  client: ConcreteBesraClient;
+  path: string;
+  action: 'created' | 'updated' | 'kept';
+}
+
+export interface InitResult {
+  repoRoot: string;
+  stacks: string[];
+  providers: string[];
+  clients: ConcreteBesraClient[];
+  mode: BesraInitMode;
+  profile: BesraProfile;
+  files: InitFileAction[];
+  agentsAction: 'created' | 'overwritten' | 'kept';
+  indexedFiles: number;
+  indexMs: number;
+}
+
+const FENCE_START = '<!-- besra:start -->';
+const FENCE_END = '<!-- besra:end -->';
+const TOML_START = '# besra:start';
+const TOML_END = '# besra:end';
+
+const CORE_CLIENTS: readonly ConcreteBesraClient[] = ['antigravity', 'claude', 'cursor', 'codex'];
+
+interface ClientSpec {
+  rulePath: string;
+  rulePrefix?: string;
+  mcpScope?: 'repo' | 'home';
+  mcpPath?: string;
+  mcpFormat?: 'json' | 'toml' | 'vscode' | 'opencode';
+  detectHome?: string[];
+  detectRepo?: string[];
+  defaultMode?: BesraInitMode;
+}
+
+export const CLIENT_SPECS: Readonly<Record<ConcreteBesraClient, ClientSpec>> = {
+  antigravity: { rulePath: 'AGENTS.md', mcpScope: 'home', mcpPath: '.gemini/config/mcp_config.json', mcpFormat: 'json', detectHome: ['.gemini'] },
+  claude: { rulePath: 'CLAUDE.md', mcpScope: 'repo', mcpPath: '.mcp.json', mcpFormat: 'json', detectHome: ['.claude'], detectRepo: ['CLAUDE.md', '.claude'] },
+  cursor: { rulePath: '.cursor/rules/besra.mdc', rulePrefix: '---\ndescription: Besra architecture and editing rules\nalwaysApply: true\n---\n\n', mcpScope: 'repo', mcpPath: '.cursor/mcp.json', mcpFormat: 'json', detectHome: ['.cursor'], detectRepo: ['.cursor'] },
+  codex: { rulePath: 'AGENTS.md', mcpScope: 'home', mcpPath: '.codex/config.toml', mcpFormat: 'toml', detectHome: ['.codex'], detectRepo: ['.codex'] },
+  windsurf: { rulePath: '.windsurf/rules/besra.md', mcpScope: 'repo', mcpPath: '.windsurf/mcp.json', mcpFormat: 'json', detectRepo: ['.windsurf'] },
+  cline: { rulePath: '.clinerules', mcpScope: 'repo', mcpPath: '.cline/mcp.json', mcpFormat: 'json', detectRepo: ['.clinerules', '.cline'] },
+  roo: { rulePath: '.roo/rules/besra.md', mcpScope: 'repo', mcpPath: '.roo/mcp.json', mcpFormat: 'json', detectRepo: ['.roo'] },
+  copilot: { rulePath: '.github/copilot-instructions.md', mcpScope: 'repo', mcpPath: '.vscode/mcp.json', mcpFormat: 'vscode', detectRepo: ['.github/copilot-instructions.md'] },
+  'gemini-cli': { rulePath: 'GEMINI.md', mcpScope: 'repo', mcpPath: '.gemini/settings.json', mcpFormat: 'json', detectRepo: ['GEMINI.md'] },
+  opencode: { rulePath: 'AGENTS.md', mcpScope: 'repo', mcpPath: 'opencode.json', mcpFormat: 'opencode', detectRepo: ['opencode.json'] },
+  aider: { rulePath: 'CONVENTIONS.md', defaultMode: 'cli', detectRepo: ['.aider.conf.yml'] },
+  zed: { rulePath: '.rules', mcpScope: 'repo', mcpPath: '.zed/settings.json', mcpFormat: 'json', detectRepo: ['.zed'] },
+  continue: { rulePath: '.continue/rules/besra.md', mcpScope: 'repo', mcpPath: '.continue/config.json', mcpFormat: 'json', detectRepo: ['.continue'] },
+  amazonq: { rulePath: '.amazonq/rules/besra.md', mcpScope: 'repo', mcpPath: '.amazonq/mcp.json', mcpFormat: 'json', detectRepo: ['.amazonq'] },
+  junie: { rulePath: '.junie/guidelines.md', mcpScope: 'repo', mcpPath: '.junie/mcp.json', mcpFormat: 'json', detectRepo: ['.junie'] },
+  local: { rulePath: 'AGENTS.md', mcpScope: 'repo', mcpPath: '.besra/local-mcp.json', mcpFormat: 'json' },
+};
+
+export const ALL_CLIENT_NAMES: readonly BesraClient[] = ['auto', 'all', ...(Object.keys(CLIENT_SPECS) as ConcreteBesraClient[])];
+
+export function mergeFencedRules(existing: string | null, body: string): string {
+  const fenced = `${FENCE_START}\n${body.trim()}\n${FENCE_END}`;
+  if (existing === null || existing.length === 0) {
+    return `${fenced}\n`;
+  }
+  const startIdx = existing.indexOf(FENCE_START);
+  const endIdx = existing.indexOf(FENCE_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const before = existing.slice(0, startIdx);
+    const after = existing.slice(endIdx + FENCE_END.length);
+    return `${before}${fenced}${after}`;
+  }
+  const sep = existing.endsWith('\n') ? '\n' : '\n\n';
+  return `${existing}${sep}${fenced}\n`;
+}
+
+function writeFencedMarkdown(
+  filePath: string,
+  body: string,
+  client: ConcreteBesraClient,
+  prefix = '',
+): InitFileAction {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const existed = fs.existsSync(filePath);
+  const prev = existed ? fs.readFileSync(filePath, 'utf8') : null;
+  let next: string;
+  if (!existed && prefix) {
+    next = `${prefix}${mergeFencedRules(null, body)}`;
+  } else {
+    next = mergeFencedRules(prev, body);
+  }
+  if (prev === next) {
+    return { client, path: filePath, action: 'kept' };
+  }
+  fs.writeFileSync(filePath, next, 'utf8');
+  return { client, path: filePath, action: existed ? 'updated' : 'created' };
+}
+
+function buildBesraMcpEntry(
+  entryScript: string,
+  opts?: { readOnly?: boolean; fastKernel?: boolean; localLlm?: boolean },
+): { command: string; args: string[] } {
+  const serverArgs = ['--no-warnings=ExperimentalWarning', entryScript, 'serve'];
+  if (opts?.readOnly) serverArgs.push('--readonly');
+  if (opts?.fastKernel) serverArgs.push('--fast-kernel');
+  if (opts?.localLlm) serverArgs.push('--local-llm');
+  return { command: 'node', args: serverArgs };
+}
+
+function writeMcpJson(
+  cfgPath: string,
+  entry: { command: string; args: string[] },
+  client: ConcreteBesraClient,
+  format: 'json' | 'vscode' | 'opencode' = 'json',
+): InitFileAction {
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  const existed = fs.existsSync(cfgPath);
+  const prevRaw = existed ? fs.readFileSync(cfgPath, 'utf8') : null;
+  let obj: Record<string, unknown> = {};
+  if (prevRaw) {
+    try {
+      const parsed = JSON.parse(prevRaw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      obj = {};
+    }
+  }
+  const key = format === 'vscode' ? 'servers' : format === 'opencode' ? 'mcp' : 'mcpServers';
+  const existingServers =
+    obj[key] && typeof obj[key] === 'object' && !Array.isArray(obj[key])
+      ? (obj[key] as Record<string, unknown>)
+      : {};
+  obj[key] = {
+    ...existingServers,
+    besra: format === 'opencode' ? { type: 'local', command: [entry.command, ...entry.args] } : entry,
+  };
+  const next = `${JSON.stringify(obj, null, 2)}\n`;
+  if (prevRaw === next) {
+    return { client, path: cfgPath, action: 'kept' };
+  }
+  fs.writeFileSync(cfgPath, next, 'utf8');
+  return { client, path: cfgPath, action: existed ? 'updated' : 'created' };
+}
+
+function tomlEscapeString(val: string): string {
+  return JSON.stringify(val.replaceAll('\\', '/'));
+}
+
+function writeCodexToml(
+  cfgPath: string,
+  entry: { command: string; args: string[] },
+): InitFileAction {
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  const existed = fs.existsSync(cfgPath);
+  const prev = existed ? fs.readFileSync(cfgPath, 'utf8') : '';
+  const block = [
+    TOML_START,
+    '[mcp_servers.besra]',
+    `command = ${tomlEscapeString(entry.command)}`,
+    `args = [${entry.args.map(tomlEscapeString).join(', ')}]`,
+    TOML_END,
+  ].join('\n');
+
+  const startIdx = prev.indexOf(TOML_START);
+  const endIdx = prev.indexOf(TOML_END);
+  let next: string;
+  if (startIdx >= 0 && endIdx > startIdx) {
+    next = `${prev.slice(0, startIdx)}${block}${prev.slice(endIdx + TOML_END.length)}`;
+  } else if (prev.length === 0) {
+    next = `${block}\n`;
+  } else {
+    const sep = prev.endsWith('\n') ? '\n' : '\n\n';
+    next = `${prev}${sep}${block}\n`;
+  }
+  if (prev === next) {
+    return { client: 'codex', path: cfgPath, action: 'kept' };
+  }
+  fs.writeFileSync(cfgPath, next, 'utf8');
+  return { client: 'codex', path: cfgPath, action: existed ? 'updated' : 'created' };
+}
+
+export function resolveTargetClients(
+  rawClient: BesraClient | undefined,
+  repoRoot: string,
+  homeDir: string,
+): ConcreteBesraClient[] {
+  const mode = rawClient ?? 'auto';
+  if (mode === 'all') return [...CORE_CLIENTS];
+  if (mode !== 'auto') return [mode];
+
+  const detected: ConcreteBesraClient[] = [];
+  for (const [id, spec] of Object.entries(CLIENT_SPECS) as Array<[ConcreteBesraClient, ClientSpec]>) {
+    const homeHit = (spec.detectHome ?? []).some((p) => fs.existsSync(path.join(homeDir, p)));
+    const repoHit = (spec.detectRepo ?? []).some((p) => fs.existsSync(path.join(repoRoot, p)));
+    if (homeHit || repoHit) detected.push(id);
+  }
+  return detected.length > 0 ? detected : ['antigravity'];
+}
+
+export async function runBesraInit(
+  rawRepoRoot: string,
+  opts?: {
+    force?: boolean;
+    client?: BesraClient;
+    mode?: BesraInitMode;
+    profile?: BesraProfile;
+    hooks?: boolean;
+    hooksStrict?: boolean;
+    gitHook?: boolean;
+    localLlm?: boolean;
+    readOnly?: boolean;
+    fastKernel?: boolean;
+    skipIndex?: boolean;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<InitResult> {
+  const env = opts?.env ?? process.env;
+  const repoRoot = normalizeRepoRoot(rawRepoRoot);
+  const homeDir = env.BESRA_HOME_OVERRIDE?.trim() || os.homedir();
+  const relFiles = walkRepoSourceFiles(repoRoot);
+  const stacks = detectRepoStacks(repoRoot, relFiles);
+  const providers = detectActiveProviders(repoRoot, relFiles).map((p) => p.id);
+  const clients = resolveTargetClients(opts?.client, repoRoot, homeDir);
+  const mode: BesraInitMode = opts?.mode === 'cli' ? 'cli' : 'mcp';
+  const profile: BesraProfile = opts?.profile === 'strict' ? 'strict' : 'solo';
+  const isLocalLlm = Boolean(opts?.localLlm) || opts?.client === 'local';
+  const template = mode === 'cli' ? CLI_MODE_TEMPLATE : isLocalLlm ? LOCAL_LLM_TEMPLATE : loadAgentsTemplate();
+
+  // Entry script path resolves cleanly from compiled dist/src/cli/init.js -> dist/bin/besra.js.
+  const entryScript = path.resolve(import.meta.dirname, '..', '..', 'bin', 'besra.js');
+  const mcpEntry = buildBesraMcpEntry(entryScript, {
+    readOnly: opts?.readOnly,
+    fastKernel: opts?.fastKernel,
+    localLlm: isLocalLlm,
+  });
+
+  const files: InitFileAction[] = [];
+  // Persist explicit strict profile in .besra.json (leaves solo repos config-free).
+  if (profile === 'strict') {
+    const cfgPath = path.join(repoRoot, '.besra.json');
+    let cfgObj: Record<string, unknown> = {};
+    if (fs.existsSync(cfgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          cfgObj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        cfgObj = {};
+      }
+    }
+    cfgObj.profile = 'strict';
+    fs.writeFileSync(cfgPath, `${JSON.stringify(cfgObj, null, 2)}\n`, 'utf8');
+  }
+
+  // Data-driven 16-client scaffold (never mutates .git/config).
+  for (const client of clients) {
+    const spec = CLIENT_SPECS[client];
+    const clientMode = opts?.mode ?? spec.defaultMode ?? 'mcp';
+    const clientTpl = clientMode === 'cli' ? CLI_MODE_TEMPLATE : client === 'local' || isLocalLlm ? LOCAL_LLM_TEMPLATE : template;
+    files.push(writeFencedMarkdown(path.join(repoRoot, spec.rulePath), clientTpl, client, spec.rulePrefix ?? ''));
+    if (clientMode === 'mcp' && spec.mcpPath) {
+      const baseDir = spec.mcpScope === 'home' ? homeDir : repoRoot;
+      const cfgPath = path.join(baseDir, spec.mcpPath);
+      if (spec.mcpFormat === 'toml') {
+        files.push(writeCodexToml(cfgPath, mcpEntry));
+      } else {
+        files.push(writeMcpJson(cfgPath, mcpEntry, client, spec.mcpFormat ?? 'json'));
+      }
+    }
+  }
+
+  // Optional opt-in PreToolUse/PostToolUse hooks for anti-cheat + anti-grep + instant drift check (never touches .git/config).
+  if (opts?.hooks || opts?.hooksStrict) {
+    const quotedEntry = `"${entryScript.replaceAll('\\', '/')}"`;
+    const strictFlag = opts?.hooksStrict ? ' --strict' : '';
+    const preCmd = `node --no-warnings=ExperimentalWarning ${quotedEntry} guard pre-tool${strictFlag}`;
+    const postCmd = `node --no-warnings=ExperimentalWarning ${quotedEntry} guard post-edit`;
+    const claudeHooksPath = path.join(repoRoot, '.claude', 'settings.local.json');
+    fs.mkdirSync(path.dirname(claudeHooksPath), { recursive: true });
+    let chObj: Record<string, unknown> = {};
+    if (fs.existsSync(claudeHooksPath)) {
+      try { chObj = JSON.parse(fs.readFileSync(claudeHooksPath, 'utf8')) as Record<string, unknown>; } catch { chObj = {}; }
+    }
+    chObj.hooks = {
+      ...((chObj.hooks && typeof chObj.hooks === 'object' ? chObj.hooks : {}) as Record<string, unknown>),
+      PreToolUse: [{ matcher: 'Read|Edit|Write|MultiEdit', hooks: [{ type: 'command', command: preCmd }] }],
+      PostToolUse: [{ matcher: 'Edit|Write|MultiEdit', hooks: [{ type: 'command', command: postCmd }] }],
+    };
+    fs.writeFileSync(claudeHooksPath, `${JSON.stringify(chObj, null, 2)}\n`, 'utf8');
+    files.push({ client: 'claude', path: claudeHooksPath, action: 'created' });
+
+    const cursorHooksPath = path.join(repoRoot, '.cursor', 'hooks.json');
+    fs.mkdirSync(path.dirname(cursorHooksPath), { recursive: true });
+    let curObj: Record<string, unknown> = { version: 1 };
+    const cursorExisted = fs.existsSync(cursorHooksPath);
+    if (cursorExisted) {
+      try { curObj = JSON.parse(fs.readFileSync(cursorHooksPath, 'utf8')) as Record<string, unknown>; } catch { curObj = { version: 1 }; }
+    }
+    curObj.version = typeof curObj.version === 'number' ? curObj.version : 1;
+    curObj.hooks = {
+      ...((curObj.hooks && typeof curObj.hooks === 'object' ? curObj.hooks : {}) as Record<string, unknown>),
+      preToolUse: [{ command: preCmd }],
+      postToolUse: [{ command: postCmd }],
+    };
+    fs.writeFileSync(cursorHooksPath, `${JSON.stringify(curObj, null, 2)}\n`, 'utf8');
+    files.push({ client: 'cursor', path: cursorHooksPath, action: cursorExisted ? 'updated' : 'created' });
+  }
+
+  // Strictly opt-in pre-commit hook (never touches .git/config and never runs without --git-hook).
+  if (opts?.gitHook && fs.existsSync(path.join(repoRoot, '.git'))) {
+    const hookPath = path.join(repoRoot, '.git', 'hooks', 'pre-commit');
+    fs.mkdirSync(path.dirname(hookPath), { recursive: true });
+    const quotedEntry = `"${entryScript.replaceAll('\\', '/')}"`;
+    const existed = fs.existsSync(hookPath);
+    const script = `#!/bin/sh\nnode --no-warnings=ExperimentalWarning ${quotedEntry} diff-verify --strict\n`;
+    fs.writeFileSync(hookPath, script, { encoding: 'utf8', mode: 0o755 });
+    files.push({ client: 'antigravity', path: hookPath, action: existed ? 'updated' : 'created' });
+  }
+
+  const agentsEntry = files.find((f) => path.basename(f.path) === 'AGENTS.md' || path.basename(f.path) === 'CLAUDE.md');
+  const agentsAction: InitResult['agentsAction'] = !agentsEntry
+    ? 'kept'
+    : agentsEntry.action === 'updated'
+      ? 'overwritten'
+      : agentsEntry.action;
+
+  let indexedFiles = 0;
+  let indexMs = 0;
+  if (!opts?.skipIndex) {
+    const syncRes = await ensureRepoSynced(repoRoot, { env, fastKernel: opts?.fastKernel });
+    closeStore(repoRoot, env);
+    indexedFiles = syncRes.indexed;
+    indexMs = syncRes.durationMs;
+  }
+
+  return {
+    repoRoot,
+    stacks,
+    providers,
+    clients,
+    mode,
+    profile,
+    files,
+    agentsAction,
+    indexedFiles,
+    indexMs,
+  };
+}

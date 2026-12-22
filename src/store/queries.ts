@@ -1,0 +1,1804 @@
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type { BesraStore } from '../adapters/sqlite-store.js';
+import { packCardSections, type CardSection } from '../core/budget.js';
+import { detectRepoStacks } from '../core/config.js';
+import { getCachedActiveProviders } from '../extractors/entities/registry.js';
+import { extractRuntimeManifest, formatRuntimeManifestLines } from '../extractors/manifest-extractor.js';
+import { normalizeEntityName, type ExtractedEntityField } from '../extractors/protocol.js';
+import { queryCommunitiesAndGodNodes } from './communities.js';
+
+export function buildSafeFtsQuery(raw: string): string | null {
+  const tokens = raw
+    .split(/[^A-Za-z0-9_]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .slice(0, 8);
+  if (tokens.length === 0) return null;
+  return tokens.map((t) => `"${t}"*`).join(' OR ');
+}
+
+function parseFields(json: string): ExtractedEntityField[] {
+  try {
+    const parsed = JSON.parse(json) as unknown;
+    return Array.isArray(parsed) ? (parsed as ExtractedEntityField[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function formatFieldNames(fields: readonly ExtractedEntityField[], limit = 8): string {
+  if (fields.length === 0) return '';
+  const shown = fields.slice(0, limit).map((f) => (f.required ? f.name : `${f.name}?`));
+  const extra = fields.length > limit ? `,+${fields.length - limit}` : '';
+  return `[${shown.join(',')}${extra}]`;
+}
+
+export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: number): string {
+  const files = store.db
+    .prepare('SELECT id, rel_path, lang, loc, layer, parse_error FROM files ORDER BY rel_path')
+    .all() as Array<{
+    id: number;
+    rel_path: string;
+    lang: string;
+    loc: number;
+    layer: string;
+    parse_error: string | null;
+  }>;
+
+  const stacks = detectRepoStacks(
+    repoRoot,
+    files.map((f) => f.rel_path),
+  );
+  const routes = store.db
+    .prepare(
+      `SELECT f.rel_path, s.start_line, s.name, s.signature
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE s.kind = 'route'
+       ORDER BY f.rel_path, s.start_line LIMIT 16`,
+    )
+    .all() as Array<{ rel_path: string; start_line: number; name: string; signature: string }>;
+
+  const hubs = store.db
+    .prepare(
+      `SELECT f.rel_path, COUNT(DISTINCT e.from_file_id) AS fan_in
+       FROM edges e JOIN files f ON f.id = e.to_file_id
+       WHERE e.kind = 'imports' AND e.from_file_id != e.to_file_id
+       GROUP BY e.to_file_id
+       ORDER BY fan_in DESC, f.rel_path ASC
+       LIMIT 10`,
+    )
+    .all() as Array<{ rel_path: string; fan_in: number }>;
+
+  const counts = store.db
+    .prepare(
+      `SELECT
+        (SELECT COUNT(*) FROM symbols) AS sym_cnt,
+        (SELECT COUNT(*) FROM edges) AS edge_cnt,
+        (SELECT COUNT(*) FROM entities) AS ent_cnt,
+        (SELECT COUNT(DISTINCT norm_name) FROM entities) AS ent_distinct,
+        (SELECT COUNT(*) FROM symbols WHERE kind = 'ai_tool') + (SELECT COUNT(*) FROM entities WHERE source_kind = 'ai_schema') AS ai_cnt,
+        (SELECT COUNT(*) FROM loop_io_sites) AS loop_io_cnt,
+        (SELECT COUNT(*) FROM doc_sections WHERE status != 'deprecated') AS doc_cnt`,
+    )
+    .get() as {
+    sym_cnt: number;
+    edge_cnt: number;
+    ent_cnt: number;
+    ent_distinct: number;
+    ai_cnt: number;
+    loop_io_cnt: number;
+    doc_cnt: number;
+  };
+
+  const layerMap = new Map<string, { files: number; loc: number }>();
+  const langMap = new Map<string, number>();
+  let parseErrors = 0;
+  for (const f of files) {
+    const l = layerMap.get(f.layer) ?? { files: 0, loc: 0 };
+    l.files++;
+    l.loc += Number(f.loc);
+    layerMap.set(f.layer, l);
+    langMap.set(f.lang, (langMap.get(f.lang) ?? 0) + 1);
+    if (f.parse_error) parseErrors++;
+  }
+
+  const relList = files.map((f) => f.rel_path);
+  const activeProviders = getCachedActiveProviders(store, repoRoot, relList);
+  const hasDbLayer = activeProviders.length > 0;
+
+  const headerParts = [`${files.length} files`, `${counts.sym_cnt} syms`, `${counts.edge_cnt} edges`];
+  if (hasDbLayer) {
+    headerParts.push(`${counts.ent_distinct} entities`);
+  }
+  const header = `# Besra Map (${headerParts.join(', ')})`;
+
+  const signalParts: string[] = [];
+  if (hasDbLayer) {
+    signalParts.push(`Entities: ${counts.ent_distinct} distinct (${counts.ent_cnt} defs)`);
+  }
+  if (counts.ai_cnt > 0) {
+    signalParts.push(`AI contracts: ${counts.ai_cnt}`);
+  }
+  if (counts.doc_cnt > 0) {
+    signalParts.push(`docs: ${counts.doc_cnt}`);
+  }
+  signalParts.push(`loop_io: ${counts.loop_io_cnt}`);
+  signalParts.push(`parse_err: ${parseErrors}`);
+
+  const manifestLines = formatRuntimeManifestLines(extractRuntimeManifest(repoRoot));
+
+  const { communities, godNodes } = queryCommunitiesAndGodNodes(store, 4, 4);
+  const subsystemLines =
+    communities.length >= 2
+      ? communities.map((c) => `- ${c.label} (${c.fileCount}f; hub=${c.hub.split('/').pop() ?? c.hub})`)
+      : [];
+  const godLines = godNodes
+    .filter((g) => g.bridgeScore > 0 || g.degree >= 3)
+    .map((g) => `- ${g.relPath} [deg=${g.degree}, bridge=${g.bridgeScore}] (${g.clusterLabel})`);
+
+  const sections: CardSection[] = [
+    {
+      heading: 'Stacks & Signals',
+      priority: 1,
+      minLines: 2,
+      lines: [
+        `- Stacks: ${stacks.join(', ') || 'none'}`,
+        `- Langs: ${[...langMap.entries()].map(([k, v]) => `${k}=${v}`).join(', ') || 'none'}`,
+        `- ${signalParts.join(' | ')}`,
+      ],
+    },
+    {
+      heading: 'Runtime Manifest',
+      priority: 2,
+      minLines: manifestLines.length > 0 ? 1 : 0,
+      lines: manifestLines,
+    },
+    {
+      heading: 'Subsystems',
+      priority: 3,
+      minLines: 0,
+      lines: subsystemLines,
+    },
+    {
+      heading: 'God Nodes',
+      priority: 3,
+      minLines: 0,
+      lines: godLines,
+    },
+    {
+      heading: 'Layers',
+      priority: 2,
+      lines: [...layerMap.entries()]
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([layer, info]) => `- ${layer}: ${info.files}f, ${info.loc} LOC`),
+    },
+    {
+      heading: 'Entry Routes',
+      priority: 3,
+      lines: routes.map((r) => `- ${r.signature || r.name} (${r.rel_path}:${r.start_line})`),
+    },
+    {
+      heading: 'Top Fan-In Hubs',
+      priority: 4,
+      lines: hubs.map((h) => `- ${h.rel_path} (in=${h.fan_in})`),
+    },
+  ];
+
+  return packCardSections(header, sections, maxBytes);
+}
+
+export function queryArea(store: BesraStore, target: string, maxBytes: number): string {
+  const norm = target.trim().replaceAll('\\', '/').toLowerCase();
+  const files = store.db
+    .prepare(
+      `SELECT f.id, f.rel_path, f.lang, f.loc, f.layer,
+              (SELECT COUNT(DISTINCT e.from_file_id) FROM edges e WHERE e.to_file_id = f.id AND e.kind = 'imports') AS fan_in
+       FROM files f`,
+    )
+    .all() as Array<{
+    id: number;
+    rel_path: string;
+    lang: string;
+    loc: number;
+    layer: string;
+    fan_in: number;
+  }>;
+
+  const matched = files
+    .filter((f) => {
+      if (!norm) return true;
+      const p = f.rel_path.toLowerCase();
+      return p.includes(norm) || f.layer.toLowerCase() === norm;
+    })
+    .sort((a, b) => Number(b.fan_in) - Number(a.fan_in) || a.rel_path.localeCompare(b.rel_path));
+
+  if (matched.length === 0) {
+    return `# Besra Area: ${target}\nNo indexed files matched "${target}".`;
+  }
+
+  const fileLines: string[] = [];
+  const importerLines: string[] = [];
+  const symStmt = store.db.prepare(
+    'SELECT name, kind, signature, start_line, end_line FROM symbols WHERE file_id = ? ORDER BY start_line LIMIT 6',
+  );
+  const impStmt = store.db.prepare(
+    `SELECT DISTINCT src.rel_path, e.line
+     FROM edges e JOIN files src ON src.id = e.from_file_id
+     WHERE e.to_file_id = ? AND e.kind = 'imports' AND e.from_file_id != ?
+     ORDER BY src.rel_path, e.line LIMIT 4`,
+  );
+
+  for (const f of matched.slice(0, 14)) {
+    const syms = symStmt.all(Number(f.id)) as Array<{
+      name: string;
+      kind: string;
+      signature: string;
+      start_line: number;
+      end_line: number;
+    }>;
+    const symStr = syms
+      .map((s) => `${s.kind} ${s.name}:${s.start_line}-${s.end_line}`)
+      .join(', ');
+    fileLines.push(
+      `- ${f.rel_path} [${f.layer}, ${f.loc}L, in=${f.fan_in}]${symStr ? ` — ${symStr}` : ''}`,
+    );
+
+    const imps = impStmt.all(Number(f.id), Number(f.id)) as Array<{ rel_path: string; line: number }>;
+    for (const imp of imps) {
+      importerLines.push(`- ${imp.rel_path}:${imp.line} -> ${f.rel_path}`);
+    }
+  }
+
+  const matchedIds = matched.slice(0, 14).map((f) => Number(f.id));
+  const matchedPaths = matched.slice(0, 14).map((f) => f.rel_path);
+  const whyDocs = queryWhyDocs(store, matchedIds, [], []);
+  const linkedTests = queryLinkedTests(store, matchedIds, matchedPaths, [], []);
+
+  return packCardSections(
+    `# Besra Area: ${target || '*'} (${matched.length} files)`,
+    [
+      { heading: 'Files & Symbols', priority: 1, minLines: 3, lines: fileLines },
+      { heading: 'Why / Docs', priority: 2, minLines: whyDocs.length > 0 ? 1 : 0, lines: whyDocs },
+      { heading: 'Linked Tests', priority: 2, minLines: linkedTests.length > 0 ? 1 : 0, lines: linkedTests },
+      { heading: 'Importers', priority: 3, lines: importerLines.slice(0, 14) },
+    ],
+    maxBytes,
+  );
+}
+
+export function queryFlow(store: BesraStore, target: string, maxBytes: number): string {
+  const q = target.trim();
+  const defs = store.db
+    .prepare(
+      `SELECT s.id, s.file_id, f.rel_path, s.fqn, s.name, s.kind, s.signature, s.start_line, s.end_line
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE lower(s.name) = lower(?) OR lower(s.fqn) = lower(?)
+          OR lower(s.name) LIKE lower(?) OR lower(s.signature) LIKE lower(?)
+       ORDER BY (lower(s.name) = lower(?)) DESC, (lower(s.fqn) = lower(?)) DESC, f.rel_path, s.start_line
+       LIMIT 8`,
+    )
+    .all(q, q, `%${q}%`, `%${q}%`, q, q) as Array<{
+    id: number;
+    file_id: number;
+    rel_path: string;
+    fqn: string;
+    name: string;
+    kind: string;
+    signature: string;
+    start_line: number;
+    end_line: number;
+  }>;
+
+  if (defs.length === 0) {
+    return `# Besra Flow: ${q}\nNo symbols or routes matched "${q}".`;
+  }
+
+  const defLines = defs.map(
+    (d) => `- [${d.kind}] ${d.rel_path}:${d.start_line}-${d.end_line} ${d.fqn} :: ${d.signature}`,
+  );
+  const symIds = defs.map((d) => Number(d.id));
+  const fileIds = [...new Set(defs.map((d) => Number(d.file_id)))];
+  const symPlaceholders = symIds.map(() => '?').join(',');
+  const filePlaceholders = fileIds.map(() => '?').join(',');
+
+  const callers = store.db
+    .prepare(
+      `SELECT DISTINCT f.rel_path, e.line, e.kind, e.to_fqn
+       FROM edges e JOIN files f ON f.id = e.from_file_id
+       WHERE e.to_symbol_id IN (${symPlaceholders})
+          OR e.to_file_id IN (${filePlaceholders}) AND e.kind = 'imports'
+       ORDER BY f.rel_path, e.line LIMIT 12`,
+    )
+    .all(...symIds, ...fileIds) as Array<{ rel_path: string; line: number; kind: string; to_fqn: string }>;
+
+  const callees = store.db
+    .prepare(
+      `SELECT DISTINCT f.rel_path, e.line, e.kind, e.to_fqn, tf.rel_path AS target_file
+       FROM edges e
+       JOIN files f ON f.id = e.from_file_id
+       LEFT JOIN files tf ON tf.id = e.to_file_id
+       WHERE e.from_symbol_id IN (${symPlaceholders})
+          OR (e.from_file_id IN (${filePlaceholders}) AND e.kind IN ('queries_entity','mutates_entity','calls'))
+       ORDER BY e.kind, e.line LIMIT 16`,
+    )
+    .all(...symIds, ...fileIds) as Array<{
+    rel_path: string;
+    line: number;
+    kind: string;
+    to_fqn: string;
+    target_file: string | null;
+  }>;
+
+  const loopIos = store.db
+    .prepare(
+      `SELECT f.rel_path, l.line, l.io_kind, l.snippet
+       FROM loop_io_sites l JOIN files f ON f.id = l.file_id
+       WHERE l.symbol_id IN (${symPlaceholders}) OR l.file_id IN (${filePlaceholders})
+       ORDER BY f.rel_path, l.line LIMIT 8`,
+    )
+    .all(...symIds, ...fileIds) as Array<{ rel_path: string; line: number; io_kind: string; snippet: string }>;
+
+  const entityOps = callees.filter((c) => c.kind === 'queries_entity' || c.kind === 'mutates_entity');
+  const callOps = callees.filter((c) => c.kind !== 'queries_entity' && c.kind !== 'mutates_entity');
+
+  const defNames = defs.map((d) => d.name);
+  const defPaths = [...new Set(defs.map((d) => d.rel_path))];
+  const whyDocs = queryWhyDocs(store, fileIds, defNames, []);
+  const linkedTests = queryLinkedTests(store, fileIds, defPaths, defNames, []);
+
+  return packCardSections(
+    `# Besra Flow: ${q}`,
+    [
+      { heading: 'Definitions', priority: 1, minLines: 1, lines: defLines },
+      {
+        heading: 'Loop-I/O Warnings',
+        priority: 1,
+        minLines: loopIos.length,
+        lines: loopIos.map((l) => `- [LOOP_IO:${l.io_kind}] ${l.rel_path}:${l.line} ${l.snippet}`),
+      },
+      { heading: 'Why / Docs', priority: 2, minLines: whyDocs.length > 0 ? 1 : 0, lines: whyDocs },
+      { heading: 'Linked Tests', priority: 2, minLines: linkedTests.length > 0 ? 1 : 0, lines: linkedTests },
+      {
+        heading: 'Entity Reads/Writes',
+        priority: 2,
+        lines: entityOps.map((e) => `- ${e.kind} -> ${e.to_fqn} (${e.rel_path}:${e.line})`),
+      },
+      {
+        heading: 'Callees',
+        priority: 3,
+        lines: callOps.map((c) => `- ${c.kind} -> ${c.target_file ?? c.to_fqn} (${c.rel_path}:${c.line})`),
+      },
+      {
+        heading: 'Callers / Importers',
+        priority: 4,
+        lines: callers.map((c) => `- ${c.rel_path}:${c.line} (${c.kind} -> ${c.to_fqn})`),
+      },
+    ],
+    maxBytes,
+  );
+}
+
+export function queryEntity(store: BesraStore, target: string, maxBytes: number, repoRoot?: string): string {
+  if (repoRoot) {
+    if (getCachedActiveProviders(store, repoRoot).length === 0) {
+      return `# Besra Entity: ${target}\nNo database or ORM providers detected in this repo; use arch_map(mode="area") or arch_map(mode="flow").`;
+    }
+  }
+  const norm = normalizeEntityName(target);
+  const entRows = store.db
+    .prepare(
+      `SELECT e.name, e.norm_name, e.source_kind, f.rel_path, f.lang, e.start_line, e.end_line, e.fields_json, e.meta_json
+       FROM entities e JOIN files f ON f.id = e.file_id
+       WHERE e.norm_name = ? OR lower(e.name) = lower(?)
+       ORDER BY e.source_kind, f.rel_path, e.start_line`,
+    )
+    .all(norm, target.trim()) as Array<{
+    name: string;
+    norm_name: string;
+    source_kind: string;
+    rel_path: string;
+    lang: string;
+    start_line: number;
+    end_line: number;
+    fields_json: string;
+    meta_json: string;
+  }>;
+
+  // FK parents & children
+  const fkOut = store.db
+    .prepare(
+      `SELECT from_entity, from_norm, from_field, to_entity, to_norm, to_field, cardinality, f.rel_path, f.lang, r.line
+       FROM entity_relations r JOIN files f ON f.id = r.source_file_id
+       WHERE r.from_norm = ?
+       ORDER BY f.lang = 'sql' DESC, r.to_entity`,
+    )
+    .all(norm) as Array<{
+    from_entity: string;
+    from_norm: string;
+    from_field: string;
+    to_entity: string;
+    to_norm: string;
+    to_field: string;
+    cardinality: string;
+    rel_path: string;
+    lang: string;
+    line: number;
+  }>;
+
+  const fkIn = store.db
+    .prepare(
+      `SELECT from_entity, from_norm, from_field, to_entity, to_norm, to_field, cardinality, f.rel_path, f.lang, r.line
+       FROM entity_relations r JOIN files f ON f.id = r.source_file_id
+       WHERE r.to_norm = ?
+       ORDER BY f.lang = 'sql' DESC, r.from_entity`,
+    )
+    .all(norm) as Array<{
+    from_entity: string;
+    from_norm: string;
+    from_field: string;
+    to_entity: string;
+    to_norm: string;
+    to_field: string;
+    cardinality: string;
+    rel_path: string;
+    lang: string;
+    line: number;
+  }>;
+
+  const schemaEnts = entRows.filter((e) =>
+    ['sql_table', 'laravel_migration', 'prisma_model', 'drizzle_table', 'pocketbase_collection'].includes(
+      e.source_kind,
+    ),
+  );
+  const backendModels = entRows.filter((e) => e.source_kind === 'eloquent_model' || e.source_kind === 'orm_model');
+  const dtoAndRoom = entRows.filter((e) => ['room_entity', 'api_dto'].includes(e.source_kind));
+  const aiSchemas = entRows.filter((e) => e.source_kind === 'ai_schema');
+
+  // Services, routes, DAOs, Composables, AI tools referencing this entity
+  const refEdges = store.db
+    .prepare(
+      `SELECT DISTINCT f.rel_path, f.lang, s.name, s.kind, s.signature, s.start_line, s.end_line, e.kind AS edge_kind
+       FROM edges e
+       JOIN files f ON f.id = e.from_file_id
+       LEFT JOIN symbols s ON s.id = e.from_symbol_id
+       WHERE (e.kind IN ('queries_entity','mutates_entity','consumes_route','exposes_route'))
+         AND (lower(e.to_fqn) = ? OR lower(e.to_fqn) = lower(?) OR lower(e.to_fqn) LIKE ?)
+       ORDER BY f.lang, f.rel_path, s.start_line`,
+    )
+    .all(norm, target.trim(), `%${norm}%`) as Array<{
+    rel_path: string;
+    lang: string;
+    name: string | null;
+    kind: string | null;
+    signature: string | null;
+    start_line: number | null;
+    end_line: number | null;
+    edge_kind: string;
+  }>;
+
+  // Routes touching the entity
+  const routeRows = store.db
+    .prepare(
+      `SELECT DISTINCT f.rel_path, f.lang, s.name, s.signature, s.start_line
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE s.kind = 'route' AND (lower(s.name) LIKE ? OR lower(s.signature) LIKE ? OR lower(f.rel_path) LIKE ?)
+       ORDER BY f.lang, f.rel_path, s.start_line LIMIT 12`,
+    )
+    .all(`%${norm}%`, `%${norm}%`, `%${norm}%`) as Array<{
+    rel_path: string;
+    lang: string;
+    name: string;
+    signature: string;
+    start_line: number;
+  }>;
+
+  // Extra AI tools touching the entity
+  const aiTools = store.db
+    .prepare(
+      `SELECT DISTINCT f.rel_path, s.name, s.signature, s.start_line
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE s.kind = 'ai_tool' AND (lower(s.name) LIKE ? OR lower(s.fqn) LIKE ? OR lower(s.signature) LIKE ?)
+       ORDER BY f.rel_path, s.start_line LIMIT 8`,
+    )
+    .all(`%${norm}%`, `%${norm}%`, `%${norm}%`) as Array<{
+    rel_path: string;
+    name: string;
+    signature: string;
+    start_line: number;
+  }>;
+
+  if (entRows.length === 0 && fkOut.length === 0 && fkIn.length === 0 && refEdges.length === 0) {
+    return `# Besra Entity: ${target}\nNo indexed table, model, DTO, or schema matched "${target}" (stem: "${norm}").`;
+  }
+
+  // Deduplicate identical normalized edges across SQL + ORM + Room sources while preserving provenance.
+  interface MergedRel {
+    key: string;
+    direction: 'out' | 'in';
+    fromEntity: string;
+    fromField: string;
+    toEntity: string;
+    toField: string;
+    cardinality: string;
+    prefersSql: boolean;
+    sources: string[];
+  }
+  const mergedRels = new Map<string, MergedRel>();
+  const addRel = (
+    r: {
+      from_entity: string;
+      from_norm: string;
+      from_field: string;
+      to_entity: string;
+      to_norm: string;
+      to_field: string;
+      cardinality: string;
+      rel_path: string;
+      lang: string;
+      line: number;
+    },
+    direction: 'out' | 'in',
+  ): void => {
+    const key = `${r.from_norm}.${r.from_field}->${r.to_norm}.${r.to_field}`;
+    const shortSrc = `${r.rel_path.split('/').pop() ?? r.rel_path}:${r.line}`;
+    const isSql = r.lang === 'sql';
+    const existing = mergedRels.get(key);
+    if (existing) {
+      if (isSql && !existing.prefersSql) {
+        existing.fromEntity = r.from_entity;
+        existing.toEntity = r.to_entity;
+        existing.cardinality = r.cardinality;
+        existing.prefersSql = true;
+      }
+      if (!existing.sources.includes(shortSrc)) existing.sources.push(shortSrc);
+      return;
+    }
+    mergedRels.set(key, {
+      key,
+      direction,
+      fromEntity: r.from_entity,
+      fromField: r.from_field,
+      toEntity: r.to_entity,
+      toField: r.to_field,
+      cardinality: r.cardinality,
+      prefersSql: isSql,
+      sources: [shortSrc],
+    });
+  };
+  for (const r of fkOut) addRel(r, 'out');
+  for (const r of fkIn) addRel(r, 'in');
+
+  const relLines = [...mergedRels.values()].map((m) => {
+    const arrow =
+      m.direction === 'out'
+        ? `${m.fromEntity}.${m.fromField} -> ${m.toEntity}.${m.toField}`
+        : `<- ${m.fromEntity}.${m.fromField} -> ${m.toEntity}.${m.toField}`;
+    return `- ${arrow} (${m.cardinality}; ${m.sources.join(', ')})`;
+  });
+
+  // Render concise provider metadata (PocketBase rules/enums/expand, Prisma enums, Room annotations)
+  const metaLines: string[] = [];
+  for (const e of entRows) {
+    if (!e.meta_json || e.meta_json === '{}') continue;
+    try {
+      const m = JSON.parse(e.meta_json) as Record<string, unknown>;
+      const parts: string[] = [];
+      if (typeof m.tier === 'string') parts.push(`tier=${m.tier}`);
+      if (m.rules && typeof m.rules === 'object') {
+        const rules = m.rules as Record<string, string | null>;
+        const summary = Object.entries(rules)
+          .map(([k, v]) => `${k}=${v === null ? 'locked' : v === '' ? 'public' : 'expr'}`)
+          .join(',');
+        if (summary) parts.push(`rules(${summary})`);
+      }
+      if (m.selectEnums && typeof m.selectEnums === 'object') {
+        const enums = m.selectEnums as Record<string, string[]>;
+        for (const [field, vals] of Object.entries(enums).slice(0, 3)) {
+          parts.push(`${field}=[${vals.slice(0, 6).join('|')}]`);
+        }
+      }
+      if (Array.isArray(m.expandPaths) && m.expandPaths.length > 0) {
+        parts.push(`expand=[${m.expandPaths.join(',')}]`);
+      }
+      if (Array.isArray(m.enums) && m.enums.length > 0) {
+        parts.push(`enums=[${m.enums.slice(0, 4).join(',')}]`);
+      }
+      if (typeof m.tableName === 'string' && e.source_kind === 'room_entity') {
+        parts.push(`table=${m.tableName}`);
+      }
+      if (parts.length > 0) {
+        metaLines.push(`- [${e.source_kind}] ${e.name}: ${parts.join(' | ')}`);
+      }
+    } catch {
+      // Ignore invalid meta_json
+    }
+  }
+
+  const schemaLines = schemaEnts.map(
+    (e) => `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 10)}`,
+  );
+
+  const backendLines: string[] = backendModels.map(
+    (e) => `- [php model] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 8)}`,
+  );
+  const seenBackend = new Set<string>(backendModels.map((m) => m.rel_path));
+  for (const r of refEdges) {
+    if (r.lang === 'php' && !seenBackend.has(`${r.rel_path}:${r.name ?? ''}`)) {
+      seenBackend.add(`${r.rel_path}:${r.name ?? ''}`);
+      backendLines.push(`- [php ${r.kind ?? 'ref'}] ${r.name ?? r.rel_path} (${r.rel_path}:${r.start_line ?? 1})`);
+    }
+  }
+
+  const dtoLines: string[] = dtoAndRoom.map(
+    (e) => `- [${e.lang} ${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 8)}`,
+  );
+  const seenClientRef = new Set<string>(dtoAndRoom.map((d) => `${d.rel_path}:${d.name}`));
+  for (const r of refEdges) {
+    if ((r.lang === 'kotlin' || r.lang === 'java' || r.lang === 'ts') && r.name) {
+      const k = `${r.rel_path}:${r.name}`;
+      if (seenClientRef.has(k)) continue;
+      if (r.kind === 'dao' || r.kind === 'composable' || r.kind === 'interface' || r.kind === 'class') {
+        seenClientRef.add(k);
+        dtoLines.push(`- [${r.lang} ${r.kind}] ${r.name} (${r.rel_path}:${r.start_line ?? 1})`);
+      }
+    }
+  }
+
+  const aiLines: string[] = aiSchemas.map(
+    (e) => `- [ai_schema] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 8)}`,
+  );
+  const seenAi = new Set<string>(aiSchemas.map((a) => `${a.rel_path}:${a.name}`));
+  for (const t of aiTools) {
+    const k = `${t.rel_path}:${t.name}`;
+    if (seenAi.has(k)) continue;
+    seenAi.add(k);
+    aiLines.push(`- [ai_tool] ${t.name} (${t.rel_path}:${t.start_line})`);
+  }
+
+  const routeLines = routeRows.map((r) => `- [${r.lang}] ${r.signature || r.name} (${r.rel_path}:${r.start_line})`);
+  const entPaths = [...new Set([...entRows.map((e) => e.rel_path), ...refEdges.map((r) => r.rel_path)])];
+  const entFileIds =
+    entPaths.length > 0
+      ? (
+          store.db
+            .prepare(`SELECT id FROM files WHERE rel_path IN (${entPaths.map(() => '?').join(',')})`)
+            .all(...entPaths) as Array<{ id: number }>
+        ).map((r) => Number(r.id))
+      : [];
+  const entNames = [...new Set([target.trim(), ...entRows.map((e) => e.name)])];
+  const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 2, 72);
+  const linkedTests = queryLinkedTests(store, entFileIds, entPaths, entNames, [norm], 2);
+
+  return packCardSections(
+    `# Besra Entity: ${target} (stem: ${norm})`,
+    [
+      { heading: 'Schema', priority: 1, minLines: 1, lines: schemaLines },
+      { heading: 'Provider Meta', priority: 1, minLines: metaLines.length > 0 ? 1 : 0, lines: metaLines },
+      { heading: 'Relations', priority: 1, minLines: 2, lines: relLines },
+      { heading: 'Backend', priority: 2, minLines: 2, lines: backendLines },
+      { heading: 'DTOs & Clients', priority: 2, minLines: 3, lines: dtoLines },
+      { heading: 'AI Contracts', priority: 2, minLines: 2, lines: aiLines },
+      { heading: 'Why / Docs', priority: 2, minLines: whyDocs.length > 0 ? 1 : 0, lines: whyDocs },
+      { heading: 'Linked Tests', priority: 2, minLines: linkedTests.length > 0 ? 1 : 0, lines: linkedTests },
+      { heading: 'Routes', priority: 3, minLines: 2, lines: routeLines },
+    ],
+    maxBytes,
+  );
+}
+
+export function queryReuse(store: BesraStore, target: string, maxBytes: number): string {
+  const ftsQuery = buildSafeFtsQuery(target);
+  const norm = normalizeEntityName(target);
+  const ftsLines: string[] = [];
+  const entityLines: string[] = [];
+
+  if (ftsQuery) {
+    try {
+      const hits = store.db
+        .prepare(
+          `SELECT s.rel_path, s.name, s.fqn, s.signature, s.entity_fields,
+                  sym.start_line, sym.end_line, sym.kind, bm25(symbols_fts) AS score
+           FROM symbols_fts s
+           LEFT JOIN symbols sym ON sym.id = s.symbol_id
+           WHERE symbols_fts MATCH ?
+           ORDER BY score ASC
+           LIMIT 16`,
+        )
+        .all(ftsQuery) as Array<{
+        rel_path: string;
+        name: string;
+        fqn: string;
+        signature: string;
+        entity_fields: string;
+        start_line: number | null;
+        end_line: number | null;
+        kind: string | null;
+      }>;
+      for (const h of hits) {
+        const loc = h.start_line ? `${h.start_line}-${h.end_line ?? h.start_line}` : '1';
+        const extra = h.entity_fields ? ` [${h.entity_fields.split(' ').slice(0, 6).join(',')}]` : '';
+        ftsLines.push(`- [${h.kind ?? 'item'}] ${h.name} (${h.rel_path}:${loc}) ${h.signature.slice(0, 64)}${extra}`);
+      }
+    } catch {
+      // Fall through cleanly to entity LIKE lookup
+    }
+  }
+
+  const ents = store.db
+    .prepare(
+      `SELECT e.name, e.source_kind, f.rel_path, e.start_line, e.end_line, e.fields_json
+       FROM entities e JOIN files f ON f.id = e.file_id
+       WHERE e.norm_name LIKE ? OR lower(e.name) LIKE lower(?) OR lower(e.fields_json) LIKE lower(?)
+       ORDER BY (e.norm_name = ?) DESC, e.source_kind, f.rel_path
+       LIMIT 12`,
+    )
+    .all(`%${norm}%`, `%${target.trim()}%`, `%${target.trim()}%`, norm) as Array<{
+    name: string;
+    source_kind: string;
+    rel_path: string;
+    start_line: number;
+    end_line: number;
+    fields_json: string;
+  }>;
+
+  for (const e of ents) {
+    entityLines.push(
+      `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 6)}`,
+    );
+  }
+
+  if (ftsLines.length === 0 && entityLines.length === 0) {
+    return `# Besra Reuse: ${target}\nNo existing symbols or entities matched "${target}". Safe to create new.`;
+  }
+
+  return packCardSections(
+    `# Besra Reuse Check: ${target}`,
+    [
+      { heading: 'Existing Entities', priority: 1, minLines: 2, lines: entityLines },
+      { heading: 'Matching Symbols (FTS5)', priority: 2, minLines: 3, lines: ftsLines },
+    ],
+    maxBytes,
+  );
+}
+
+interface WhyDocCandidate {
+  relPath: string;
+  startLine: number;
+  endLine: number;
+  summary: string;
+  confidence: 'extracted' | 'inferred';
+  isDecision: boolean;
+}
+
+function queryWhyDocs(
+  store: BesraStore,
+  fileIds: readonly number[],
+  symbolNames: readonly string[],
+  entityNorms: readonly string[],
+  maxLines = 3,
+  maxSummaryLen = 96,
+): string[] {
+  const relSet = new Set<string>();
+  if (fileIds.length > 0) {
+    const rows = store.db
+      .prepare(`SELECT rel_path FROM files WHERE id IN (${fileIds.map(() => '?').join(',')})`)
+      .all(...fileIds) as Array<{ rel_path: string }>;
+    for (const r of rows) relSet.add(r.rel_path.toLowerCase());
+  }
+  const nameSet = new Set(symbolNames.map((n) => n.toLowerCase()).filter(Boolean));
+  const normSet = new Set(entityNorms.map((n) => n.toLowerCase()).filter(Boolean));
+
+  const conditions: string[] = [];
+  const params: Array<string | number> = [];
+  if (fileIds.length > 0) {
+    const ph = fileIds.map(() => '?').join(',');
+    conditions.push(`e.to_file_id IN (${ph})`);
+    params.push(...fileIds);
+    conditions.push(`(e.from_file_id IN (${ph}) AND e.to_fqn LIKE 'doc:%')`);
+    params.push(...fileIds);
+  }
+  const loweredNames = [...new Set([...symbolNames, ...entityNorms].map((n) => n.toLowerCase()).filter(Boolean))];
+  if (loweredNames.length > 0) {
+    conditions.push(`lower(e.to_fqn) IN (${loweredNames.map(() => '?').join(',')})`);
+    params.push(...loweredNames);
+  }
+  if (relSet.size > 0) {
+    const relList = [...relSet];
+    conditions.push(`lower(e.to_fqn) IN (${relList.map(() => '?').join(',')})`);
+    params.push(...relList);
+  }
+  if (conditions.length === 0) return [];
+
+  const docEdges = store.db
+    .prepare(
+      `SELECT e.from_file_id, e.to_file_id, e.to_fqn, e.confidence, e.line,
+              sf.rel_path AS from_path, sf.lang AS from_lang,
+              tf.rel_path AS to_path, tf.lang AS to_lang
+       FROM edges e
+       JOIN files sf ON sf.id = e.from_file_id
+       LEFT JOIN files tf ON tf.id = e.to_file_id
+       WHERE e.kind = 'documents' AND (${conditions.join(' OR ')})`,
+    )
+    .all(...params) as Array<{
+    from_file_id: number;
+    to_file_id: number | null;
+    to_fqn: string;
+    confidence: string;
+    line: number;
+    from_path: string;
+    from_lang: string;
+    to_path: string | null;
+    to_lang: string | null;
+  }>;
+  if (docEdges.length === 0) return [];
+
+  const docPathsNeeded = new Set<string>();
+  for (const e of docEdges) {
+    if (e.from_lang === 'markdown') docPathsNeeded.add(e.from_path);
+    else if (e.to_fqn.startsWith('doc:')) docPathsNeeded.add(e.to_fqn.slice(4).split('#')[0]!);
+  }
+  if (docPathsNeeded.size === 0) return [];
+  const dpList = [...docPathsNeeded];
+  const docSecs = store.db
+    .prepare(
+      `SELECT d.file_id, f.rel_path, d.heading, d.slug, d.start_line, d.end_line, d.summary, d.status, d.is_decision
+       FROM doc_sections d JOIN files f ON f.id = d.file_id
+       WHERE f.rel_path IN (${dpList.map(() => '?').join(',')})`,
+    )
+    .all(...dpList) as Array<{
+    file_id: number;
+    rel_path: string;
+    heading: string;
+    slug: string;
+    start_line: number;
+    end_line: number;
+    summary: string;
+    status: string;
+    is_decision: number;
+  }>;
+  const secsByPath = new Map<string, typeof docSecs>();
+  for (const s of docSecs) {
+    const list = secsByPath.get(s.rel_path) ?? [];
+    list.push(s);
+    secsByPath.set(s.rel_path, list);
+  }
+
+  const hits = new Map<string, WhyDocCandidate>();
+  const addCandidate = (
+    docPath: string,
+    hintLine: number | null,
+    hintSlug: string,
+    confidence: 'extracted' | 'inferred',
+  ): void => {
+    const list = secsByPath.get(docPath);
+    if (!list || list.length === 0) return;
+    let chosen = hintSlug ? list.find((s) => s.slug === hintSlug.toLowerCase()) : undefined;
+    if (!chosen && hintLine !== null) {
+      chosen = list.find((s) => hintLine >= s.start_line && hintLine <= s.end_line);
+    }
+    if (!chosen) chosen = list.find((s) => s.status !== 'deprecated') ?? list[0]!;
+    // Stale-doc protection: NEVER surface deprecated sections in Why / Docs.
+    if (chosen.status === 'deprecated') return;
+
+    const key = `${docPath}:${chosen.start_line}`;
+    const prev = hits.get(key);
+    if (prev && (prev.confidence === 'extracted' || confidence === 'inferred')) return;
+    const clipped =
+      chosen.summary.length > maxSummaryLen
+        ? `${chosen.summary.slice(0, maxSummaryLen - 3).trimEnd()}...`
+        : chosen.summary;
+    hits.set(key, {
+      relPath: docPath,
+      startLine: chosen.start_line,
+      endLine: chosen.end_line,
+      summary: clipped,
+      confidence,
+      isDecision: Boolean(chosen.is_decision),
+    });
+  };
+
+  for (const e of docEdges) {
+    const conf: 'extracted' | 'inferred' = e.confidence === 'inferred' ? 'inferred' : 'extracted';
+    if (e.from_lang === 'markdown') {
+      const raw = e.to_fqn;
+      const pathPart = raw.split('#')[0]!.toLowerCase();
+      const targetStem = normalizeEntityName(pathPart);
+      const matches =
+        (e.to_file_id !== null && fileIds.includes(Number(e.to_file_id))) ||
+        relSet.has(pathPart) ||
+        nameSet.has(pathPart) ||
+        normSet.has(targetStem);
+      if (matches) {
+        addCandidate(e.from_path, e.line, '', conf);
+      }
+    } else if (e.to_fqn.startsWith('doc:')) {
+      const raw = e.to_fqn.slice(4);
+      const hashIdx = raw.indexOf('#');
+      const docPath = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+      const slug = hashIdx >= 0 ? raw.slice(hashIdx + 1) : '';
+      if (fileIds.includes(Number(e.from_file_id)) || relSet.has(e.from_path.toLowerCase())) {
+        addCandidate(docPath, null, slug, 'extracted');
+      }
+    }
+  }
+
+  return [...hits.values()]
+    .sort((a, b) => {
+      if (a.confidence !== b.confidence) return a.confidence === 'extracted' ? -1 : 1;
+      if (a.isDecision !== b.isDecision) return a.isDecision ? -1 : 1;
+      return a.relPath.localeCompare(b.relPath) || a.startLine - b.startLine;
+    })
+    .slice(0, maxLines)
+    .map((h) => `- [${h.confidence}] ${h.relPath}:${h.startLine}-${h.endLine} — "${h.summary}"`);
+}
+
+export function queryLinkedTests(
+  store: BesraStore,
+  fileIds: readonly number[],
+  filePaths: readonly string[],
+  symbolNames: readonly string[],
+  entityNorms: readonly string[],
+  maxLines = 3,
+): string[] {
+  const testFiles = store.db
+    .prepare("SELECT id, rel_path, lang FROM files WHERE layer = 'test' ORDER BY rel_path")
+    .all() as Array<{ id: number; rel_path: string; lang: string }>;
+  if (testFiles.length === 0) return [];
+
+  const matched = new Map<string, { relPath: string; lang: string }>();
+  if (fileIds.length > 0) {
+    const importers = store.db
+      .prepare(
+        `SELECT DISTINCT f.rel_path, f.lang
+         FROM edges e JOIN files f ON f.id = e.from_file_id
+         WHERE f.layer = 'test' AND e.to_file_id IN (${fileIds.map(() => '?').join(',')})
+         ORDER BY f.rel_path`,
+      )
+      .all(...fileIds) as Array<{ rel_path: string; lang: string }>;
+    for (const r of importers) matched.set(r.rel_path, { relPath: r.rel_path, lang: r.lang });
+  }
+
+  const stems = new Set<string>();
+  for (const fp of filePaths) {
+    const base = fp.split('/').pop()?.replace(/\.[^.]+$/, '').toLowerCase() ?? '';
+    if (base.length >= 3) stems.add(base);
+  }
+  for (const n of symbolNames) {
+    if (n.length >= 4) stems.add(n.toLowerCase());
+  }
+  for (const n of entityNorms) {
+    if (n.length >= 3) stems.add(n.toLowerCase());
+  }
+
+  for (const tf of testFiles) {
+    if (matched.has(tf.rel_path)) continue;
+    const base = tf.rel_path.split('/').pop()?.toLowerCase() ?? '';
+    for (const stem of stems) {
+      if (base.includes(stem)) {
+        matched.set(tf.rel_path, { relPath: tf.rel_path, lang: tf.lang });
+        break;
+      }
+    }
+  }
+
+  return [...matched.values()].slice(0, maxLines).map((t) => `- ${t.relPath}`);
+}
+
+export function queryDocs(store: BesraStore, target: string, maxBytes: number): string {
+  const q = target.trim();
+  let rows: Array<{
+    rel_path: string;
+    heading: string;
+    slug: string;
+    start_line: number;
+    end_line: number;
+    summary: string;
+    status: string;
+    is_decision: number;
+  }> = [];
+
+  if (q) {
+    const ftsQuery = buildSafeFtsQuery(q);
+    if (ftsQuery) {
+      try {
+        rows = store.db
+          .prepare(
+            `SELECT d.rel_path, ds.heading, ds.slug, ds.start_line, ds.end_line, ds.summary, ds.status, ds.is_decision
+             FROM doc_sections_fts d
+             JOIN doc_sections ds ON ds.id = d.section_id
+             WHERE doc_sections_fts MATCH ?
+             ORDER BY ds.is_decision DESC, (ds.status != 'deprecated') DESC, d.rel_path ASC, ds.start_line ASC
+             LIMIT 24`,
+          )
+          .all(ftsQuery) as typeof rows;
+      } catch {
+        rows = [];
+      }
+    }
+    if (rows.length === 0) {
+      rows = store.db
+        .prepare(
+          `SELECT f.rel_path, d.heading, d.slug, d.start_line, d.end_line, d.summary, d.status, d.is_decision
+           FROM doc_sections d JOIN files f ON f.id = d.file_id
+           WHERE lower(d.heading) LIKE lower(?) OR lower(d.summary) LIKE lower(?) OR lower(f.rel_path) LIKE lower(?)
+           ORDER BY d.is_decision DESC, (d.status != 'deprecated') DESC, f.rel_path ASC, d.start_line ASC
+           LIMIT 24`,
+        )
+        .all(`%${q}%`, `%${q}%`, `%${q}%`) as typeof rows;
+    }
+  } else {
+    rows = store.db
+      .prepare(
+        `SELECT f.rel_path, d.heading, d.slug, d.start_line, d.end_line, d.summary, d.status, d.is_decision
+         FROM doc_sections d JOIN files f ON f.id = d.file_id
+         ORDER BY d.is_decision DESC, (d.status != 'deprecated') DESC, f.rel_path ASC, d.start_line ASC
+         LIMIT 24`,
+      )
+      .all() as typeof rows;
+  }
+
+  if (rows.length === 0) {
+    return `# Besra Docs${q ? `: ${q}` : ''}\nNo indexed docs or decisions matched${q ? ` "${q}"` : ''}.`;
+  }
+
+  const lines = rows.map((r) => {
+    const kind = r.is_decision ? 'decision' : 'doc';
+    const statusTag = r.status !== 'accepted' ? ` [${r.status}]` : '';
+    return `- [${kind}]${statusTag} ${r.heading} (${r.rel_path}:${r.start_line}-${r.end_line}) — ${r.summary}`;
+  });
+
+  const links = store.db
+    .prepare(
+      `SELECT sf.rel_path AS from_path, e.line, e.to_fqn, e.confidence
+       FROM edges e JOIN files sf ON sf.id = e.from_file_id
+       WHERE e.kind = 'documents'
+       ORDER BY (e.confidence = 'extracted') DESC, sf.rel_path, e.line
+       LIMIT 10`,
+    )
+    .all() as Array<{ from_path: string; line: number; to_fqn: string; confidence: string }>;
+  const linkLines = links.map((l) => `- [${l.confidence}] ${l.from_path}:${l.line} -> ${l.to_fqn}`);
+
+  return packCardSections(
+    `# Besra Docs${q ? `: ${q}` : ''} (${rows.length} sections)`,
+    [
+      { heading: 'Decisions & Docs', priority: 1, minLines: 3, lines },
+      { heading: 'Document Links', priority: 2, minLines: 0, lines: linkLines },
+    ],
+    maxBytes,
+  );
+}
+
+export function queryPath(store: BesraStore, target: string, maxBytes: number): string {
+  const parts = target.split(/\s*(?:->|=>|\bto\b)\s*/i).map((s) => s.trim()).filter(Boolean);
+  if (parts.length < 2) {
+    return `# Besra Path\nExpected target format: "A -> B" (e.g., "DealScreen -> deals").`;
+  }
+  const fromQuery = parts[0]!;
+  const toQuery = parts[1]!;
+
+  const AUTH_KINDS = new Set([
+    'sql_table', 'laravel_migration', 'prisma_model', 'drizzle_table', 'pocketbase_collection',
+  ]);
+  const AUTH_OR_ORM = new Set([...AUTH_KINDS, 'eloquent_model', 'orm_model', 'room_entity']);
+
+  // Tiered endpoint resolution: exact file > authoritative schema entity > exact symbol > fallback entity.
+  const resolveEndpoint = (raw: string): string[] => {
+    const lower = raw.toLowerCase();
+    const stem = normalizeEntityName(raw);
+
+    // Tier 1: exact file path / basename
+    const fileHits = store.db
+      .prepare(
+        `SELECT id, rel_path FROM files
+         WHERE lower(rel_path) = ? OR lower(rel_path) LIKE ? LIMIT 8`,
+      )
+      .all(lower, `%/${lower}`) as Array<{ id: number; rel_path: string }>;
+    const exactFiles = fileHits.filter((f) => {
+      const fl = f.rel_path.toLowerCase();
+      const base = fl.split('/').pop() ?? '';
+      return fl === lower || fl.endsWith(`/${lower}`) || base === lower;
+    });
+    if (exactFiles.length > 0) return exactFiles.map((f) => `file:${f.id}`);
+
+    // Tier 2: authoritative schema entity/table (so "deals" targets SQL deals table, NOT DealDto.kt!)
+    const authEnts = store.db
+      .prepare(
+        `SELECT DISTINCT norm_name FROM entities
+         WHERE source_kind IN ('sql_table','laravel_migration','prisma_model','drizzle_table','pocketbase_collection')
+           AND (lower(name) = ? OR norm_name = ?) LIMIT 4`,
+      )
+      .all(lower, stem) as Array<{ norm_name: string }>;
+    if (authEnts.length > 0) return authEnts.map((e) => `entity:${e.norm_name}`);
+
+    // Tier 3: exact symbol name / FQN
+    const symHits = store.db
+      .prepare('SELECT DISTINCT file_id FROM symbols WHERE lower(name) = ? OR lower(fqn) = ? LIMIT 6')
+      .all(lower, lower) as Array<{ file_id: number }>;
+    if (symHits.length > 0) return symHits.map((s) => `file:${s.file_id}`);
+
+    // Tier 4: filename without extension
+    const stemFiles = store.db
+      .prepare('SELECT id, rel_path FROM files WHERE lower(rel_path) LIKE ? LIMIT 10')
+      .all(`%/${lower}.%`) as Array<{ id: number; rel_path: string }>;
+    const matchingStemFiles = stemFiles.filter((f) => {
+      const base = (f.rel_path.toLowerCase().split('/').pop() ?? '').replace(/\.[^.]+$/, '');
+      return base === lower;
+    });
+    if (matchingStemFiles.length > 0) return matchingStemFiles.map((f) => `file:${f.id}`);
+
+    // Tier 5: non-authoritative entity fallback
+    const anyEnts = store.db
+      .prepare('SELECT DISTINCT norm_name FROM entities WHERE lower(name) = ? OR norm_name = ? LIMIT 4')
+      .all(lower, stem) as Array<{ norm_name: string }>;
+    return anyEnts.map((e) => `entity:${e.norm_name}`);
+  };
+
+  const starts = resolveEndpoint(fromQuery);
+  const goalSet = new Set(resolveEndpoint(toQuery));
+  if (starts.length === 0 || goalSet.size === 0) {
+    return `# Besra Path: ${fromQuery} -> ${toQuery}\nCould not resolve endpoints (start=${starts.length}, end=${goalSet.size}).`;
+  }
+
+  const fileLabelCache = new Map<number, string>();
+  const getFileLabel = (fileId: number): string => {
+    const cached = fileLabelCache.get(fileId);
+    if (cached) return cached;
+    const row = store.db.prepare('SELECT rel_path FROM files WHERE id = ?').get(fileId) as { rel_path: string } | undefined;
+    const label = row?.rel_path ?? `file:${fileId}`;
+    fileLabelCache.set(fileId, label);
+    return label;
+  };
+  const entityLabelCache = new Map<string, string>();
+  const getEntityLabel = (norm: string): string => {
+    const cached = entityLabelCache.get(norm);
+    if (cached) return cached;
+    const row = store.db
+      .prepare(
+        `SELECT e.name, f.rel_path, e.start_line FROM entities e JOIN files f ON f.id = e.file_id
+         WHERE e.norm_name = ?
+           AND e.source_kind IN ('sql_table','laravel_migration','prisma_model','drizzle_table','pocketbase_collection')
+         LIMIT 1`,
+      )
+      .get(norm) as { name: string; rel_path: string; start_line: number } | undefined;
+    const label = row ? `${row.name} (${row.rel_path}:${row.start_line})` : `entity:${norm}`;
+    entityLabelCache.set(norm, label);
+    return label;
+  };
+  const labelOf = (id: string): string =>
+    id.startsWith('file:') ? getFileLabel(Number(id.slice(5))) : getEntityLabel(id.slice(7));
+
+  interface FrontierStep {
+    to: string;
+    kind: string;
+    loc: string;
+    confidence: 'extracted' | 'inferred';
+  }
+
+  // Indexed frontier-expanded BFS (max depth 5) — ZERO full-table JS scans.
+  const expandFrontier = (nodeIds: readonly string[]): Map<string, FrontierStep[]> => {
+    const out = new Map<string, FrontierStep[]>();
+    const fileIds = nodeIds.filter((n) => n.startsWith('file:')).map((n) => Number(n.slice(5)));
+    const entNorms = nodeIds.filter((n) => n.startsWith('entity:')).map((n) => n.slice(7));
+
+    const push = (from: string, step: FrontierStep): void => {
+      const list = out.get(from) ?? [];
+      list.push(step);
+      out.set(from, list);
+    };
+
+    if (fileIds.length > 0) {
+      const ph = fileIds.map(() => '?').join(',');
+      const edgeRows = store.db
+        .prepare(
+          `SELECT e.from_file_id, e.to_file_id, e.to_fqn, e.kind, e.confidence, e.line, f.rel_path
+           FROM edges e JOIN files f ON f.id = e.from_file_id
+           WHERE e.from_file_id IN (${ph}) OR e.to_file_id IN (${ph})`,
+        )
+        .all(...fileIds, ...fileIds) as Array<{
+        from_file_id: number;
+        to_file_id: number | null;
+        to_fqn: string;
+        kind: string;
+        confidence: string;
+        line: number;
+        rel_path: string;
+      }>;
+      for (const e of edgeRows) {
+        const conf: 'extracted' | 'inferred' = e.confidence === 'inferred' ? 'inferred' : 'extracted';
+        const fromKey = `file:${e.from_file_id}`;
+        const loc = `${e.rel_path}:${e.line}`;
+        if (e.to_file_id !== null && Number(e.to_file_id) !== Number(e.from_file_id)) {
+          const toKey = `file:${e.to_file_id}`;
+          push(fromKey, { to: toKey, kind: e.kind, loc, confidence: conf });
+          push(toKey, { to: fromKey, kind: e.kind, loc, confidence: conf });
+        }
+        if (e.kind === 'queries_entity' || e.kind === 'mutates_entity') {
+          push(fromKey, { to: `entity:${normalizeEntityName(e.to_fqn)}`, kind: e.kind, loc, confidence: conf });
+        }
+      }
+      const entByFile = store.db
+        .prepare(
+          `SELECT e.file_id, e.norm_name, e.source_kind, e.start_line, f.rel_path
+           FROM entities e JOIN files f ON f.id = e.file_id
+           WHERE e.file_id IN (${ph})`,
+        )
+        .all(...fileIds) as Array<{
+        file_id: number;
+        norm_name: string;
+        source_kind: string;
+        start_line: number;
+        rel_path: string;
+      }>;
+      for (const e of entByFile) {
+        const conf: 'extracted' | 'inferred' = AUTH_OR_ORM.has(e.source_kind) ? 'extracted' : 'inferred';
+        push(`file:${e.file_id}`, {
+          to: `entity:${e.norm_name}`,
+          kind: e.source_kind,
+          loc: `${e.rel_path}:${e.start_line}`,
+          confidence: conf,
+        });
+      }
+    }
+
+    if (entNorms.length > 0) {
+      const ph = entNorms.map(() => '?').join(',');
+      const entFiles = store.db
+        .prepare(
+          `SELECT e.file_id, e.norm_name, e.source_kind, e.start_line, f.rel_path
+           FROM entities e JOIN files f ON f.id = e.file_id
+           WHERE e.norm_name IN (${ph})`,
+        )
+        .all(...entNorms) as Array<{
+        file_id: number;
+        norm_name: string;
+        source_kind: string;
+        start_line: number;
+        rel_path: string;
+      }>;
+      for (const e of entFiles) {
+        const conf: 'extracted' | 'inferred' = AUTH_KINDS.has(e.source_kind)
+          ? 'extracted'
+          : AUTH_OR_ORM.has(e.source_kind)
+            ? 'extracted'
+            : 'inferred';
+        push(`entity:${e.norm_name}`, {
+          to: `file:${e.file_id}`,
+          kind: e.source_kind,
+          loc: `${e.rel_path}:${e.start_line}`,
+          confidence: conf,
+        });
+      }
+      const fkRows = store.db
+        .prepare(
+          `SELECT r.from_norm, r.to_norm, r.cardinality, r.line, f.rel_path
+           FROM entity_relations r JOIN files f ON f.id = r.source_file_id
+           WHERE r.from_norm IN (${ph}) OR r.to_norm IN (${ph})`,
+        )
+        .all(...entNorms, ...entNorms) as Array<{
+        from_norm: string;
+        to_norm: string;
+        cardinality: string;
+        line: number;
+        rel_path: string;
+      }>;
+      for (const r of fkRows) {
+        push(`entity:${r.from_norm}`, {
+          to: `entity:${r.to_norm}`,
+          kind: `fk(${r.cardinality})`,
+          loc: `${r.rel_path}:${r.line}`,
+          confidence: 'extracted',
+        });
+        push(`entity:${r.to_norm}`, {
+          to: `entity:${r.from_norm}`,
+          kind: `fk(${r.cardinality})`,
+          loc: `${r.rel_path}:${r.line}`,
+          confidence: 'extracted',
+        });
+      }
+    }
+
+    for (const list of out.values()) {
+      list.sort((a, b) => (a.confidence === b.confidence ? 0 : a.confidence === 'extracted' ? -1 : 1));
+    }
+    return out;
+  };
+
+  const parent = new Map<string, { prev: string; step: FrontierStep }>();
+  const visited = new Set<string>();
+  let frontier: string[] = [];
+  for (const s of starts) {
+    if (goalSet.has(s)) {
+      return `# Besra Path: ${fromQuery} -> ${toQuery}\nSame node: ${labelOf(s)} (0 hops, confidence: extracted)`;
+    }
+    visited.add(s);
+    frontier.push(s);
+  }
+
+  let foundGoal: string | null = null;
+  for (let depth = 0; depth < 5 && frontier.length > 0 && !foundGoal; depth++) {
+    const adj = expandFrontier(frontier);
+    const nextFrontier: string[] = [];
+    for (const cur of frontier) {
+      for (const step of adj.get(cur) ?? []) {
+        if (visited.has(step.to)) continue;
+        visited.add(step.to);
+        parent.set(step.to, { prev: cur, step });
+        if (goalSet.has(step.to)) {
+          foundGoal = step.to;
+          break;
+        }
+        nextFrontier.push(step.to);
+      }
+      if (foundGoal) break;
+    }
+    frontier = nextFrontier;
+  }
+
+  if (!foundGoal) {
+    return `# Besra Path: ${fromQuery} -> ${toQuery}\nNo path found in indexed graph.`;
+  }
+
+  const hops: Array<{ from: string; to: string; kind: string; loc: string; confidence: 'extracted' | 'inferred' }> = [];
+  let cursor = foundGoal;
+  while (parent.has(cursor)) {
+    const entry = parent.get(cursor)!;
+    hops.unshift({
+      from: labelOf(entry.prev),
+      to: labelOf(cursor),
+      kind: entry.step.kind,
+      loc: entry.step.loc,
+      confidence: entry.step.confidence,
+    });
+    cursor = entry.prev;
+  }
+
+  const weakest: 'extracted' | 'inferred' = hops.some((h) => h.confidence === 'inferred') ? 'inferred' : 'extracted';
+  const lines = hops.map(
+    (h, idx) => `${idx + 1}. ${h.from} --[${h.kind}, ${h.confidence}]--> ${h.to} (${h.loc})`,
+  );
+  lines.push(`Weakest hop confidence: ${weakest} (${hops.length} hop${hops.length === 1 ? '' : 's'})`);
+
+  return packCardSections(
+    `# Besra Path: ${fromQuery} -> ${toQuery}`,
+    [{ heading: 'Shortest Path', priority: 1, minLines: lines.length, lines }],
+    maxBytes,
+  );
+}
+
+export function queryFileSkeleton(store: BesraStore, target: string, maxBytes: number): string {
+  const norm = target.trim().replaceAll('\\', '/').replace(/^\.\//, '');
+  const lower = norm.toLowerCase();
+  const files = store.db
+    .prepare('SELECT id, rel_path, lang, loc, layer, parse_error FROM files')
+    .all() as Array<{
+    id: number;
+    rel_path: string;
+    lang: string;
+    loc: number;
+    layer: string;
+    parse_error: string | null;
+  }>;
+
+  const matched =
+    files.find((f) => f.rel_path.toLowerCase() === lower) ??
+    files.find((f) => f.rel_path.toLowerCase().endsWith(`/${lower}`)) ??
+    files.find((f) => f.rel_path.toLowerCase().split('/').pop() === lower);
+
+  if (!matched) {
+    return `# Besra File: ${target}\nNo indexed file matched "${target}".`;
+  }
+
+  const imports = store.db
+    .prepare(
+      `SELECT e.line, e.to_fqn, tf.rel_path AS target_path
+       FROM edges e LEFT JOIN files tf ON tf.id = e.to_file_id
+       WHERE e.from_file_id = ? AND e.kind = 'imports'
+       ORDER BY e.line, e.to_fqn LIMIT 20`,
+    )
+    .all(Number(matched.id)) as Array<{ line: number; to_fqn: string; target_path: string | null }>;
+
+  const symbols = store.db
+    .prepare(
+      `SELECT kind, name, signature, start_line, end_line
+       FROM symbols WHERE file_id = ?
+       ORDER BY start_line LIMIT 60`,
+    )
+    .all(Number(matched.id)) as Array<{
+    kind: string;
+    name: string;
+    signature: string;
+    start_line: number;
+    end_line: number;
+  }>;
+
+  const loopIos = store.db
+    .prepare('SELECT line, io_kind, snippet FROM loop_io_sites WHERE file_id = ? ORDER BY line LIMIT 8')
+    .all(Number(matched.id)) as Array<{ line: number; io_kind: string; snippet: string }>;
+
+  const sections: CardSection[] = [
+    {
+      heading: 'Imports',
+      priority: 2,
+      minLines: imports.length > 0 ? 1 : 0,
+      lines: imports.map((i) => `- L${i.line}: ${i.target_path ?? i.to_fqn}`),
+    },
+    {
+      heading: 'Symbols',
+      priority: 1,
+      minLines: Math.min(symbols.length, 6),
+      lines: symbols.map((s) => `- [${s.kind}] ${s.name} [${s.start_line}-${s.end_line}] :: ${s.signature.slice(0, 90)}`),
+    },
+    {
+      heading: 'Warnings',
+      priority: 1,
+      minLines: loopIos.length > 0 || matched.parse_error ? 1 : 0,
+      lines: [
+        ...(matched.parse_error ? [`- [parse_error] ${matched.parse_error}`] : []),
+        ...loopIos.map((l) => `- [loop_io:${l.io_kind}] L${l.line}: ${l.snippet}`),
+      ],
+    },
+  ];
+
+  return packCardSections(
+    `# Besra File: ${matched.rel_path} (${matched.lang}, ${matched.loc}L, ${matched.layer})`,
+    sections,
+    maxBytes,
+  );
+}
+
+function queryDirectCallers(
+  store: BesraStore,
+  fileId: number,
+  limit = 8,
+): Array<{ rel_path: string; kind: string }> {
+  return store
+    .stmt(
+      `SELECT DISTINCT sf.rel_path, e.kind FROM edges e JOIN files sf ON sf.id = e.from_file_id
+       WHERE e.to_file_id = ? AND e.from_file_id != ? AND e.kind IN ('imports','calls','injects_di')
+       ORDER BY sf.rel_path LIMIT ?`,
+    )
+    .all(fileId, fileId, limit) as Array<{ rel_path: string; kind: string }>;
+}
+
+/**
+ * Smart zero-choice composite card: resolves path (`A -> B`), file, entity, symbol, or area/docs
+ * into a single <= 2.5 KB view with 1-hop impact, docs, and linked tests.
+ */
+export function queryAuto(
+  store: BesraStore,
+  repoRoot: string,
+  target: string,
+  maxBytes: number,
+): string {
+  const q = target.trim();
+  if (!q) return queryCompact(store, repoRoot, maxBytes);
+  if (q.includes('->')) return queryPath(store, q, Math.min(maxBytes, 1536));
+
+  const lower = q.toLowerCase().replaceAll('\\', '/').replace(/^\.\//, '');
+  const fRow = store.db
+    .prepare(
+      `SELECT id, rel_path, lang, loc, layer FROM files
+       WHERE lower(rel_path) = ? OR lower(rel_path) LIKE ?
+       ORDER BY (lower(rel_path) = ?) DESC LIMIT 1`,
+    )
+    .get(lower, `%/${lower}`, lower) as
+    | { id: number; rel_path: string; lang: string; loc: number; layer: string }
+    | undefined;
+
+  if (fRow) {
+    const syms = store
+      .stmt('SELECT kind, name, start_line, end_line, signature FROM symbols WHERE file_id = ? ORDER BY start_line LIMIT 12')
+      .all(Number(fRow.id)) as Array<{ kind: string; name: string; start_line: number; end_line: number; signature: string }>;
+    const callers = queryDirectCallers(store, Number(fRow.id));
+    const whyDocs = queryWhyDocs(store, [Number(fRow.id)], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 3, 88);
+    const linkedTests = queryLinkedTests(store, [Number(fRow.id)], [fRow.rel_path], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 3);
+    return packCardSections(
+      `# Besra Auto: ${fRow.rel_path} (${fRow.lang}, ${fRow.loc}L, ${fRow.layer})`,
+      [
+        { heading: 'Symbols', priority: 1, minLines: Math.min(syms.length, 6), lines: syms.map((s) => `- [${s.kind}] ${s.name} [${s.start_line}-${s.end_line}] :: ${s.signature.slice(0, 72)}`) },
+        { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
+        { heading: 'Why / Docs', priority: 2, minLines: 0, lines: whyDocs },
+        { heading: 'Linked Tests', priority: 2, minLines: 0, lines: linkedTests },
+      ],
+      maxBytes,
+    );
+  }
+
+  // Entity match (only when DB/ORM providers detected)
+  if (getCachedActiveProviders(store, repoRoot).length > 0) {
+    const stem = normalizeEntityName(q);
+    const hasEnt = store.db
+      .prepare('SELECT 1 FROM entities WHERE norm_name = ? OR lower(name) = lower(?) LIMIT 1')
+      .get(stem, q);
+    if (hasEnt) return queryEntity(store, q, maxBytes, repoRoot);
+  }
+
+  // Exact symbol match -> signature + 1-hop callers + docs + tests
+  const symHit = store
+    .stmt(
+      `SELECT s.id, s.file_id, f.rel_path, s.name, s.kind, s.signature, s.start_line, s.end_line
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE lower(s.fqn) = lower(?) OR lower(s.name) = lower(?)
+       ORDER BY (lower(s.fqn) = lower(?)) DESC, s.is_exported DESC LIMIT 1`,
+    )
+    .get(q, q, q) as
+    | { id: number; file_id: number; rel_path: string; name: string; kind: string; signature: string; start_line: number; end_line: number }
+    | undefined;
+  if (symHit) {
+    const callers = queryDirectCallers(store, Number(symHit.file_id));
+    const whyDocs = queryWhyDocs(store, [Number(symHit.file_id)], [symHit.name], [], 3, 88);
+    const linkedTests = queryLinkedTests(store, [Number(symHit.file_id)], [symHit.rel_path], [symHit.name], [], 3);
+    return packCardSections(
+      `# Besra Auto: ${symHit.name} (${symHit.kind} @ ${symHit.rel_path}:${symHit.start_line}-${symHit.end_line})`,
+      [
+        { heading: 'Definition', priority: 1, minLines: 1, lines: [`- \`${symHit.signature}\``] },
+        { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
+        { heading: 'Why / Docs', priority: 2, minLines: 0, lines: whyDocs },
+        { heading: 'Linked Tests', priority: 2, minLines: 0, lines: linkedTests },
+      ],
+      maxBytes,
+    );
+  }
+
+  return queryArea(store, q, maxBytes);
+}
+
+/**
+ * Transitive 2-3 hop reverse BFS impact analysis (files, tests, docs, God Node risks).
+ */
+export function queryImpact(
+  store: BesraStore,
+  repoRoot: string,
+  target: string,
+  maxBytes: number,
+): string {
+  const q = target.trim();
+  let seedFileIds: number[] = [];
+  let seedEntityNorms: string[] = [];
+
+  if (q.toLowerCase() === 'git') {
+    if (fs.existsSync(path.join(repoRoot, '.git'))) {
+      try {
+        const raw = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain'], {
+          encoding: 'utf8',
+          timeout: 1500,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const dirty = raw
+          .split(/\r?\n/)
+          .filter((l) => l.length >= 4)
+          .map((l) => l.slice(3).trim().replaceAll('\\', '/'));
+        if (dirty.length > 0) {
+          const rows = store.db
+            .prepare(`SELECT id FROM files WHERE rel_path IN (${dirty.map(() => '?').join(',')})`)
+            .all(...dirty) as Array<{ id: number }>;
+          seedFileIds = rows.map((r) => Number(r.id));
+        }
+      } catch {
+        seedFileIds = [];
+      }
+    }
+  } else {
+    const lower = q.toLowerCase();
+    const stem = normalizeEntityName(q);
+    const fRows = store.db
+      .prepare('SELECT id, rel_path FROM files WHERE lower(rel_path) = ? OR lower(rel_path) LIKE ? LIMIT 6')
+      .all(lower, `%/${lower}`) as Array<{ id: number; rel_path: string }>;
+    for (const r of fRows) {
+      const fl = r.rel_path.toLowerCase();
+      if (fl === lower || fl.endsWith(`/${lower}`) || fl.split('/').pop() === lower) {
+        seedFileIds.push(Number(r.id));
+      }
+    }
+    if (seedFileIds.length === 0) {
+      const sRows = store.db
+        .prepare('SELECT DISTINCT file_id FROM symbols WHERE lower(name) = ? OR lower(fqn) = ? LIMIT 6')
+        .all(lower, lower) as Array<{ file_id: number }>;
+      seedFileIds = sRows.map((r) => Number(r.file_id));
+    }
+    const eRows = store.db
+      .prepare('SELECT DISTINCT norm_name, file_id FROM entities WHERE lower(name) = ? OR norm_name = ? LIMIT 8')
+      .all(lower, stem) as Array<{ norm_name: string; file_id: number }>;
+    for (const r of eRows) {
+      if (!seedEntityNorms.includes(r.norm_name)) seedEntityNorms.push(r.norm_name);
+      if (!seedFileIds.includes(Number(r.file_id))) seedFileIds.push(Number(r.file_id));
+    }
+  }
+
+  if (seedFileIds.length === 0 && seedEntityNorms.length === 0) {
+    return `# Besra Impact: ${q}\nNo indexed file, symbol, or entity matched "${q}".`;
+  }
+
+  const visitedFiles = new Set<number>(seedFileIds);
+  const hop1Files = new Map<number, string>();
+  const hop2PlusFiles = new Map<number, number>();
+  let frontier = [...seedFileIds];
+
+  // Include direct entity consumers as Hop 1.
+  if (seedEntityNorms.length > 0) {
+    const ph = seedEntityNorms.map(() => '?').join(',');
+    const entConsumers = store.db
+      .prepare(
+        `SELECT DISTINCT from_file_id, kind FROM edges
+         WHERE kind IN ('queries_entity','mutates_entity') AND lower(to_fqn) IN (${ph})`,
+      )
+      .all(...seedEntityNorms) as Array<{ from_file_id: number; kind: string }>;
+    for (const ec of entConsumers) {
+      const fid = Number(ec.from_file_id);
+      if (!visitedFiles.has(fid)) {
+        visitedFiles.add(fid);
+        hop1Files.set(fid, ec.kind);
+        frontier.push(fid);
+      }
+    }
+  }
+
+  for (let depth = 1; depth <= 3 && frontier.length > 0; depth++) {
+    const ph = frontier.map(() => '?').join(',');
+    const rev = store.db
+      .prepare(
+        `SELECT DISTINCT from_file_id, kind FROM edges
+         WHERE kind IN ('imports','calls') AND to_file_id IN (${ph})`,
+      )
+      .all(...frontier) as Array<{ from_file_id: number; kind: string }>;
+    const diRev = store.db
+      .prepare(
+        `SELECT DISTINCT inj.from_file_id, 'injects_di' AS kind
+         FROM edges prov
+         JOIN edges inj ON inj.kind = 'injects_di' AND inj.to_fqn = prov.to_fqn
+         WHERE prov.kind = 'provides_di' AND prov.from_file_id IN (${ph})`,
+      )
+      .all(...frontier) as Array<{ from_file_id: number; kind: string }>;
+    const next: number[] = [];
+    for (const r of [...rev, ...diRev]) {
+      const fid = Number(r.from_file_id);
+      if (visitedFiles.has(fid)) continue;
+      visitedFiles.add(fid);
+      if (depth === 1) hop1Files.set(fid, r.kind);
+      else hop2PlusFiles.set(fid, depth);
+      next.push(fid);
+    }
+    frontier = next;
+  }
+
+  const allIds = [...visitedFiles];
+  const fileInfo = new Map<number, { relPath: string; layer: string; degree: number; bridge: number }>();
+  if (allIds.length > 0) {
+    const rows = store.db
+      .prepare(
+        `SELECT f.id, f.rel_path, f.layer, COALESCE(c.degree, 0) AS degree, COALESCE(c.bridge_score, 0) AS bridge
+         FROM files f LEFT JOIN communities c ON c.file_id = f.id
+         WHERE f.id IN (${allIds.map(() => '?').join(',')})`,
+      )
+      .all(...allIds) as Array<{ id: number; rel_path: string; layer: string; degree: number; bridge: number }>;
+    for (const r of rows) {
+      fileInfo.set(Number(r.id), { relPath: r.rel_path, layer: r.layer, degree: Number(r.degree), bridge: Number(r.bridge) });
+    }
+  }
+
+  const directLines = [...hop1Files.entries()]
+    .map(([id, kind]) => {
+      const info = fileInfo.get(id);
+      return info ? `- ${info.relPath} [${kind}]` : null;
+    })
+    .filter((x): x is string => x !== null)
+    .slice(0, 12);
+  const transLines = [...hop2PlusFiles.entries()]
+    .map(([id, d]) => {
+      const info = fileInfo.get(id);
+      return info ? `- ${info.relPath} [hop ${d}]` : null;
+    })
+    .filter((x): x is string => x !== null)
+    .slice(0, 10);
+  const riskLines = allIds
+    .map((id) => fileInfo.get(id))
+    .filter((x): x is NonNullable<typeof x> => Boolean(x && (x.bridge > 0 || x.degree >= 3)))
+    .sort((a, b) => b.bridge - a.bridge || b.degree - a.degree)
+    .slice(0, 4)
+    .map((g) => `- ${g.relPath} (deg=${g.degree}, bridge=${g.bridge})`);
+
+  const allPaths = allIds.map((id) => fileInfo.get(id)?.relPath ?? '').filter(Boolean);
+  const whyDocs = queryWhyDocs(store, allIds, [q], seedEntityNorms, 3, 88);
+  const linkedTests = queryLinkedTests(store, allIds, allPaths, [q], seedEntityNorms, 4);
+
+  return packCardSections(
+    `# Besra Impact: ${q} (${allIds.length} files in blast radius)`,
+    [
+      { heading: 'Direct Dependents (Hop 1)', priority: 1, minLines: Math.min(directLines.length, 4), lines: directLines },
+      { heading: 'Affected Tests', priority: 1, minLines: linkedTests.length > 0 ? 1 : 0, lines: linkedTests },
+      { heading: 'God Node Risks', priority: 2, minLines: riskLines.length > 0 ? 1 : 0, lines: riskLines },
+      { heading: 'Transitive Impact (Hop 2-3)', priority: 2, minLines: 0, lines: transLines },
+      { heading: 'Affected Docs', priority: 3, minLines: 0, lines: whyDocs },
+    ],
+    maxBytes,
+  );
+}
+
+/**
+ * Zero-LLM cross-agent Turn-1 handoff card (Claude Code <-> Codex <-> Cursor <-> Antigravity).
+ */
+export function queryHandoff(
+  store: BesraStore,
+  repoRoot: string,
+  maxBytes: number,
+  extraFindings: readonly string[] = [],
+): string {
+  let branch = 'unknown';
+  let dirtyFiles: string[] = [];
+  let diffStat = '';
+  if (fs.existsSync(path.join(repoRoot, '.git'))) {
+    try {
+      branch = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+        encoding: 'utf8',
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      dirtyFiles = execFileSync('git', ['-C', repoRoot, 'status', '--porcelain'], {
+        encoding: 'utf8',
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+        .split(/\r?\n/)
+        .filter((l) => l.length >= 4)
+        .map((l) => l.slice(3).trim().replaceAll('\\', '/'))
+        .slice(0, 14);
+      diffStat = execFileSync('git', ['-C', repoRoot, 'diff', '--stat'], {
+        encoding: 'utf8',
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      // ignore git errors
+    }
+  }
+
+  let activeTaskLines: string[] = [];
+  for (const name of ['handoff.md', 'active-task.md']) {
+    const p = path.join(repoRoot, '.besra', name);
+    if (!fs.existsSync(p)) continue;
+    try {
+      const parsed = fs
+        .readFileSync(p, 'utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(0, 6)
+        .map((l) => (l.startsWith('-') ? l : `- ${l}`));
+      activeTaskLines.push(...parsed);
+    } catch {
+      // ignore
+    }
+  }
+  activeTaskLines = activeTaskLines.slice(0, 8);
+
+  const decisionRows = store.db
+    .prepare(
+      `SELECT f.rel_path, d.heading, d.start_line, d.summary
+       FROM doc_sections d JOIN files f ON f.id = d.file_id
+       WHERE d.is_decision = 1 AND d.status != 'deprecated'
+       ORDER BY d.id DESC LIMIT 4`,
+    )
+    .all() as Array<{ rel_path: string; heading: string; start_line: number; summary: string }>;
+
+  const manifestLines = formatRuntimeManifestLines(extractRuntimeManifest(repoRoot));
+  const statLines = diffStat ? diffStat.split(/\r?\n/).slice(-3).map((l) => `- ${l.trim()}`) : [];
+
+  return packCardSections(
+    `# Besra Handoff (branch: ${branch}, dirty: ${dirtyFiles.length})`,
+    [
+      { heading: 'Active Task', priority: 1, minLines: activeTaskLines.length > 0 ? 1 : 0, lines: activeTaskLines },
+      { heading: 'In-Flight Files', priority: 1, minLines: Math.min(dirtyFiles.length, 6), lines: dirtyFiles.map((f) => `- ${f}`) },
+      { heading: 'Diff Stat', priority: 2, minLines: 0, lines: statLines },
+      { heading: 'Active Decisions', priority: 1, minLines: Math.min(decisionRows.length, 3), lines: decisionRows.map((d) => `- ${d.heading} (${d.rel_path}:${d.start_line}) — ${d.summary}`) },
+      { heading: 'Open Findings', priority: 2, minLines: 0, lines: [...extraFindings].slice(0, 5) },
+      { heading: 'Runtime & Conventions', priority: 3, minLines: 0, lines: manifestLines },
+    ],
+    maxBytes,
+  );
+}
