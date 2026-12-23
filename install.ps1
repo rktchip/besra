@@ -318,6 +318,17 @@ for ($r = 0; $r -lt $ROWS; $r++) {
   if ($script:VT) { $line += "$ESC[0m" }
   Write-Host $line.TrimEnd()
 }
+$bannerVer = "0.1.0"
+$bannerPkg = if ($MyInvocation.MyCommand.Path) { Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "package.json" } else { "" }
+if (-not $bannerPkg -or -not (Test-Path $bannerPkg)) { $bannerPkg = Join-Path $InstallDir "package.json" }
+if (Test-Path $bannerPkg) {
+  try {
+    $pv = (Get-Content $bannerPkg -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    if ($pv) { $bannerVer = [string]$pv }
+  } catch { }
+}
+$buildTag = "[v$bannerVer rktchip]"
+Write-Host (C 90 ("  " + $buildTag.PadLeft($GW)))
 Write-Host ""
 Write-Host (C 37 "  Local-first MCP architecture, editing & anti-drift engine")
 Write-Host (C 36 "  Windows 11 native | Node >= 22.18 | Zero Docker, zero daemons")
@@ -802,6 +813,25 @@ if ($skipWiring) {
   if ($ReadOnly) { $modeParts += "readonly" } else { $modeParts += "full" }
   if ($LocalLlm) { $modeParts += "local-llm" }
   if ($FastKernel) { $modeParts += "fast-kernel" }
+  if ($selected.Count -gt 0) {
+    try {
+      New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+      $globalCfgPath = Join-Path $DataDir "config.json"
+      $gCfg = [pscustomobject]@{}
+      if (Test-Path $globalCfgPath) {
+        try {
+          $parsedG = Get-Content $globalCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($null -ne $parsedG) { $gCfg = $parsedG }
+        } catch { $gCfg = [pscustomobject]@{} }
+      }
+      if ($null -ne $gCfg.PSObject.Properties["clients"]) {
+        $gCfg.clients = @($selected)
+      } else {
+        $gCfg | Add-Member -MemberType NoteProperty -Name "clients" -Value @($selected)
+      }
+      [System.IO.File]::WriteAllText($globalCfgPath, (($gCfg | ConvertTo-Json -Depth 6).Replace("`r`n", "`n")) + "`n", $utf8NoBom)
+    } catch { }
+  }
   Show-Step 6 "MCP client wiring" "$nInstalled wired, $nCurrent current, $nRemoved removed [$($modeParts -join ', ')]" 32
 
   if ($selected.Count -eq 0) {

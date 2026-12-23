@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { closeStore, openRepoStore } from '../adapters/sqlite-store.js';
 import { detectRepoStacks, type BesraProfile } from '../core/config.js';
-import { normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
+import { getBesraDataDir, normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
 import { ensureRepoSynced, type SyncProgressEvent } from '../core/sync.js';
 import { detectActiveProviders } from '../extractors/entities/registry.js';
 import { loadAgentsTemplate } from '../mcp/server.js';
@@ -236,10 +236,26 @@ export function resolveTargetClients(
   rawClient: BesraClient | undefined,
   repoRoot: string,
   homeDir: string,
+  env: NodeJS.ProcessEnv = process.env,
 ): ConcreteBesraClient[] {
   const mode = rawClient ?? 'auto';
   if (mode === 'all') return [...CORE_CLIENTS];
   if (mode !== 'auto') return [mode];
+
+  // Respect explicit global client selection saved by the installer (dataDir/config.json).
+  try {
+    const cfgPath = path.join(getBesraDataDir(env), 'config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { clients?: unknown };
+      if (Array.isArray(parsed.clients)) {
+        const chosen = parsed.clients
+          .filter((c): c is ConcreteBesraClient => typeof c === 'string' && c in CLIENT_SPECS);
+        if (chosen.length > 0) return [...new Set(chosen)];
+      }
+    }
+  } catch {
+    // ignore malformed global config and fall back to disk detection
+  }
 
   const detected: ConcreteBesraClient[] = [];
   for (const [id, spec] of Object.entries(CLIENT_SPECS) as Array<[ConcreteBesraClient, ClientSpec]>) {
@@ -274,7 +290,7 @@ export async function runBesraInit(
   const relFiles = walkRepoSourceFiles(repoRoot);
   const stacks = detectRepoStacks(repoRoot, relFiles);
   const providers = detectActiveProviders(repoRoot, relFiles).map((p) => p.id);
-  const clients = resolveTargetClients(opts?.client, repoRoot, homeDir);
+  const clients = resolveTargetClients(opts?.client, repoRoot, homeDir, env);
   const mode: BesraInitMode = opts?.mode === 'cli' ? 'cli' : 'mcp';
   const profile: BesraProfile = opts?.profile === 'strict' ? 'strict' : 'solo';
   const isLocalLlm = Boolean(opts?.localLlm) || opts?.client === 'local';
