@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { McpStdioServer, type McpToolDefinition } from '../adapters/agy-fast.js';
 import { closeAllStores } from '../adapters/sqlite-store.js';
@@ -94,12 +95,13 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   const defs: McpToolDefinition[] = [
     {
       name: 'arch_map',
-      description: 'Overview `()` or auto card `(target)` (<=2.5KB). Explicit `mode` optional.',
+      description: 'Overview () / auto card (target) / multi-file skeletons (file + paths[]) / impact. <=4.5KB.',
       inputSchema: {
         type: 'object',
         properties: {
-          mode: { type: 'string', enum: ['auto', 'compact', 'area', 'flow', 'entity', 'reuse', 'docs', 'path', 'file', 'impact', 'handoff'] },
+          mode: { type: 'string', enum: ['auto', 'compact', 'file', 'impact'] },
           target: { type: 'string' },
+          paths: { type: 'array', items: { type: 'string' } },
           queries: { type: 'array', items: { type: 'object' } },
           cwd: { type: 'string' },
         },
@@ -107,7 +109,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'batch_search',
-      description: '1-20 rg/glob/git queries (<=8.8KB).',
+      description: '1-20 text/regex/glob/git queries (<=8.8KB).',
       inputSchema: {
         type: 'object',
         required: ['queries'],
@@ -212,14 +214,32 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
     return d;
   };
 
+  const isNonWorkspaceDefaultCwd = (dir: string): boolean => {
+    const resolved = path.resolve(dir);
+    if (path.parse(resolved).root === resolved) return true;
+    const lower = resolved.toLowerCase();
+    if (lower === path.resolve(os.homedir()).toLowerCase()) return true;
+    return fs.existsSync(path.join(resolved, 'Antigravity.exe'));
+  };
+  const missingCwdError = (args: Record<string, unknown>): { text: string; isError: true } | null => {
+    const hasCwd = typeof args.cwd === 'string' && args.cwd.trim().length > 0;
+    if (hasCwd || !isNonWorkspaceDefaultCwd(defaultCwd)) return null;
+    return {
+      text: `Missing cwd: MCP server inherited non-workspace directory "${defaultCwd}". Pass the project workspace path in cwd.`,
+      isError: true,
+    };
+  };
+
   server.registerTool(findDef('arch_map'), async (args) => {
+    const cwdErr = missingCwdError(args);
+    if (cwdErr) return cwdErr;
     const input = args as ArchMapInput;
     if (opts.localLlm) {
       const allowed = input.mode === 'file' || input.mode === 'compact' || input.mode === 'auto'
         ? input.mode
-        : input.target ? 'auto' : 'compact';
+        : input.paths?.length ? 'file' : input.target ? 'auto' : 'compact';
       return runArchMapTool(
-        { mode: allowed, target: input.target, cwd: input.cwd, maxBytes: 1536 },
+        { mode: allowed, target: input.target, paths: input.paths, cwd: input.cwd, maxBytes: 1536 },
         { defaultCwd, env: opts.env, fastKernel: opts.fastKernel },
       );
     }
@@ -227,17 +247,23 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
   });
 
   server.registerTool(findDef('batch_search'), async (args) => {
+    const cwdErr = missingCwdError(args);
+    if (cwdErr) return cwdErr;
     const res = await runBatchSearchTool(args as unknown as Parameters<typeof runBatchSearchTool>[0], { defaultCwd });
     return localCap && res.text.length > localCap ? { ...res, text: res.text.slice(0, localCap) } : res;
   });
 
   server.registerTool(findDef('read_slices'), async (args) => {
+    const cwdErr = missingCwdError(args);
+    if (cwdErr) return cwdErr;
     const input = args as unknown as Parameters<typeof runReadSlicesTool>[0];
     return runReadSlicesTool(localCap ? { ...input, maxChars: Math.min(input.maxChars ?? localCap, localCap) } : input, { defaultCwd, env: opts.env });
   });
 
   if (!opts.readOnly) {
     server.registerTool(findDef('apply_edits'), async (args) => {
+      const cwdErr = missingCwdError(args);
+      if (cwdErr) return cwdErr;
       return runApplyEditsTool(args as unknown as Parameters<typeof runApplyEditsTool>[0], {
         defaultCwd,
         env: opts.env,
@@ -246,6 +272,8 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
   }
 
   server.registerTool(findDef('run_checks'), async (args) => {
+    const cwdErr = missingCwdError(args);
+    if (cwdErr) return cwdErr;
     return runChecksTool(args as BesraRunChecksInput, {
       defaultCwd,
       env: opts.env,

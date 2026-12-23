@@ -179,7 +179,6 @@ function installAgent(d, serverArgs) {
   const eagerTools = {
     arch_map: { eager: true },
     batch_search: { eager: true },
-    read_slices: { eager: true },
     ...(readOnly ? {} : { apply_edits: { eager: true } }),
     run_checks: { eager: true },
   };
@@ -190,9 +189,26 @@ function installAgent(d, serverArgs) {
       : { command: 'node', args: serverArgs };
   obj[d.key] = bag;
   const next = JSON.stringify(obj, null, 2) + '\n';
-  if (prev === next) return 'up to date';
-  fs.writeFileSync(d.cfg, next, 'utf8');
-  return 'installed';
+  let changed = prev !== next;
+  if (changed) fs.writeFileSync(d.cfg, next, 'utf8');
+  if (d.id === 'antigravity') {
+    const hooksPath = path.join(path.dirname(d.cfg), 'hooks.json');
+    const prevH = fs.existsSync(hooksPath) ? fs.readFileSync(hooksPath, 'utf8') : '';
+    let hObj = {};
+    if (prevH.trim()) {
+      try { hObj = JSON.parse(prevH); } catch { hObj = {}; }
+    }
+    if (!hObj || typeof hObj !== 'object' || Array.isArray(hObj)) hObj = {};
+    hObj['besra-session-start'] = {
+      SessionStart: [{ type: 'command', command: `node --no-warnings=ExperimentalWarning "${entry}" session-start`, timeout: 5 }],
+    };
+    const nextH = JSON.stringify(hObj, null, 2) + '\n';
+    if (prevH !== nextH) {
+      fs.writeFileSync(hooksPath, nextH, 'utf8');
+      changed = true;
+    }
+  }
+  return changed ? 'installed' : 'up to date';
 }
 
 function uninstallAgent(d) {
@@ -214,11 +230,26 @@ function uninstallAgent(d) {
       return 'skipped';
     }
     const obj = JSON.parse(prev);
+    let didRemove = false;
     if (obj && obj[d.key] && typeof obj[d.key] === 'object' && Object.prototype.hasOwnProperty.call(obj[d.key], 'besra')) {
       delete obj[d.key].besra;
       fs.writeFileSync(d.cfg, JSON.stringify(obj, null, 2) + '\n', 'utf8');
-      return 'removed';
+      didRemove = true;
     }
+    if (d.id === 'antigravity') {
+      const hooksPath = path.join(path.dirname(d.cfg), 'hooks.json');
+      if (fs.existsSync(hooksPath)) {
+        try {
+          const hObj = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
+          if (hObj && typeof hObj === 'object' && Object.prototype.hasOwnProperty.call(hObj, 'besra-session-start')) {
+            delete hObj['besra-session-start'];
+            fs.writeFileSync(hooksPath, JSON.stringify(hObj, null, 2) + '\n', 'utf8');
+            didRemove = true;
+          }
+        } catch { /* ignore malformed hooks.json */ }
+      }
+    }
+    if (didRemove) return 'removed';
   } catch { /* ignore malformed user config */ }
   return 'skipped';
 }

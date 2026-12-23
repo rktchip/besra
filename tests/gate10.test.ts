@@ -10,11 +10,13 @@ import { evaluatePreToolGuard } from '../src/cli/guard.js';
 import { runBesraInit } from '../src/cli/init.js';
 import { runBesraReport } from '../src/cli/report.js';
 import { runBesraSchemaDiff } from '../src/cli/schema-diff.js';
+import { buildTurnZeroSnapshot, runSessionStartFromPayload } from '../src/cli/session-start.js';
 import { estimateTokens, utf8Bytes } from '../src/core/budget.js';
 import { invalidateSyncCache } from '../src/core/sync.js';
 import { buildSessionStartSnapshot, getBesraToolDefinitions } from '../src/mcp/server.js';
 import { recomputeCommunities } from '../src/store/communities.js';
 import { runArchMapTool } from '../src/tools/arch-map.js';
+import { runBatchSearchTool } from '../src/tools/batch-search.js';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const MINI_CRM = path.join(REPO_ROOT, 'fixtures', 'mini-crm');
@@ -262,5 +264,102 @@ describe('Gate 10B — Modularity Report, 16-Client Init, Infra Seams & Postgres
       windowsHide: true,
     });
     assert.ok(out.includes('# Besra Benchmark Report') && out.includes('synth-1k'), out);
+  });
+});
+
+describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & SessionStart Hook', () => {
+  it('supports multi-file arch_map skeletons via paths[] and comma target within 4.5 KB and advertises 4 workhorse modes', async () => {
+    const defs = getBesraToolDefinitions({ readOnly: false });
+    const archDef = defs.find((d) => d.name === 'arch_map')!;
+    const props = (archDef.inputSchema as { properties: Record<string, { enum?: string[] }> }).properties;
+    assert.deepEqual(props.mode?.enum, ['auto', 'compact', 'file', 'impact']);
+    assert.ok('paths' in props);
+
+    const { env } = makeTempEnv();
+    const multi = await runArchMapTool(
+      { paths: ['ts/src/dto/deal.ts', 'php/app/Models/Deal.php', 'sql/001_init_crm.sql'], cwd: MINI_CRM },
+      { env },
+    );
+    assert.equal(multi.isError, false);
+    assert.ok(utf8Bytes(multi.text) <= 4500, `multi-file skeleton exceeded 4.5KB: ${utf8Bytes(multi.text)}`);
+    assert.ok(multi.text.includes('ts/src/dto/deal.ts'));
+    assert.ok(multi.text.includes('php/app/Models/Deal.php'));
+    assert.ok(multi.text.includes('sql/001_init_crm.sql'));
+
+    const comma = await runArchMapTool(
+      { mode: 'file', target: 'ts/src/dto/deal.ts, php/app/Models/Deal.php', cwd: MINI_CRM },
+      { env },
+    );
+    assert.equal(comma.isError, false);
+    assert.ok(comma.text.includes('ts/src/dto/deal.ts') && comma.text.includes('php/app/Models/Deal.php'));
+
+    // Secondary modes remain callable directly even though schema enum advertises the 4 workhorses.
+    const docsCard = await runArchMapTool({ mode: 'docs', cwd: MINI_CRM }, { env });
+    assert.equal(docsCard.isError, false);
+
+    // batch_search accepts `type: "rg"` alias cleanly without wasting a retry turn.
+    const rgRes = await runBatchSearchTool({
+      cwd: MINI_CRM,
+      queries: [{ type: 'rg' as unknown as 'regex', pattern: 'interface Deal', path: 'ts' }],
+    });
+    assert.equal(rgRes.isError, false);
+    assert.ok(rgRes.text.includes('ts/src/dto/deal.ts'), rgRes.text);
+  });
+
+  it('wires Antigravity eager tools (4 core, no read_slices) and global SessionStart hook', async () => {
+    const repo = makeTempDir('besra-g10-agy-');
+    const home = makeTempDir('besra-g10-agy-home-');
+    const env = { ...process.env, BESRA_HOME_OVERRIDE: home, BESRA_DATA_DIR: makeTempDir('besra-g10-agy-data-') };
+    fs.writeFileSync(path.join(repo, 'index.ts'), 'export const x = 1;\n', 'utf8');
+
+    await runBesraInit(repo, { client: 'antigravity', skipIndex: true, env });
+    const mcpCfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    const tools = mcpCfg.mcpServers.besra.tools as Record<string, { eager?: boolean }>;
+    assert.equal(tools.arch_map?.eager, true);
+    assert.equal(tools.batch_search?.eager, true);
+    assert.equal(tools.apply_edits?.eager, true);
+    assert.equal(tools.run_checks?.eager, true);
+    assert.equal('read_slices' in tools, false, 'read_slices must stay lazy on Antigravity');
+
+    const hooksCfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'hooks.json'), 'utf8'));
+    const ss = hooksCfg['besra-session-start']?.SessionStart;
+    assert.ok(Array.isArray(ss) && ss.length === 1);
+    assert.ok(String(ss[0].command).includes('session-start'));
+  });
+
+  it('produces valid Antigravity and Claude SessionStart envelopes, hides .env, and fails open for subagents/roots', async () => {
+    const repo = makeTempDir('besra-g10-ss-');
+    const { env } = makeTempEnv();
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.besra'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'demo', scripts: { test: 'node --test' } }), 'utf8');
+    fs.writeFileSync(path.join(repo, '.env'), 'SECRET=123\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.env.example'), 'DATABASE_URL=\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.besra', 'handoff.md'), '# Handoff\n- Goal: Ship v0.1\n- Next: Run bench\n', 'utf8');
+
+    const snap = await buildTurnZeroSnapshot(repo, { env });
+    assert.ok(utf8Bytes(snap) <= 1380);
+    assert.ok(snap.includes('tree:'), snap);
+    assert.ok(snap.includes('src/'), snap);
+    assert.ok(snap.includes('handoff:'), snap);
+    assert.equal(snap.includes('SECRET'), false);
+    assert.equal(/\b\.env\b(?!\.)/.test(snap), false, `Must hide .env from tree: ${snap}`);
+
+    const agyJson = JSON.parse(await runSessionStartFromPayload({ workspacePaths: [repo] }, { env }));
+    assert.ok(typeof agyJson.injectSteps?.[0]?.systemMessage?.systemMessage === 'string');
+
+    const claudeJson = JSON.parse(
+      await runSessionStartFromPayload({ cwd: repo, hook_event_name: 'SessionStart' }, { env }),
+    );
+    assert.equal(claudeJson.hookSpecificOutput?.hookEventName, 'SessionStart');
+    assert.ok(typeof claudeJson.hookSpecificOutput?.additionalContext === 'string');
+
+    // Subagents and non-workspace roots fail open with `{}`
+    assert.equal(
+      (await runSessionStartFromPayload({ workspacePaths: [repo], conversationId: 'sub-1', rootConversationId: 'root-1' }, { env })).trim(),
+      '{}',
+    );
+    assert.equal((await runSessionStartFromPayload({ cwd: os.homedir() }, { env })).trim(), '{}');
+    assert.equal((await runSessionStartFromPayload({ cwd: path.parse(repo).root }, { env })).trim(), '{}');
   });
 });

@@ -96,11 +96,16 @@ export async function runBatchSearchTool(
   const normalizedList = Array.isArray(input.queries)
     ? input.queries.map((q) => {
         if (!q || typeof q !== 'object') return q;
-        // Accept `glob` as an alias for `pattern` on type:"glob" queries to avoid wasted retry turns.
         const qRec = q as { type?: string; pattern?: string; glob?: string; path?: string };
-        return qRec.type === 'glob' && (!qRec.pattern || !qRec.pattern.trim()) && typeof qRec.glob === 'string' && qRec.glob.trim()
-          ? { ...q, pattern: qRec.glob, glob: undefined }
-          : q;
+        const rawType = typeof qRec.type === 'string' ? qRec.type.toLowerCase() : qRec.type;
+        const nextQ =
+          rawType === 'rg' || rawType === 'grep' || rawType === 'ripgrep'
+            ? { ...q, type: 'regex' as const }
+            : q;
+        // Accept `glob` as an alias for `pattern` on type:"glob" queries to avoid wasted retry turns.
+        return nextQ.type === 'glob' && (!qRec.pattern || !qRec.pattern.trim()) && typeof qRec.glob === 'string' && qRec.glob.trim()
+          ? { ...nextQ, pattern: qRec.glob, glob: undefined }
+          : nextQ;
       })
     : input.queries;
 

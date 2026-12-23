@@ -32,6 +32,7 @@ export type ArchMapMode = 'auto' | 'compact' | 'area' | 'flow' | 'entity' | 'reu
 export interface ArchMapQuery {
   mode?: ArchMapMode;
   target?: string;
+  paths?: string[];
   maxBytes?: number;
 }
 
@@ -42,6 +43,27 @@ export interface ArchMapInput extends ArchMapQuery {
 
 const VALID_MODES: readonly ArchMapMode[] = ['auto', 'compact', 'area', 'flow', 'entity', 'reuse', 'docs', 'path', 'file', 'impact', 'handoff'];
 
+function normalizeFilePaths(target: string, paths?: string[]): string[] {
+  const raw = Array.isArray(paths) && paths.length > 0
+    ? paths
+    : target.includes(',')
+      ? target.split(',')
+      : target
+        ? [target]
+        : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || seen.has(clean.toLowerCase())) continue;
+    seen.add(clean.toLowerCase());
+    out.push(clean);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 function renderSingleView(
   store: BesraStore,
   repoRoot: string,
@@ -49,6 +71,7 @@ function renderSingleView(
   target: string,
   maxBytes: number,
   wsRepos?: readonly OpenWorkspaceRepo[],
+  paths?: string[],
 ): { text: string; isError: boolean } {
   if (!VALID_MODES.includes(mode)) {
     return {
@@ -56,7 +79,14 @@ function renderSingleView(
       isError: true,
     };
   }
-  if ((mode === 'flow' || mode === 'entity' || mode === 'reuse' || mode === 'path' || mode === 'file' || mode === 'impact') && !target) {
+  const filePaths = mode === 'file' ? normalizeFilePaths(target, paths) : [];
+  if (mode === 'file' && filePaths.length === 0) {
+    return {
+      text: 'arch_map mode="file" requires "target" or non-empty "paths".',
+      isError: true,
+    };
+  }
+  if ((mode === 'flow' || mode === 'entity' || mode === 'reuse' || mode === 'path' || mode === 'impact') && !target) {
     return {
       text: `arch_map mode="${mode}" requires a non-empty "target".`,
       isError: true,
@@ -90,7 +120,12 @@ function renderSingleView(
       card = queryPath(store, target, maxBytes);
       break;
     case 'file':
-      card = queryFileSkeleton(store, target, maxBytes);
+      if (filePaths.length === 1) {
+        card = queryFileSkeleton(store, filePaths[0]!, maxBytes);
+      } else {
+        const perFileCap = Math.max(320, Math.floor((maxBytes - (filePaths.length - 1) * 7) / filePaths.length));
+        card = filePaths.map((p) => queryFileSkeleton(store, p, perFileCap)).join('\n\n---\n\n');
+      }
       break;
     case 'impact':
       card = queryImpact(store, repoRoot, target, maxBytes);
@@ -166,13 +201,14 @@ export async function runArchMapTool(
     const chunks: string[] = [];
     let anyError = false;
     for (const q of batch) {
-      const m: ArchMapMode = q.mode ?? 'compact';
       const t = (q.target ?? '').trim();
+      const hasPaths = Array.isArray(q.paths) && q.paths.length > 0;
+      const m: ArchMapMode = q.mode ?? (hasPaths ? 'file' : t ? 'auto' : 'compact');
       const cap =
         typeof q.maxBytes === 'number' && q.maxBytes > 256
           ? Math.min(Math.trunc(q.maxBytes), perViewCap)
           : perViewCap;
-      const r = renderSingleView(store, repoRoot, m, t, cap);
+      const r = renderSingleView(store, repoRoot, m, t, cap, undefined, q.paths);
       if (r.isError) anyError = true;
       chunks.push(r.text);
     }
@@ -183,9 +219,17 @@ export async function runArchMapTool(
   }
 
   const target = (input.target ?? '').trim();
-  const mode: ArchMapMode = input.mode ?? (target ? 'auto' : 'compact');
+  const hasPaths = Array.isArray(input.paths) && input.paths.length > 0;
+  const mode: ArchMapMode = input.mode ?? (hasPaths ? 'file' : target ? 'auto' : 'compact');
+  const filePaths = mode === 'file' ? normalizeFilePaths(target, input.paths) : [];
   const defaultForMode =
-    mode === 'path' ? 1536 : mode === 'auto' || mode === 'file' || mode === 'impact' || mode === 'handoff' ? 2560 : ARCH_MAP_DEFAULT_BYTES;
+    mode === 'path'
+      ? 1536
+      : mode === 'file' && filePaths.length > 1
+        ? ARCH_MAP_HARD_MAX_BYTES
+        : mode === 'auto' || mode === 'file' || mode === 'impact' || mode === 'handoff'
+          ? 2560
+          : ARCH_MAP_DEFAULT_BYTES;
   const rawMax =
     typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 256
       ? Math.trunc(input.maxBytes)
@@ -193,13 +237,16 @@ export async function runArchMapTool(
   const maxBytes = Math.min(rawMax, ARCH_MAP_HARD_MAX_BYTES);
 
   if (!VALID_MODES.includes(mode)) {
-    return renderSingleView(store, repoRoot, mode, target, maxBytes);
+    return renderSingleView(store, repoRoot, mode, target, maxBytes, undefined, input.paths);
   }
-  if ((mode === 'flow' || mode === 'entity' || mode === 'reuse' || mode === 'path' || mode === 'file' || mode === 'impact') && !target) {
-    return renderSingleView(store, repoRoot, mode, target, maxBytes);
+  if (mode === 'file' && filePaths.length === 0) {
+    return renderSingleView(store, repoRoot, mode, target, maxBytes, undefined, input.paths);
+  }
+  if ((mode === 'flow' || mode === 'entity' || mode === 'reuse' || mode === 'path' || mode === 'impact') && !target) {
+    return renderSingleView(store, repoRoot, mode, target, maxBytes, undefined, input.paths);
   }
 
   await ensureRepoSynced(repoRoot, { store, env: opts?.env, fastKernel: opts?.fastKernel });
   const ws = await openWorkspaceStores(repoRoot, opts?.env);
-  return renderSingleView(store, repoRoot, mode, target, maxBytes, ws?.repos);
+  return renderSingleView(store, repoRoot, mode, target, maxBytes, ws?.repos, input.paths);
 }

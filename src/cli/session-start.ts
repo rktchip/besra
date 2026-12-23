@@ -1,0 +1,328 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { getRepoDbPath, normalizeRepoRoot } from '../core/paths.js';
+import { extractRuntimeManifest, formatSessionManifestLine } from '../extractors/manifest-extractor.js';
+
+export interface SessionStartPayload {
+  cwd?: unknown;
+  workspacePaths?: unknown;
+  workspace_paths?: unknown;
+  workspaceRoots?: unknown;
+  workspace_roots?: unknown;
+  conversationId?: unknown;
+  conversation_id?: unknown;
+  rootConversationId?: unknown;
+  root_conversation_id?: unknown;
+  parentConversationId?: unknown;
+  parent_conversation_id?: unknown;
+  hookEventName?: unknown;
+  hook_event_name?: unknown;
+}
+
+export type SessionStartFormat = 'antigravity' | 'claude';
+
+const MAX_STDIN_BYTES = 256 * 1024;
+const MAX_SNAPSHOT_BYTES = 1380;
+const TREE_SKIP_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.next',
+  '.nuxt',
+  'dist',
+  'build',
+  'out',
+  '.turbo',
+  '.cache',
+  'coverage',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'target',
+  '.gradle',
+  '.idea',
+  '.vs',
+]);
+
+function readId(a: unknown, b: unknown): string | null {
+  for (const v of [a, b]) {
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return null;
+}
+
+export function isSubagentPayload(payload: SessionStartPayload): boolean {
+  const convId = readId(payload.conversationId, payload.conversation_id);
+  if (!convId) return false;
+  const rootId = readId(payload.rootConversationId, payload.root_conversation_id);
+  const parentId = readId(payload.parentConversationId, payload.parent_conversation_id);
+  return Boolean((rootId && convId !== rootId) || (parentId && convId !== parentId));
+}
+
+export function isInvalidWorkspaceRoot(dir: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!dir || !dir.trim()) return true;
+  const resolved = path.resolve(dir);
+  if (path.parse(resolved).root === resolved) return true;
+  const lower = resolved.toLowerCase();
+  const homes = [env.HOME, env.USERPROFILE, os.homedir()]
+    .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+    .map((h) => path.resolve(h).toLowerCase());
+  if (homes.includes(lower)) return true;
+  if (process.platform === 'win32') {
+    const winDir = (env.SystemRoot || 'C:\\Windows').toLowerCase();
+    if (lower === winDir || lower.startsWith(`${winDir}\\`)) return true;
+  }
+  if (fs.existsSync(path.join(resolved, 'Antigravity.exe'))) return true;
+  try {
+    return !fs.statSync(resolved).isDirectory();
+  } catch {
+    return true;
+  }
+}
+
+export function resolvePayloadWorkspace(
+  payload: SessionStartPayload,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const candidates: string[] = [];
+  for (const list of [payload.workspacePaths, payload.workspace_paths, payload.workspaceRoots, payload.workspace_roots]) {
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (typeof item === 'string' && item.trim()) candidates.push(item.trim());
+      }
+    }
+  }
+  if (typeof payload.cwd === 'string' && payload.cwd.trim()) {
+    candidates.push(payload.cwd.trim());
+  }
+  for (const raw of candidates) {
+    if (isInvalidWorkspaceRoot(raw, env)) continue;
+    const norm = normalizeRepoRoot(raw);
+    if (!isInvalidWorkspaceRoot(norm, env)) return norm;
+  }
+  return null;
+}
+
+function readTopLevelTree(repoRoot: string, maxEntries = 24): string {
+  let ents: fs.Dirent[];
+  try {
+    ents = fs.readdirSync(repoRoot, { withFileTypes: true });
+  } catch {
+    return '';
+  }
+  const dirs: string[] = [];
+  const files: string[] = [];
+  for (const e of ents) {
+    if (e.name.startsWith('.env') && e.name !== '.env.example' && e.name !== '.env.sample' && e.name !== '.env.template') {
+      continue;
+    }
+    if (e.isDirectory()) {
+      if (TREE_SKIP_DIRS.has(e.name)) continue;
+      dirs.push(`${e.name}/`);
+    } else if (e.isFile()) {
+      files.push(e.name);
+    }
+  }
+  dirs.sort((a, b) => a.localeCompare(b));
+  files.sort((a, b) => a.localeCompare(b));
+  const combined = [...dirs, ...files];
+  if (combined.length === 0) return '';
+  const shown = combined.slice(0, maxEntries);
+  const extra = combined.length > maxEntries ? ` (+${combined.length - maxEntries})` : '';
+  return `tree: ${shown.join(', ')}${extra}`;
+}
+
+function readHandoffCompactLine(repoRoot: string): string | null {
+  const hp = path.join(repoRoot, '.besra', 'handoff.md');
+  if (!fs.existsSync(hp)) return null;
+  try {
+    const raw = fs.readFileSync(hp, 'utf8');
+    const pick = (label: string): string => {
+      const m = new RegExp(`^-\\s*${label}:\\s*(.+)$`, 'mi').exec(raw);
+      return m?.[1]?.trim() ?? '';
+    };
+    const goal = pick('Goal');
+    const next = pick('Next');
+    const parts = [goal ? `goal="${goal.slice(0, 80)}"` : '', next ? `next="${next.slice(0, 80)}"` : ''].filter(Boolean);
+    return parts.length > 0 ? `handoff: ${parts.join(' | ')}` : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readExistingIndexSummary(repoRoot: string, env: NodeJS.ProcessEnv): Promise<string> {
+  const dbPath = getRepoDbPath(repoRoot, env);
+  if (!fs.existsSync(dbPath)) return 'not indexed (run besra init or arch_map)';
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+    try {
+      const files = (db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n?: number } | undefined)?.n ?? 0;
+      const entities = (db.prepare('SELECT COUNT(DISTINCT norm_name) AS n FROM entities').get() as { n?: number } | undefined)?.n ?? 0;
+      return entities > 0 ? `${files} files, ${entities} entities indexed` : `${files} files indexed`;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return 'index ready';
+  }
+}
+
+function clampUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let end = Math.min(text.length, maxBytes);
+  while (end > 0 && Buffer.byteLength(text.slice(0, end), 'utf8') > maxBytes - 3) {
+    end -= 8;
+  }
+  return `${text.slice(0, Math.max(0, end)).trimEnd()}...`;
+}
+
+export async function buildTurnZeroSnapshot(
+  workspaceRoot: string,
+  opts?: { env?: NodeJS.ProcessEnv; maxBytes?: number },
+): Promise<string> {
+  const env = opts?.env ?? process.env;
+  const root = normalizeRepoRoot(workspaceRoot);
+  const [indexSummary] = await Promise.all([readExistingIndexSummary(root, env)]);
+  const treeLine = readTopLevelTree(root);
+  const manifestLine = formatSessionManifestLine(extractRuntimeManifest(root));
+  const handoffLine = readHandoffCompactLine(root);
+  const cwdHint = root.replaceAll('\\', '/');
+  const lines = [`[besra] ${cwdHint} | ${indexSummary}`];
+  if (treeLine) lines.push(treeLine);
+  if (manifestLine) lines.push(manifestLine);
+  if (handoffLine) lines.push(handoffLine);
+  lines.push(
+    `MCP (eager): pass cwd="${cwdHint}"; start with 1 arch_map({ target, cwd }) or arch_map({ mode:"file", paths:[...], cwd }) before read_file.`,
+  );
+  return clampUtf8(lines.join('\n'), opts?.maxBytes ?? MAX_SNAPSHOT_BYTES);
+}
+
+export function formatSessionStartEnvelope(snapshot: string, format: SessionStartFormat): string {
+  if (format === 'claude') {
+    return `${JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: 'SessionStart',
+        additionalContext: snapshot,
+      },
+    })}\n`;
+  }
+  return `${JSON.stringify({
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage: snapshot,
+        },
+      },
+    ],
+  })}\n`;
+}
+
+function readHookStdin(timeoutMs = 1000): Promise<string> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off('data', onData);
+      process.stdin.off('end', finish);
+      process.stdin.off('close', finish);
+      process.stdin.off('error', finish);
+      process.stdin.on('error', () => {});
+      process.stdin.pause();
+      if (typeof (process.stdin as { unref?: () => void }).unref === 'function') {
+        (process.stdin as { unref: () => void }).unref();
+      }
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      const rem = MAX_STDIN_BYTES - totalBytes;
+      if (rem <= 0) {
+        finish();
+        return;
+      }
+      const slice = buf.length > rem ? buf.subarray(0, rem) : buf;
+      chunks.push(slice);
+      totalBytes += slice.length;
+      if (buf.length > rem) {
+        finish();
+        return;
+      }
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (text.startsWith('{') && text.endsWith('}')) {
+        try {
+          const parsed = JSON.parse(text) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) finish();
+        } catch {
+          // Wait for remaining chunks
+        }
+      }
+    };
+
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref();
+    process.stdin.on('data', onData);
+    process.stdin.on('end', finish);
+    process.stdin.on('close', finish);
+    process.stdin.on('error', finish);
+  });
+}
+
+export async function runSessionStartFromPayload(
+  payload: SessionStartPayload,
+  opts?: { format?: SessionStartFormat; env?: NodeJS.ProcessEnv },
+): Promise<string> {
+  if (isSubagentPayload(payload)) return '{}\n';
+  const env = opts?.env ?? process.env;
+  const workspaceRoot = resolvePayloadWorkspace(payload, env);
+  if (!workspaceRoot) return '{}\n';
+  const snapshot = await buildTurnZeroSnapshot(workspaceRoot, { env });
+  if (!snapshot) return '{}\n';
+  const inferredFormat: SessionStartFormat =
+    opts?.format ??
+    (typeof payload.hook_event_name === 'string' && !payload.workspacePaths ? 'claude' : 'antigravity');
+  return formatSessionStartEnvelope(snapshot, inferredFormat);
+}
+
+export async function runSessionStartHook(opts?: { format?: SessionStartFormat; env?: NodeJS.ProcessEnv }): Promise<void> {
+  const writeAndExit = (out: string): void => {
+    let exited = false;
+    const done = (): void => {
+      if (exited) return;
+      exited = true;
+      process.exit(0);
+    };
+    const failsafe = setTimeout(done, 150);
+    failsafe.unref();
+    process.stdout.on('error', done);
+    try {
+      process.stdout.write(out, done);
+    } catch {
+      done();
+    }
+  };
+
+  try {
+    const raw = (await readHookStdin()).trim();
+    if (!raw) {
+      writeAndExit('{}\n');
+      return;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      writeAndExit('{}\n');
+      return;
+    }
+    const out = await runSessionStartFromPayload(parsed as SessionStartPayload, opts);
+    writeAndExit(out);
+  } catch {
+    writeAndExit('{}\n');
+  }
+}

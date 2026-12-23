@@ -189,7 +189,6 @@ function writeMcpJson(
     tools: {
       arch_map: { eager: true },
       batch_search: { eager: true },
-      read_slices: { eager: true },
       ...(isReadOnly ? {} : { apply_edits: { eager: true } }),
       run_checks: { eager: true },
     },
@@ -209,6 +208,33 @@ function writeMcpJson(
   }
   fs.writeFileSync(cfgPath, next, 'utf8');
   return { client, path: cfgPath, action: existed ? 'updated' : 'created' };
+}
+
+function writeAntigravitySessionHook(hooksPath: string, entryScript: string): InitFileAction {
+  fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
+  const existed = fs.existsSync(hooksPath);
+  const prevRaw = existed ? fs.readFileSync(hooksPath, 'utf8') : null;
+  let obj: Record<string, unknown> = {};
+  if (prevRaw) {
+    try {
+      const parsed = JSON.parse(prevRaw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      obj = {};
+    }
+  }
+  const cmd = `node --no-warnings=ExperimentalWarning "${entryScript.replaceAll('\\', '/')}" session-start`;
+  obj['besra-session-start'] = {
+    SessionStart: [{ type: 'command', command: cmd, timeout: 5 }],
+  };
+  const next = `${JSON.stringify(obj, null, 2)}\n`;
+  if (prevRaw === next) {
+    return { client: 'antigravity', path: hooksPath, action: 'kept' };
+  }
+  fs.writeFileSync(hooksPath, next, 'utf8');
+  return { client: 'antigravity', path: hooksPath, action: existed ? 'updated' : 'created' };
 }
 
 function tomlEscapeString(val: string): string {
@@ -352,6 +378,9 @@ export async function runBesraInit(
         files.push(writeCodexToml(cfgPath, mcpEntry));
       } else {
         files.push(writeMcpJson(cfgPath, mcpEntry, client, spec.mcpFormat ?? 'json'));
+        if (client === 'antigravity') {
+          files.push(writeAntigravitySessionHook(path.join(homeDir, '.gemini', 'config', 'hooks.json'), entryScript));
+        }
       }
     }
   }
@@ -362,6 +391,7 @@ export async function runBesraInit(
     const strictFlag = opts?.hooksStrict ? ' --strict' : '';
     const preCmd = `node --no-warnings=ExperimentalWarning ${quotedEntry} guard pre-tool${strictFlag}`;
     const postCmd = `node --no-warnings=ExperimentalWarning ${quotedEntry} guard post-edit`;
+    const sessionCmd = `node --no-warnings=ExperimentalWarning ${quotedEntry} session-start --format claude`;
     const claudeHooksPath = path.join(repoRoot, '.claude', 'settings.local.json');
     fs.mkdirSync(path.dirname(claudeHooksPath), { recursive: true });
     let chObj: Record<string, unknown> = {};
@@ -370,6 +400,7 @@ export async function runBesraInit(
     }
     chObj.hooks = {
       ...((chObj.hooks && typeof chObj.hooks === 'object' ? chObj.hooks : {}) as Record<string, unknown>),
+      SessionStart: [{ hooks: [{ type: 'command', command: sessionCmd }] }],
       PreToolUse: [{ matcher: 'Read|Edit|Write|MultiEdit', hooks: [{ type: 'command', command: preCmd }] }],
       PostToolUse: [{ matcher: 'Edit|Write|MultiEdit', hooks: [{ type: 'command', command: postCmd }] }],
     };

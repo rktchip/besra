@@ -108,6 +108,7 @@ const EXT_TO_LANG: Readonly<Record<string, SupportedLang>> = {
 
 export function normalizeRepoRoot(rawPath: string): string {
   const resolved = path.resolve(rawPath);
+  if (path.parse(resolved).root === resolved) return resolved;
   const trimmed = resolved.replace(/[\\/]+$/, '');
   return trimmed.length > 0 ? trimmed : resolved;
 }

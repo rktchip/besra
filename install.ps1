@@ -424,7 +424,6 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
     $eagerTools = [ordered]@{
       arch_map     = [pscustomobject]@{ eager = $true }
       batch_search = [pscustomobject]@{ eager = $true }
-      read_slices  = [pscustomobject]@{ eager = $true }
     }
     if (-not ($ServerArgs -contains "--readonly")) {
       $eagerTools["apply_edits"] = [pscustomobject]@{ eager = $true }
@@ -441,8 +440,39 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
     $bag | Add-Member -MemberType NoteProperty -Name "besra" -Value $entry
   }
   $next = (($cfgObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n"
-  if ($prevNorm -eq $next) { return "up to date" }
-  [System.IO.File]::WriteAllText($Def.Config, $next, $utf8NoBom)
+  $changed = ($prevNorm -ne $next)
+  if ($changed) {
+    [System.IO.File]::WriteAllText($Def.Config, $next, $utf8NoBom)
+  }
+  if ($Def.Id -eq "antigravity") {
+    $hooksPath = Join-Path (Split-Path -Parent $Def.Config) "hooks.json"
+    $prevH = ""
+    if (Test-Path $hooksPath) {
+      try { $prevH = [System.IO.File]::ReadAllText($hooksPath, [System.Text.Encoding]::UTF8) } catch { $prevH = "" }
+    }
+    $prevHNorm = $prevH.Replace("`r`n", "`n")
+    $hObj = $null
+    if ($prevHNorm.Trim() -ne "") {
+      try { $hObj = $prevHNorm | ConvertFrom-Json } catch { $hObj = $null }
+    }
+    if ($null -eq $hObj) { $hObj = [pscustomobject]@{} }
+    $entryPosix = if ($ServerArgs.Count -ge 2) { $ServerArgs[1].Replace('\', '/') } else { "" }
+    $hookCmd = "node --no-warnings=ExperimentalWarning `"$entryPosix`" session-start"
+    $hookVal = [pscustomobject]@{
+      SessionStart = @([pscustomobject]@{ type = "command"; command = $hookCmd; timeout = 5 })
+    }
+    if ($null -ne $hObj.PSObject.Properties["besra-session-start"]) {
+      $hObj."besra-session-start" = $hookVal
+    } else {
+      $hObj | Add-Member -MemberType NoteProperty -Name "besra-session-start" -Value $hookVal
+    }
+    $nextH = (($hObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n"
+    if ($prevHNorm -ne $nextH) {
+      [System.IO.File]::WriteAllText($hooksPath, $nextH, $utf8NoBom)
+      $changed = $true
+    }
+  }
+  if (-not $changed) { return "up to date" }
   return "installed"
 }
 
@@ -470,12 +500,28 @@ function Uninstall-AgentMcp($Def) {
     }
     $obj = $norm | ConvertFrom-Json
     $prop = $obj.PSObject.Properties[$Def.Key]
+    $didRemove = $false
     if ($null -ne $prop -and $null -ne $prop.Value -and $null -ne $prop.Value.PSObject.Properties["besra"]) {
       $prop.Value.PSObject.Properties.Remove("besra")
       $next = (($obj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n"
       [System.IO.File]::WriteAllText($Def.Config, $next, $utf8NoBom)
-      return "removed"
+      $didRemove = $true
     }
+    if ($Def.Id -eq "antigravity") {
+      $hooksPath = Join-Path (Split-Path -Parent $Def.Config) "hooks.json"
+      if (Test-Path $hooksPath) {
+        try {
+          $hObj = ([System.IO.File]::ReadAllText($hooksPath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+          if ($null -ne $hObj -and $null -ne $hObj.PSObject.Properties["besra-session-start"]) {
+            $hObj.PSObject.Properties.Remove("besra-session-start")
+            $nextH = (($hObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n"
+            [System.IO.File]::WriteAllText($hooksPath, $nextH, $utf8NoBom)
+            $didRemove = $true
+          }
+        } catch { }
+      }
+    }
+    if ($didRemove) { return "removed" }
   } catch { }
   return "skipped"
 }

@@ -42,6 +42,7 @@ function printHelp(version: string): void {
       '  besra undo <undoId>',
       '  besra install [flags...]',
       '  besra upgrade [--force]',
+      '  besra session-start [--format antigravity|claude]',
       '  besra doctor [--cwd <dir>] [--fast-kernel]',
       '',
     ].join('\n'),
@@ -49,6 +50,15 @@ function printHelp(version: string): void {
 }
 
 async function main(): Promise<void> {
+  // Ultra-fast path for SessionStart hooks: skip loading TypeScript/WASM/extractors (~35ms).
+  if (process.argv[2] === 'session-start') {
+    const rawFmt = getFlagValue(process.argv.slice(3), '--format');
+    const format = rawFmt === 'claude' ? 'claude' : rawFmt === 'antigravity' ? 'antigravity' : undefined;
+    const { runSessionStartHook } = await import('../src/cli/session-start.js');
+    await runSessionStartHook({ format });
+    return;
+  }
+
   const [
     { closeAllStores, openRepoStore },
     { runBesraBench },
