@@ -686,6 +686,44 @@ function Show-AgentMenu {
   }
 }
 
+function Show-KernelMenu([bool]$DefaultUseRust) {
+  try { while ([Console]::KeyAvailable) { [Console]::ReadKey($true) | Out-Null } } catch { }
+  $cursor = if ($DefaultUseRust) { 1 } else { 0 }
+  $opts = @(
+    @{ Val = $false; Label = "Pure WASM (default)"; Hint = "(zero native binary downloads)" },
+    @{ Val = $true;  Label = "Besra Rust Kernel";   Hint = "(faster 11-lang native engine, GitHub Release asset)" }
+  )
+  Write-Host ((C 36 "Parser engine") + (C 90 "  (arrows move, enter OK, y/n quick pick, esc cancel)"))
+  $painted = $false
+  $renderK = {
+    if ($painted) {
+      $top = [Console]::CursorTop - 2
+      if ($top -ge 0) { [Console]::SetCursorPosition(0, $top) }
+      else { Write-Host "" }
+    }
+    for ($i = 0; $i -lt 2; $i++) {
+      $mark = if ($i -eq $cursor) { C 33 ">" } else { " " }
+      $box = if ($i -eq $cursor) { C 32 $BOXX } else { C 90 $BOXO }
+      $row = "  {0} {1} {2,-22} {3}" -f $mark, $box, $opts[$i].Label, (C 90 $opts[$i].Hint)
+      Write-Host ($row + $EOL)
+    }
+    $painted = $true
+  }
+  & $renderK
+  while ($true) {
+    $key = [Console]::ReadKey($true)
+    switch ($key.Key) {
+      "UpArrow"   { $cursor = 0; & $renderK }
+      "DownArrow" { $cursor = 1; & $renderK }
+      "Spacebar"  { $cursor = 1 - $cursor; & $renderK }
+      "N"         { $cursor = 0; & $renderK; return $false }
+      "Y"         { $cursor = 1; & $renderK; return $true }
+      "Enter"     { return [bool]$opts[$cursor].Val }
+      "Escape"    { throw "Cancelled at the parser engine menu - nothing was changed." }
+    }
+  }
+}
+
 # ============================================================================
 # Step 1 - Prerequisites (git + node >= 22.18 + npm.cmd + optional rg)
 # ============================================================================
@@ -783,52 +821,99 @@ $step3Time = "{0:N1}s" -f $step3Sw.Elapsed.TotalSeconds
 Show-Step 3 $step3Label "$buildNote ($step3Time)"
 
 # ============================================================================
-# Step 4 - Optional -FastKernel (placed outside node_modules under $DataDir)
+# Step 4 - Optional Besra Rust Kernel (prompt interactively + verify latest release sha256)
 # ============================================================================
-$kernelStatus = "pure WASM (default)"
+$savedFastKernel = $false
+try {
+  $globalCfgPathPre = Join-Path $DataDir "config.json"
+  if (Test-Path $globalCfgPathPre) {
+    $prevCfg = Get-Content $globalCfgPathPre -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $prevCfg -and $null -ne $prevCfg.PSObject.Properties["fastKernel"]) {
+      $savedFastKernel = [bool]$prevCfg.fastKernel
+    }
+  }
+} catch { }
+
 $kDestDir = Join-Path $DataDir "kernel\$hostPlat"
 $kDest = Join-Path $kDestDir "besra-kernel.node"
+if (-not $savedFastKernel -and (Test-Path $kDest)) { $savedFastKernel = $true }
+
+$useFastKernel = $false
+if ($NoNativeBinary) {
+  $useFastKernel = $false
+} elseif ($PSBoundParameters.ContainsKey("FastKernel")) {
+  $useFastKernel = [bool]$FastKernel
+} elseif (-not [Console]::IsInputRedirected -and $Agents.Trim() -eq "" -and -not $SkipMcp) {
+  try {
+    $useFastKernel = Show-KernelMenu $savedFastKernel
+  } catch {
+    $emsg = "$($_.Exception.Message)"
+    if ($emsg -like "Cancelled at the parser engine menu*") { throw }
+    $useFastKernel = $savedFastKernel
+  }
+} else {
+  $useFastKernel = $false
+}
+
+$kernelStatus = if ($NoNativeBinary) { "pure WASM (-NoNativeBinary)" } else { "pure WASM (default)" }
 $expectedSha = ""
 $resolvedKernel = ""
-if ($FastKernel) {
+if ($useFastKernel) {
   $kLocalBuild = Join-Path $InstallDir "native\besra-kernel\prebuilds\$hostPlat\besra-kernel.node"
-  if (Test-Path $kLocalBuild) {
+  $assetName = "besra-kernel-$hostPlat.node"
+  $baseUrl = "https://github.com/rktchip/besra/releases/latest/download"
+  $destSha = ""
+  if (Test-Path $kDest) {
+    try { $destSha = (Get-FileHash -Algorithm SHA256 $kDest).Hash.ToLowerInvariant() } catch { }
+  }
+  $savedProg = $ProgressPreference
+  try {
+    $ProgressPreference = "SilentlyContinue"
+    $shaResp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 "$baseUrl/$assetName.sha256"
+    $shaRaw = if ($shaResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($shaResp.Content) } else { [string]$shaResp.Content }
+    $expectedSha = ($shaRaw.Trim() -split "\s+")[0].ToLowerInvariant()
+  } catch {
+    $expectedSha = ""
+  } finally {
+    $ProgressPreference = $savedProg
+  }
+
+  if ($expectedSha -match "^[0-9a-f]{64}$" -and $destSha -eq $expectedSha -and (Test-Path $kDest)) {
+    $resolvedKernel = $kDest
+    $kernelStatus = "Besra Rust kernel (latest release cached)"
+  } elseif ($expectedSha -match "^[0-9a-f]{64}$") {
+    $kTmp = Join-Path $env:TEMP ("besra-kernel-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".node")
+    try {
+      Download-WithProgress -Url "$baseUrl/$assetName" -OutFile $kTmp -Label "kernel" -TimeoutSec 120
+      $gotSha = (Get-FileHash -Algorithm SHA256 $kTmp).Hash.ToLowerInvariant()
+      if ($gotSha -ne $expectedSha) { throw "SHA-256 mismatch for $assetName" }
+      New-Item -ItemType Directory -Force -Path $kDestDir | Out-Null
+      Move-Item -Force $kTmp $kDest
+      $resolvedKernel = $kDest
+      $kernelStatus = "Besra Rust kernel (downloaded latest, sha256 ok)"
+    } catch {
+      if (Test-Path $kLocalBuild) {
+        $resolvedKernel = $kLocalBuild
+        $kernelStatus = "Besra Rust kernel (local prebuild)"
+      } elseif (Test-Path $kDest) {
+        $resolvedKernel = $kDest
+        $kernelStatus = "Besra Rust kernel (cached fallback)"
+      } else {
+        $kernelStatus = "requested (download failed; WASM fallback)"
+      }
+    } finally {
+      if (Test-Path $kTmp) { Remove-Item -Force $kTmp -ErrorAction SilentlyContinue }
+    }
+  } elseif (Test-Path $kLocalBuild) {
     $resolvedKernel = $kLocalBuild
     $kernelStatus = "Besra Rust kernel (local prebuild)"
   } elseif (Test-Path $kDest) {
     $resolvedKernel = $kDest
     $kernelStatus = "Besra Rust kernel (cached in data dir)"
   } else {
-    $assetName = "besra-kernel-$hostPlat.node"
-    $baseUrl = "https://github.com/rktchip/besra/releases/latest/download"
-    $savedProg = $ProgressPreference
-    try {
-      $ProgressPreference = "SilentlyContinue"
-      $shaResp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 "$baseUrl/$assetName.sha256"
-      $shaRaw = if ($shaResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($shaResp.Content) } else { [string]$shaResp.Content }
-      $expectedSha = ($shaRaw.Trim() -split "\s+")[0].ToLowerInvariant()
-      if ($expectedSha -match "^[0-9a-f]{64}$") {
-        $kTmp = Join-Path $env:TEMP ("besra-kernel-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".node")
-        try {
-          Download-WithProgress -Url "$baseUrl/$assetName" -OutFile $kTmp -Label "kernel" -TimeoutSec 120
-          $gotSha = (Get-FileHash -Algorithm SHA256 $kTmp).Hash.ToLowerInvariant()
-          if ($gotSha -ne $expectedSha) { throw "SHA-256 mismatch for $assetName" }
-          New-Item -ItemType Directory -Force -Path $kDestDir | Out-Null
-          Move-Item -Force $kTmp $kDest
-          $resolvedKernel = $kDest
-          $kernelStatus = "Besra Rust kernel (downloaded, sha256 ok)"
-        } finally {
-          if (Test-Path $kTmp) { Remove-Item -Force $kTmp -ErrorAction SilentlyContinue }
-        }
-      } else {
-        $kernelStatus = "requested (no release sha256; WASM fallback)"
-      }
-    } catch {
-      $kernelStatus = "requested (unavailable; WASM fallback)"
-    } finally {
-      $ProgressPreference = $savedProg
-    }
+    $kernelStatus = "requested (no release sha256; WASM fallback)"
   }
+
   if ($resolvedKernel -and (Test-Path $resolvedKernel)) {
     $kSizeMb = "{0:N1} MB" -f ((Get-Item $resolvedKernel).Length / 1MB)
     $kMeta = ""
@@ -889,7 +974,7 @@ if ($skipWiring) {
   if ($ReadOnly) { $serverArgs += "--readonly" }
   if ($NoNativeBinary) {
     $serverArgs += "--no-native-binary"
-  } elseif ($FastKernel) {
+  } elseif ($useFastKernel) {
     $serverArgs += "--fast-kernel"
   }
   if ($LocalLlm) { $serverArgs += "--local-llm" }
@@ -911,7 +996,7 @@ if ($skipWiring) {
   $modeParts = @()
   if ($ReadOnly) { $modeParts += "readonly" } else { $modeParts += "full" }
   if ($LocalLlm) { $modeParts += "local-llm" }
-  if ($NoNativeBinary) { $modeParts += "no-native-binary" } elseif ($FastKernel) { $modeParts += "fast-kernel" }
+  if ($NoNativeBinary) { $modeParts += "no-native-binary" } elseif ($useFastKernel) { $modeParts += "fast-kernel" }
   if ($selected.Count -gt 0) {
     try {
       New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
@@ -927,6 +1012,11 @@ if ($skipWiring) {
         $gCfg.clients = @($selected)
       } else {
         $gCfg | Add-Member -MemberType NoteProperty -Name "clients" -Value @($selected)
+      }
+      if ($null -ne $gCfg.PSObject.Properties["fastKernel"]) {
+        $gCfg.fastKernel = [bool]$useFastKernel
+      } else {
+        $gCfg | Add-Member -MemberType NoteProperty -Name "fastKernel" -Value ([bool]$useFastKernel)
       }
       [System.IO.File]::WriteAllText($globalCfgPath, (($gCfg | ConvertTo-Json -Depth 6).Replace("`r`n", "`n")) + "`n", $utf8NoBom)
     } catch { }
@@ -960,7 +1050,7 @@ if ($skipWiring) {
 # Step 7 - Verify via besra doctor + optional -RepoPath init
 # ============================================================================
 $docCmd = "node --no-warnings=ExperimentalWarning `"$besraEntry`" doctor --cwd `"$InstallDir`""
-if ($FastKernel) { $docCmd += " --fast-kernel" }
+if ($useFastKernel) { $docCmd += " --fast-kernel" }
 $rc = Run-StepCmd -Index 7 -Label "besra doctor + repo init" -SubStep "besra doctor" -CommandLine $docCmd
 if ($rc -ne 0) { throw "besra doctor failed (exit $rc)" }
 $step7Note = "doctor OK (SQLite WAL+FTS5 + WASM)"
@@ -968,7 +1058,7 @@ if ($RepoPath.Trim() -ne "") {
   $initCmd = "node --no-warnings=ExperimentalWarning `"$besraEntry`" init --cwd `"$RepoPath`" --profile $Profile --mode $Mode"
   if ($Hooks) { $initCmd += " --hooks" }
   if ($ReadOnly) { $initCmd += " --readonly" }
-  if ($NoNativeBinary) { $initCmd += " --no-native-binary" } elseif ($FastKernel) { $initCmd += " --fast-kernel" }
+  if ($NoNativeBinary) { $initCmd += " --no-native-binary" } elseif ($useFastKernel) { $initCmd += " --fast-kernel" }
   if ($LocalLlm) { $initCmd += " --local-llm" }
   if ($selected.Count -gt 0) { $initCmd += " --client " + ($selected -join ",") }
   $rc = Run-StepCmd -Index 7 -Label "besra doctor + repo init" -SubStep "besra init $RepoPath" -CommandLine $initCmd

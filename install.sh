@@ -425,12 +425,18 @@ if [[ "$FAST_KERNEL" -eq 1 && "$NO_NATIVE_BINARY" -eq 0 ]]; then
   HOST_PLAT="${PLAT_OS}-${PLAT_ARCH}"
   K_DEST="$DATA_DIR/kernel/$HOST_PLAT/besra-kernel.node"
   K_LOCAL="$INSTALL_DIR/native/besra-kernel/prebuilds/$HOST_PLAT/besra-kernel.node"
-  if [[ -f "$K_LOCAL" ]]; then
+  ASSET_URL="https://github.com/rktchip/besra/releases/latest/download/besra-kernel-${HOST_PLAT}.node"
+  EXPECTED_SHA="$(curl -fsSL --max-time 10 "${ASSET_URL}.sha256" 2>/dev/null | awk '{print $1}' | tr 'A-F' 'a-f' || true)"
+  LOCAL_SHA=""
+  if [[ -f "$K_DEST" ]]; then
+    if command -v sha256sum >/dev/null 2>&1; then LOCAL_SHA="$(sha256sum "$K_DEST" | awk '{print $1}')";
+    elif command -v shasum >/dev/null 2>&1; then LOCAL_SHA="$(shasum -a 256 "$K_DEST" | awk '{print $1}')"; fi
+  fi
+  if [[ -n "$EXPECTED_SHA" && "$EXPECTED_SHA" != "$LOCAL_SHA" ]]; then
+    curl -fsSL "$ASSET_URL" -o "${K_DEST}.tmp" 2>/dev/null && mkdir -p "$(dirname "$K_DEST")" && mv -f "${K_DEST}.tmp" "$K_DEST" || rm -f "${K_DEST}.tmp"
+  elif [[ ! -f "$K_DEST" && -f "$K_LOCAL" ]]; then
     mkdir -p "$(dirname "$K_DEST")"
     cp -f "$K_LOCAL" "$K_DEST"
-  elif [[ ! -f "$K_DEST" ]]; then
-    ASSET_URL="https://github.com/rktchip/besra/releases/latest/download/besra-kernel-${HOST_PLAT}.node"
-    curl -fsSL "$ASSET_URL" -o "${K_DEST}.tmp" 2>/dev/null && mkdir -p "$(dirname "$K_DEST")" && mv -f "${K_DEST}.tmp" "$K_DEST" || rm -f "${K_DEST}.tmp"
   fi
 fi
 
