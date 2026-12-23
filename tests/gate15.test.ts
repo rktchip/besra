@@ -13,6 +13,9 @@ import {
 import { closeAllStores } from '../src/adapters/sqlite-store.js';
 import { ensureRepoSynced } from '../src/core/sync.js';
 import { extractCppFile } from '../src/extractors/cpp-extractor.js';
+import { runBatchSearchTool } from '../src/tools/batch-search.js';
+import { getBesraToolDefinitions } from '../src/mcp/server.js';
+import { estimateTokens } from '../src/core/budget.js';
 import { runBasicArchCheck } from '../src/tools/run-checks.js';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
@@ -221,5 +224,70 @@ describe('Gate 15 — Besra Native Rust Kernel Release Asset & Rich C++/Signal P
     const fastCheck = await runBasicArchCheck(repo, 'all', { ...env, BESRA_DATA_DIR: fastDir }, true);
     assert.equal(fastCheck.findingCount, wasmCheck.findingCount);
     assert.equal(fastCheck.ok, wasmCheck.ok);
+  });
+
+  it('fixes v3 residual nits: multi-line fills_of arg-passing, declaration-free callers_of kind=call, and archCheck basis schema hint', async () => {
+    const repo = mkTmp('besra-g15-v3-');
+    const dataDir = mkTmp('besra-g15-v3-db-');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'moe.hpp'),
+      [
+        'struct Weights { void** ex_ptr; };',
+        'C10_API void moe_plan(void* ctx,',
+        '                      void** ptrs,',
+        '                      void* pool);',
+        'template <typename T>',
+        'auto compute_slot(T x) -> int;',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'moe.cpp'),
+      [
+        '#include "moe.hpp"',
+        'void moe_plan(void* ctx, void** ptrs, void* pool) {',
+        '  ptrs[0] = pool;',
+        '}',
+        'void wire_weights(void* ctx, Weights& w, void* pool) {',
+        '  w.ex_ptr = nullptr;',
+        '  moe_plan(',
+        '    ctx,',
+        '    w.ex_ptr,',
+        '    pool',
+        '  );',
+        '}',
+        'void caller_ok(void* ctx, void** p, void* pool) {',
+        '  moe_plan(ctx, p, pool);',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    await ensureRepoSynced(repo, { env });
+
+    const fillsRes = await runBatchSearchTool(
+      { cwd: repo, queries: [{ type: 'fills_of', pattern: 'ex_ptr' }] },
+      { env },
+    );
+    assert.equal(fillsRes.isError, false);
+    assert.match(fillsRes.text, /moe_plan/);
+    assert.match(fillsRes.text, /out_arg|arg_pass/);
+
+    const callsRes = await runBatchSearchTool(
+      { cwd: repo, queries: [{ type: 'callers_of', pattern: 'moe_plan', kind: 'call' }] },
+      { env },
+    );
+    assert.equal(callsRes.isError, false);
+    assert.doesNotMatch(callsRes.text, /moe\.hpp:2/);
+    assert.doesNotMatch(callsRes.text, /moe\.cpp:2/);
+    assert.match(callsRes.text, /moe\.cpp:(7|14)/);
+
+    const defs = getBesraToolDefinitions({ readOnly: false });
+    const runChecksDef = defs.find((d) => d.name === 'run_checks');
+    assert.ok(runChecksDef?.description.includes('archCheck:{scope,basis,baseRef}'));
+    const schemaTokens = estimateTokens(JSON.stringify(defs));
+    assert.ok(schemaTokens <= 600, `Expected schema tokens <= 600, got ${schemaTokens}`);
   });
 });

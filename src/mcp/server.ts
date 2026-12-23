@@ -110,7 +110,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'batch_search',
-      description: '1-20 queries (text|regex|glob|git|packet|intent|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of; <=8.8KB). Opts: kind, contextLines, maxMatches, maxBytes.',
+      description: '1-20 queries (text|regex|glob|git|packet|intent|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of; <=8.8KB). Opts: kind, maxMatches, maxBytes.',
       inputSchema: {
         type: 'object',
         required: ['queries'],
@@ -157,7 +157,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
 
   defs.push({
     name: 'run_checks',
-    description: '1-12 cmds [{name,command}] + compile + affectedTests (working-tree|staged|vs-ref|vs-merge-base) + archCheck (45-90s; raw).',
+    description: '1-12 cmds + compile + affectedTests + archCheck:{scope,basis,baseRef} (working-tree|staged|vs-ref|vs-merge-base; 45-90s, raw).',
     inputSchema: {
       type: 'object',
       properties: {

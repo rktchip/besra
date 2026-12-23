@@ -370,12 +370,38 @@ async function runServeRankedSweep(
   return { kept, hiddenFooter, allMatchedFiles: rankedFiles };
 }
 
-function isDeclOrPrototypeLine(trimmed: string, bare: string): boolean {
+function isDeclOrPrototypeLine(
+  trimmed: string,
+  bare: string,
+  lines?: readonly string[],
+  lineNum?: number,
+): boolean {
   const esc = escapeRegex(bare);
-  const declRe = new RegExp(
-    `^(?:template\\s*<[^>]*>\\s*)?(?:(?:inline|static|virtual|extern|constexpr|explicit|friend|__global__|__device__|__host__|__forceinline__)\\s+)*(?:void|bool|int|float|double|char|size_t|auto|[A-Za-z_][\\w:<>]*[*&]*)\\s+(?:[A-Za-z_][\\w:]*::)?${esc}\\s*\\([^)]*\\)\\s*(?:const\\s*)?(?:noexcept\\s*)?(?:override\\s*)?(?:=\\s*(?:0|default|delete)\\s*)?(?:;|\\{|$)`,
+  const kwRetPrefix =
+    `(?:template\\s*<[^>]*>\\s*|\\[\\[[^\\]]+\\]\\]\\s*|(?:inline|static|virtual|extern|constexpr|consteval|explicit|friend|__global__|__device__|__host__|__forceinline__|[A-Z][A-Z0-9_]*_API|[A-Z][A-Z0-9_]*_EXPORT)\\s+|(?:void|bool|int|long|short|unsigned|signed|float|double|char|size_t|auto|[A-Za-z_][\\w:<>]*[*&]*)\\s+)`;
+  // A call statement like `moe_plan(ctx, p, pool);` has NO return type, NO decl keyword, NO `~`, NO trailing `{`/`const`/`->`.
+  const declWithPrefixRe = new RegExp(
+    `^${kwRetPrefix}+(?:[A-Za-z_][\\w:]*::)?~?${esc}(?:<[^>]*>)?\\s*\\([^)]*\\)\\s*(?:const\\s*)?(?:noexcept(?:\\([^)]*\\))?\\s*)?(?:override\\s*)?(?:final\\s*)?(?:->\\s*[^;{]+)?(?:=\\s*(?:0|default|delete)\\s*)?(?:;|\\{|$)`,
   );
-  return declRe.test(trimmed);
+  const ctorDtorOrTrailingDeclRe = new RegExp(
+    `^(?:[A-Za-z_][\\w:]*::)?(?:~${esc}|${esc}(?:<[^>]*>)?)\\s*\\([^)]*\\)\\s*(?:(?:const|noexcept(?:\\([^)]*\\))?|override|final)\\s*)+(?:=\\s*(?:0|default|delete)\\s*)?(?:;|\\{)|^(?:[A-Za-z_][\\w:]*::)?~?${esc}(?:<[^>]*>)?\\s*\\([^)]*\\)\\s*(?:->\\s*[^;{]+|=\\s*(?:0|default|delete)\\s*)(?:;|\\{)|^(?:[A-Za-z_][\\w:]*::)?~${esc}\\s*\\([^)]*\\)\\s*;`,
+  );
+  if (declWithPrefixRe.test(trimmed) || ctorDtorOrTrailingDeclRe.test(trimmed)) return true;
+
+  // Multi-line C/C++ prototype or definition header spanning subsequent lines before `;` or `{`:
+  if (lines && lineNum && lineNum >= 1 && new RegExp(`\\b~?${esc}(?:<[^>]*>)?\\s*\\(`).test(trimmed)) {
+    const beforeCallee = trimmed.slice(0, trimmed.search(new RegExp(`\\b~?${esc}`))).trim();
+    const looksCallExpr = /(?:=|return|await|throw|yield|\?\s*$|,\s*$|(?:\.|->)$)/.test(beforeCallee) || /^(?:if|for|while|switch)\b/.test(trimmed);
+    if (!looksCallExpr) {
+      let joined = trimmed;
+      for (let i = lineNum; i < Math.min(lines.length, lineNum + 6); i++) {
+        joined += ' ' + lines[i]!.trim();
+        if (/[;{]/.test(joined)) break;
+      }
+      if (declWithPrefixRe.test(joined) || ctorDtorOrTrailingDeclRe.test(joined)) return true;
+    }
+  }
+  return false;
 }
 
 function isTrivialNullWrite(lineText: string): boolean {
@@ -654,6 +680,20 @@ export async function runPacketStyleQuery(opts: {
       allowNativeBinary,
     );
 
+    const argPassSweep = await runServeRankedSweep(
+      cwd,
+      {
+        type: 'regex',
+        pattern: `(?:->|\\.|\\b)${esc}\\b`,
+        path: queryPath,
+        glob: baseGlob,
+      },
+      deps,
+      includeGenerated,
+      Math.max(18, maxMatches * 3),
+      allowNativeBinary,
+    );
+
     const out: string[] = [`## Query ${queryIndex} [fills_of] ${pattern}${scopeSuffix}`];
     const directReal = directAssignSweep.kept.filter((h) => !isTrivialNullWrite(h.text));
     const seenLines = new Set<string>();
@@ -665,57 +705,104 @@ export async function runPacketStyleQuery(opts: {
       out.push(`- [direct_write] ${h.relPath}:${h.line}${enc} :: ${h.text.trim().slice(0, 110)}`);
     }
 
-    // Check output-arg & struct-mutator calls (plus 2-hop look-inside matched callee when in repo).
+    const extractEnclosingCall = (
+      lines: readonly string[],
+      hitLine: number,
+    ): { callee: string; argsPreview: string; callLine: number } | null => {
+      const rawLine = lines[hitLine - 1]?.trim() ?? '';
+      const single = new RegExp(
+        `\\b([A-Za-z_][A-Za-z0-9_:]*)\\s*\\(([^)]*(?:&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}|(?:->|\\.|\\b)${esc}\\b)[^)]*)\\)`,
+      ).exec(rawLine);
+      if (single?.[1] && !SKIP_IDENT_RE.test(single[1])) {
+        return { callee: single[1], argsPreview: (single[2] ?? '').trim(), callLine: hitLine };
+      }
+      // Scan upward up to 6 lines for a multi-line call opener containing `field` as an argument.
+      const start = Math.max(0, hitLine - 6);
+      const windowSlice = lines.slice(start, Math.min(lines.length, hitLine + 2));
+      let depth = 0;
+      for (let ln = hitLine - 1; ln >= start; ln--) {
+        const s = lines[ln] ?? '';
+        for (let ci = s.length - 1; ci >= 0; ci--) {
+          if (s[ci] === ')') depth++;
+          else if (s[ci] === '(') {
+            if (depth === 0) {
+              const prefix = s.slice(0, ci).trim();
+              const cm = /([A-Za-z_][A-Za-z0-9_:]*)$/.exec(prefix);
+              if (cm?.[1] && !SKIP_IDENT_RE.test(cm[1])) {
+                const snippet = windowSlice.slice(ln - start).map((x) => x.trim()).join(' ').slice(0, 90);
+                return { callee: cm[1], argsPreview: snippet, callLine: ln + 1 };
+              }
+            } else {
+              depth--;
+            }
+          }
+        }
+      }
+      return null;
+    };
+
+    // Check output-arg & struct/pointer arg-passing calls (single-line & multi-line) + 2-hop target inspection.
     const hop2Notes: string[] = [];
-    for (const h of outArgSweep.kept) {
-      const t = h.text.trim();
-      if (t.startsWith('//') || t.startsWith('#') || isDeclOrPrototypeLine(t, bareField)) continue;
-      const callM = /\b([A-Za-z_][A-Za-z0-9_:]*)\s*\(([^)]*)\)/.exec(t);
-      if (!callM?.[1]) continue;
-      const callee = callM[1];
-      if (SKIP_IDENT_RE.test(callee)) continue;
-      const hasAddrOf = new RegExp(`&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}\\b`).test(callM[2] ?? '');
-      const hasMutName = /^(?:fill|plan|init|setup|alloc|bind|build|prepare|compute|populate|set|load|cuda|moe)/i.test(
-        callee.split('::').pop() ?? callee,
-      );
-      if (!hasAddrOf && !hasMutName) continue;
+    const mergedArgHits = [...outArgSweep.kept, ...argPassSweep.kept];
+    for (const h of mergedArgHits) {
       const k = `${h.relPath}:${h.line}`;
       if (seenLines.has(k)) continue;
-      seenLines.add(k);
-      const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
-      const enc = info.sym ? ` [${info.sym.fqn}]` : '';
-      out.push(`- [out_arg] ${h.relPath}:${h.line}${enc} -> ${callee}(${(callM[2] ?? '').slice(0, 80)})`);
+      const lines = getFileLines(h.relPath);
+      const t = (lines[h.line - 1] ?? h.text).trim();
+      if (t.startsWith('//') || t.startsWith('#') || t.startsWith('*') || isDeclOrPrototypeLine(t, bareField, lines, h.line)) continue;
+      // Skip obvious non-mutating reads/comparisons (`if (w.ex_ptr ==`, `return w.ex_ptr;`).
+      if (/^(?:return|if|while)\b/.test(t) && !t.includes('&')) continue;
+      const callInfo = extractEnclosingCall(lines, h.line);
+      if (!callInfo) continue;
+      const callee = callInfo.callee;
+      const hasAddrOf = new RegExp(`&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}\\b`).test(callInfo.argsPreview);
+      const hasObjPrefix = new RegExp(`(?:\\.|->)\\s*${esc}\\b`).test(callInfo.argsPreview);
+      const hasMutName = /^(?:fill|plan|init|setup|alloc|bind|build|prepare|compute|populate|set|load|cuda|moe|dispatch|run)/i.test(
+        callee.split('::').pop() ?? callee,
+      );
       const targetSyms = resolveMatchingSymbols(store, callee, rawCwd, cwd);
-      if (targetSyms.length > 0 && hop2Notes.length < 4) {
+      const targetWritesField = (() => {
+        if (targetSyms.length === 0) return false;
         const tgt = targetSyms[0]!;
         const tgtLines = getFileLines(tgt.rel_path);
         const wRe = new RegExp(`(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?:[^=]|$)`);
         for (let ln = tgt.start_line; ln <= tgt.end_line && ln <= tgtLines.length; ln++) {
           const lt = tgtLines[ln - 1]!.trim();
           if (wRe.test(lt) && !isTrivialNullWrite(lt)) {
-            hop2Notes.push(`    <- [2-hop fill @ ${tgt.fqn} ${tgt.rel_path}:${ln}] ${lt.slice(0, 100)}`);
-            break;
+            if (hop2Notes.length < 4) {
+              hop2Notes.push(`    <- [2-hop fill @ ${tgt.fqn} ${tgt.rel_path}:${ln}] ${lt.slice(0, 100)}`);
+            }
+            return true;
           }
         }
-      }
+        return false;
+      })();
+      if (!hasAddrOf && !hasMutName && !hasObjPrefix && !targetWritesField) continue;
+      seenLines.add(k);
+      const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
+      const enc = info.sym ? ` [${info.sym.fqn}]` : '';
+      const tag = hasAddrOf || targetWritesField ? 'out_arg' : 'arg_pass';
+      out.push(`- [${tag}] ${h.relPath}:${h.line}${enc} -> ${callee}(${callInfo.argsPreview.slice(0, 80)})`);
       if (out.length >= maxMatches * 2) break;
     }
 
-    // Also trace struct/workspace out-arg wrappers calling functions that write `field` (e.g. `moe_plan(w, pool)` -> `w.ex_ptr = ...`).
-    if (out.length <= 2) {
-      for (const dw of directReal.slice(0, 3)) {
-        const dInfo = findEnclosingSymbol(store, dw.relPath, dw.line, fileSymCache);
-        if (!dInfo.sym) continue;
-        const callers = store.db
-          .prepare(
-            `SELECT DISTINCT sf.rel_path, e.line FROM edges e JOIN files sf ON sf.id = e.from_file_id
-             WHERE (e.to_symbol_id = ? OR e.to_fqn = ? OR e.to_fqn = ?) AND e.kind = 'calls'
-             ORDER BY sf.rel_path, e.line LIMIT 4`,
-          )
-          .all(dInfo.sym.id, dInfo.sym.fqn, dInfo.sym.name) as Array<{ rel_path: string; line: number }>;
-        for (const c of callers) {
-          out.push(`- [2-hop caller] ${c.rel_path}:${c.line} calls ${dInfo.sym.fqn} -> writes ${bareField} (${dw.relPath}:${dw.line})`);
-        }
+    // Also trace callers of functions that directly write `field` (e.g. `moe_plan(w, pool)` -> `w.ex_ptr = ...`).
+    const seenHop2 = new Set<string>();
+    for (const dw of directReal.slice(0, 4)) {
+      const dInfo = findEnclosingSymbol(store, dw.relPath, dw.line, fileSymCache);
+      if (!dInfo.sym) continue;
+      const callers = store.db
+        .prepare(
+          `SELECT DISTINCT sf.rel_path, e.line FROM edges e JOIN files sf ON sf.id = e.from_file_id
+           WHERE (e.to_symbol_id = ? OR e.to_fqn = ? OR e.to_fqn = ?) AND e.kind = 'calls'
+           ORDER BY sf.rel_path, e.line LIMIT 4`,
+        )
+        .all(dInfo.sym.id, dInfo.sym.fqn, dInfo.sym.name) as Array<{ rel_path: string; line: number }>;
+      for (const c of callers) {
+        const ck = `${c.rel_path}:${c.line}->${dInfo.sym.fqn}`;
+        if (seenHop2.has(ck)) continue;
+        seenHop2.add(ck);
+        out.push(`- [2-hop caller] ${c.rel_path}:${c.line} calls ${dInfo.sym.fqn} -> writes ${bareField} (${dw.relPath}:${dw.line})`);
       }
     }
 
@@ -754,18 +841,22 @@ export async function runPacketStyleQuery(opts: {
       if (emitted >= maxMatches) break;
       const t = h.text.trim();
       if (t.startsWith('//') || t.startsWith('#') || t.startsWith('*')) continue;
+      const lines = getFileLines(h.relPath);
+      const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
       if (type === 'callers_of') {
-        const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
-        const isDef = Boolean(info.sym && info.sym.name === bare && h.line === info.sym.start_line);
-        const isDecl = isDef || isDeclOrPrototypeLine(t, bare);
+        const isDef = Boolean(
+          info.sym &&
+            info.sym.name === bare &&
+            h.line >= info.sym.start_line &&
+            h.line <= info.sym.start_line + 3,
+        );
+        const isDecl = isDef || isDeclOrPrototypeLine(t, bare, lines, h.line);
         if (kind === 'call' && isDecl) continue;
         if (kind === 'decl' && !isDecl) continue;
       }
       if (type === 'readers_of' && declOrWriteRe.test(t)) continue;
 
       emitted++;
-      const lines = getFileLines(h.relPath);
-      const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
       const enc = info.sym ? ` [${info.sym.fqn} L${info.sym.start_line}-${info.sym.end_line}]` : '';
       const parseFlag = info.parseError ? ' [incomplete_parse]' : '';
       out.push(`${h.relPath}:${h.line}${enc}${parseFlag}`);
