@@ -1,20 +1,18 @@
 #!/usr/bin/env node
-import { closeAllStores, openRepoStore } from '../src/adapters/sqlite-store.js';
-import { runBesraBench } from '../src/cli/bench.js';
-import { clearBesraHandoff, runBesraDecide, saveBesraHandoff } from '../src/cli/decide.js';
-import { runDiffVerify } from '../src/cli/diff-verify.js';
-import { runBesraDoctor } from '../src/cli/doctor.js';
-import { evaluatePreToolGuard, runPostEditGuard } from '../src/cli/guard.js';
-import { runBesraInit, ALL_CLIENT_NAMES, type BesraClient, type BesraInitMode } from '../src/cli/init.js';
-import { runBesraReport } from '../src/cli/report.js';
+// Silence Node 22's experimental SQLite warning before dynamically importing node:sqlite.
+const _origEmitWarning = process.emitWarning.bind(process);
+process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
+  const msg = typeof warning === 'string' ? warning : warning?.message ?? '';
+  if (msg.includes('SQLite is an experimental feature')) return;
+  return (_origEmitWarning as (...a: unknown[]) => void)(warning, ...rest);
+}) as typeof process.emitWarning;
+
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type { BesraClient, BesraInitMode } from '../src/cli/init.js';
 import type { BesraProfile } from '../src/core/config.js';
-import { runBesraSchemaDiff } from '../src/cli/schema-diff.js';
-import { ensureRepoSynced } from '../src/core/sync.js';
-import { BESRA_VERSION, startBesraStdioServer } from '../src/mcp/server.js';
-import { queryCommunitiesAndGodNodes } from '../src/store/communities.js';
-import { undoPatch } from '../src/tools/apply-edits.js';
-import { runArchMapTool, type ArchMapMode } from '../src/tools/arch-map.js';
-import { runBasicArchCheck } from '../src/tools/run-checks.js';
+import type { ArchMapMode } from '../src/tools/arch-map.js';
 
 function getFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -23,10 +21,10 @@ function getFlagValue(args: string[], flag: string): string | undefined {
   return eq ? eq.slice(flag.length + 1) : undefined;
 }
 
-function printHelp(): void {
+function printHelp(version: string): void {
   process.stdout.write(
     [
-      `besra v${BESRA_VERSION} — Unified local MCP & architecture engine`,
+      `besra v${version} — Unified local MCP & architecture engine`,
       '',
       'Usage:',
       '  besra serve [--readonly] [--local-llm] [--fast-kernel] [--profile solo|strict] [--cwd <dir>]',
@@ -42,6 +40,7 @@ function printHelp(): void {
       '  besra schema diff [--cwd <dir>] [--provider <id>] [--remote-url <url>] [--remote-file <path>]',
       '  besra bench <path...> | --compare <baseline> <trial> [--json]',
       '  besra undo <undoId>',
+      '  besra upgrade [--force]',
       '  besra doctor [--cwd <dir>] [--fast-kernel]',
       '',
     ].join('\n'),
@@ -49,11 +48,44 @@ function printHelp(): void {
 }
 
 async function main(): Promise<void> {
+  const [
+    { closeAllStores, openRepoStore },
+    { runBesraBench },
+    { clearBesraHandoff, runBesraDecide, saveBesraHandoff },
+    { runDiffVerify },
+    { runBesraDoctor },
+    { evaluatePreToolGuard, runPostEditGuard },
+    { runBesraInit, ALL_CLIENT_NAMES },
+    { runBesraReport },
+    { runBesraSchemaDiff },
+    { ensureRepoSynced },
+    { BESRA_VERSION, startBesraStdioServer },
+    { queryCommunitiesAndGodNodes },
+    { undoPatch },
+    { runArchMapTool },
+    { runBasicArchCheck },
+  ] = await Promise.all([
+    import('../src/adapters/sqlite-store.js'),
+    import('../src/cli/bench.js'),
+    import('../src/cli/decide.js'),
+    import('../src/cli/diff-verify.js'),
+    import('../src/cli/doctor.js'),
+    import('../src/cli/guard.js'),
+    import('../src/cli/init.js'),
+    import('../src/cli/report.js'),
+    import('../src/cli/schema-diff.js'),
+    import('../src/core/sync.js'),
+    import('../src/mcp/server.js'),
+    import('../src/store/communities.js'),
+    import('../src/tools/apply-edits.js'),
+    import('../src/tools/arch-map.js'),
+    import('../src/tools/run-checks.js'),
+  ]);
   const args = process.argv.slice(2);
   const cmd = args[0];
 
   if (!cmd || cmd === '-h' || cmd === '--help') {
-    printHelp();
+    printHelp(BESRA_VERSION);
     return;
   }
 
@@ -362,6 +394,36 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (cmd === 'upgrade') {
+      const appRoot = path.resolve(import.meta.dirname, '..', '..');
+      if (!fs.existsSync(path.join(appRoot, '.git'))) {
+        process.stdout.write(`Besra v${BESRA_VERSION} is not a git install. Update with:\n  npm i -g besra@latest\n`);
+        return;
+      }
+      const force = args.includes('--force');
+      const run = (bin: string, binArgs: string[]): string =>
+        execFileSync(bin, binArgs, { cwd: appRoot, encoding: 'utf8', windowsHide: true }).trim();
+      const beforeSha = run('git', ['rev-parse', '--short', 'HEAD']);
+      process.stdout.write(`Checking ${appRoot} (${beforeSha})...\n`);
+      execFileSync('git', ['pull', '--ff-only'], { cwd: appRoot, stdio: 'inherit', windowsHide: true });
+      execFileSync('git', ['submodule', 'update', '--init', '--recursive'], { cwd: appRoot, stdio: 'inherit', windowsHide: true });
+      const afterSha = run('git', ['rev-parse', '--short', 'HEAD']);
+      if (!force && beforeSha === afterSha && fs.existsSync(path.join(appRoot, 'dist', 'bin', 'besra.js'))) {
+        process.stdout.write(`Already up to date (${afterSha}).\n`);
+        return;
+      }
+      const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+      process.stdout.write(`Rebuilding (${beforeSha} -> ${afterSha})...\n`);
+      execFileSync(npmBin, ['run', 'build'], {
+        cwd: appRoot,
+        stdio: 'inherit',
+        windowsHide: true,
+        shell: process.platform === 'win32',
+      });
+      process.stdout.write(`Upgraded Besra (${beforeSha} -> ${afterSha}).\n`);
+      return;
+    }
+
     if (cmd === 'doctor') {
       const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
       const fastKernel = args.includes('--fast-kernel') ? true : undefined;
@@ -372,7 +434,7 @@ async function main(): Promise<void> {
     }
 
     process.stderr.write(`Unknown command: ${cmd}\n`);
-    printHelp();
+    printHelp(BESRA_VERSION);
     process.exitCode = 1;
   } finally {
     if (cmd !== 'serve') {
