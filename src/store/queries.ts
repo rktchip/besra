@@ -880,7 +880,14 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     .map((l) => /^-\s+(\S+)/.exec(l)?.[1] ?? '')
     .filter(Boolean);
   const unitTests = rawLinkedTests.filter((t) => !/(?:^|\/)e2e\/|\.e2e\./i.test(t));
-  const e2eTests = rawLinkedTests.filter((t) => /(?:^|\/)e2e\/|\.e2e\./i.test(t));
+  let e2eTests = rawLinkedTests.filter((t) => /(?:^|\/)e2e\/|\.e2e\./i.test(t));
+  // E2E suites drive the app over HTTP/UI without importing entity files directly; surface repo E2E specs too.
+  if (e2eTests.length === 0) {
+    const repoE2e = store.db
+      .prepare("SELECT rel_path FROM files WHERE layer = 'test' AND (rel_path LIKE '%/e2e/%' OR rel_path LIKE 'e2e/%' OR lower(rel_path) LIKE '%.e2e.%') ORDER BY rel_path LIMIT 3")
+      .all() as Array<{ rel_path: string }>;
+    e2eTests = repoE2e.map((r) => r.rel_path);
+  }
   const linkedTests: string[] = [];
   if (unitTests.length <= 2 && e2eTests.length === 0) {
     for (const ut of unitTests) linkedTests.push(`- ${ut}`);
