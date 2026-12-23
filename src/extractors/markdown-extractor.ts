@@ -201,7 +201,8 @@ export function extractMarkdownFile(
     current = null;
   };
 
-  const mdLinkRe = /\[[^\]]+\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  // Allow 1 level of balanced parens in paths (e.g., Next.js route groups like src/app/(app)/deal).
+  const mdLinkRe = /\[[^\]]+\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/g;
   const backtickRe = /`([A-Za-z_][A-Za-z0-9_.:/-]{3,})`/g;
 
   for (let i = fm.bodyStartLine; i < lines.length; i++) {

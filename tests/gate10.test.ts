@@ -7,7 +7,7 @@ import { afterEach, describe, it } from 'node:test';
 import { closeAllStores, openRepoStore } from '../src/adapters/sqlite-store.js';
 import { hasValidTreeStamp, runArchCheck } from '../src/checks/engine.js';
 import { evaluatePreToolGuard } from '../src/cli/guard.js';
-import { runBesraInit } from '../src/cli/init.js';
+import { runBesraInit, syncGlobalAgentConfigs } from '../src/cli/init.js';
 import { runBesraReport } from '../src/cli/report.js';
 import { runBesraSchemaDiff } from '../src/cli/schema-diff.js';
 import { buildTurnZeroSnapshot, runSessionStartFromPayload } from '../src/cli/session-start.js';
@@ -458,5 +458,46 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     const snap = await buildTurnZeroSnapshot(repo, { env });
     assert.ok(snap.includes('docs:'), `SessionStart should list indexed docs:\n${snap}`);
     assert.ok(snap.includes('docs/ARCHITECTURE_DECISIONS.md'), snap);
+  });
+
+  it('prevents real-repo false positives: Jaccard type_duplicate, balanced-paren doc links, and global config sync', async () => {
+    const repo = makeTempDir('besra-g10-fp2-');
+    const home = makeTempDir('besra-g10-sync-home-');
+    const dataDir = makeTempDir('besra-g10-sync-data-');
+    const env = { ...process.env, BESRA_HOME_OVERRIDE: home, BESRA_DATA_DIR: dataDir };
+
+    // Small 3-field join table DTO vs wide 10-field entity DTO must NOT trigger Jaccard type_duplicate.
+    fs.mkdirSync(path.join(repo, 'src', 'app', '(app)', 'deal'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'app', '(app)', 'deal', 'page.tsx'), 'export default function Page() { return null; }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'docs', 'ARCH.md'), '# Arch\nSee [deal page](../src/app/(app)/deal/page.tsx).\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'types.ts'),
+      [
+        'export interface UserProjectDto { id: number; user_id: number; project_id: number; }',
+        'export interface WideDealDto { id: number; user_id: number; project_id: number; title: string; size: string; suite: string; status: number; term: number; rate: number; notes: string; }',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const check = await runArchCheck(repo, { scope: 'all', env });
+    assert.equal(check.findings.some((f) => f.rule === 'type_duplicate'), false, `Small vs wide DTO false positive:\n${check.formatted}`);
+    assert.equal(check.findings.some((f) => f.rule === 'doc_drift'), false, `Balanced-paren doc link false positive:\n${check.formatted}`);
+
+    // syncGlobalAgentConfigs refreshes mcp_config.json + hooks.json while preserving --readonly
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ clients: ['antigravity'] }), 'utf8');
+    const agyDir = path.join(home, '.gemini', 'config');
+    fs.mkdirSync(agyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agyDir, 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { besra: { command: 'node', args: ['old.js', 'serve', '--readonly'] } } }),
+      'utf8',
+    );
+    const synced = syncGlobalAgentConfigs('/app/dist/bin/besra.js', env);
+    assert.ok(synced.some((a) => a.path.endsWith('mcp_config.json') && a.action === 'updated'));
+    assert.ok(synced.some((a) => a.path.endsWith('hooks.json') && a.action === 'created'));
+    const nextMcp = JSON.parse(fs.readFileSync(path.join(agyDir, 'mcp_config.json'), 'utf8'));
+    assert.ok(nextMcp.mcpServers.besra.args.includes('--readonly'));
+    assert.equal('read_slices' in nextMcp.mcpServers.besra.tools, false);
   });
 });

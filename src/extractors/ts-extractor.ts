@@ -207,7 +207,8 @@ function isLikelyStoreDecl(name: string, init: ts.Expression | undefined, sf: ts
   return STORE_NAME_RE.test(name) && (ts.isObjectLiteralExpression(init) || ts.isArrayLiteralExpression(init));
 }
 const BUILTIN_ENV_KEYS = new Set(['NODE_ENV', 'MODE', 'DEV', 'PROD', 'BASE_URL', 'SSR']);
-const SERVER_ONLY_MODS = new Set(['server-only', 'node:sqlite', 'sqlite3', 'better-sqlite3', 'pg', 'mysql2', '@prisma/client', 'drizzle-orm']);
+const SERVER_ONLY_MODS = new Set(['server-only', 'node:sqlite', 'node:fs', 'node:child_process', 'sqlite3', 'better-sqlite3', 'pg', 'mysql2', '@prisma/client', 'drizzle-orm']);
+const SERVER_ONLY_IMPORT_RE = /(?:^|\r?\n)\s*import\s+['"]server-only['"]\s*;?/;
 
 function hasLeadingDirective(source: string, directive: 'use client' | 'use server'): boolean {
   const head = source.slice(0, 220).replace(/^\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\r\n]*\r?\n\s*)*/, '');
@@ -421,8 +422,19 @@ export function extractTsFile(
       const mod = st.moduleSpecifier.text;
       const line = getLine(sf, st.getStart(sf));
       const resolved = resolveTsImport(repoRoot, absFile, mod);
+      const clause = st.importClause;
+      const isTypeOnlyImport =
+        Boolean(clause?.isTypeOnly) ||
+        Boolean(
+          clause &&
+            !clause.name &&
+            clause.namedBindings &&
+            ts.isNamedImports(clause.namedBindings) &&
+            clause.namedBindings.elements.length > 0 &&
+            clause.namedBindings.elements.every((el) => el.isTypeOnly),
+        );
       edges.push({ toFqn: resolved ?? mod, kind: 'imports', line });
-      if (isClientFile) {
+      if (isClientFile && !isTypeOnlyImport) {
         if (SERVER_ONLY_MODS.has(mod) || mod.startsWith('drizzle-orm/')) {
           hygieneIssues.push({ kind: 'client_server_leak', line, snippet: `'use client' imports server-only "${mod}"` });
         } else if (resolved) {
@@ -430,10 +442,13 @@ export function extractTsFile(
             const targetAbs = path.resolve(repoRoot, resolved);
             const fd = fs.openSync(targetAbs, 'r');
             try {
-              const buf = Buffer.alloc(160);
+              const buf = Buffer.alloc(512);
               const n = fs.readSync(fd, buf, 0, buf.length, 0);
-              if (hasLeadingDirective(buf.subarray(0, n).toString('utf8'), 'use server')) {
-                hygieneIssues.push({ kind: 'client_server_leak', line, snippet: `'use client' imports 'use server' module "${resolved}"` });
+              const head = buf.subarray(0, n).toString('utf8');
+              // Note: `'use server'` Server Actions ARE legal to import from `'use client'` in Next.js;
+              // only `import 'server-only'` runtime imports violate the client/server boundary.
+              if (SERVER_ONLY_IMPORT_RE.test(head)) {
+                hygieneIssues.push({ kind: 'client_server_leak', line, snippet: `'use client' imports server-only module "${resolved}"` });
               }
             } finally {
               fs.closeSync(fd);
@@ -443,7 +458,6 @@ export function extractTsFile(
           }
         }
       }
-      const clause = st.importClause;
       if (clause?.name) {
         const nm = clause.name.text;
         if (/(?:Dto|Entity|Model|Schema)$/.test(nm)) importedEntityStems.add(normalizeEntityName(nm));

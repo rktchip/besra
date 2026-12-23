@@ -79,7 +79,7 @@ function stripLargeSqlDataRows(source: string): string {
       continue;
     }
     const trimmed = line.trimStart();
-    if (/^(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|LOCK\s+TABLES|UNLOCK\s+TABLES)\b/i.test(trimmed)) {
+    if (/^(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|LOCK\s+TABLES|UNLOCK\s+TABLES|\/\*!\d+)/i.test(trimmed)) {
       out.push('');
       continue;
     }
@@ -93,18 +93,22 @@ function stripLargeSqlDataRows(source: string): string {
   return out.join('\n');
 }
 
-function isOnlySqliteExtensionErrors(root: SyntaxNode): boolean {
+function isOnlyDialectExtensionErrors(root: SyntaxNode, isDumpFile: boolean): boolean {
   let sawError = false;
-  let allSqliteExt = true;
+  let allDialect = true;
   const visit = (node: SyntaxNode): void => {
-    if (!allSqliteExt) return;
+    if (!allDialect) return;
     if (node.type === 'ERROR' || node.isMissing) {
       sawError = true;
       const text = node.text;
       const parentText = node.parent?.text ?? '';
       const combined = `${parentText}\n${text}`;
-      if (!/\bCREATE\s+VIRTUAL\s+TABLE\b|\bUSING\s+fts\d\b|\bPRAGMA\b/i.test(combined)) {
-        allSqliteExt = false;
+      const isSqlite = /\bCREATE\s+VIRTUAL\s+TABLE\b|\bUSING\s+fts\d\b|\bPRAGMA\b/i.test(combined);
+      const isMysqlDump =
+        isDumpFile &&
+        /\bENGINE\s*=|\bAUTO_INCREMENT\b|\bDEFAULT\s+CHARSET\b|\bCOLLATE\b|\bKEY\s+`|\bCONSTRAINT\s+`|\bSET\s+@|\/\*!\d+/i.test(combined);
+      if (!isSqlite && !isMysqlDump) {
+        allDialect = false;
       }
       return;
     }
@@ -116,7 +120,7 @@ function isOnlySqliteExtensionErrors(root: SyntaxNode): boolean {
     }
   };
   visit(root);
-  return sawError && allSqliteExt;
+  return sawError && allDialect;
 }
 
 export async function extractSqlFile(
@@ -214,8 +218,9 @@ export async function extractSqlFile(
       });
     }
 
+    const isDumpFile = source.length > LARGE_SQL_BYTES || /\/\*!\d+|mysqldump|LOCK\s+TABLES/i.test(source.slice(0, 4096));
     const hasRealError =
-      root.hasError && !(entities.length > 0 && isOnlySqliteExtensionErrors(root));
+      root.hasError && !(entities.length > 0 && isOnlyDialectExtensionErrors(root, isDumpFile));
 
     return {
       relPath,

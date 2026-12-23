@@ -66,7 +66,7 @@ async function main(): Promise<void> {
     { runDiffVerify },
     { runBesraDoctor },
     { evaluatePreToolGuard, runPostEditGuard },
-    { runBesraInit, ALL_CLIENT_NAMES },
+    { runBesraInit, syncGlobalAgentConfigs, ALL_CLIENT_NAMES },
     { runBesraReport },
     { runBesraSchemaDiff },
     { ensureRepoSynced },
@@ -448,6 +448,14 @@ async function main(): Promise<void> {
         windowsHide: true,
         shell: process.platform === 'win32',
       });
+      const entryScript = path.join(appRoot, 'dist', 'bin', 'besra.js');
+      const synced = syncGlobalAgentConfigs(entryScript);
+      const changed = synced.filter((a) => a.action !== 'kept');
+      if (changed.length > 0) {
+        process.stdout.write(
+          `Synced global configs: ${changed.map((c) => `[${c.client}] ${c.action} ${path.basename(c.path)}`).join(', ')}\n`,
+        );
+      }
       process.stdout.write(
         `Upgraded Besra (${beforeSha} -> ${afterSha}).\n` +
           `IMPORTANT: Restart your AI IDE or reconnect Besra MCP to load the updated server.\n`,

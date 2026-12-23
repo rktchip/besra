@@ -229,7 +229,9 @@ export async function extractPhpFile(
           /\/models\//i.test(relPath) ||
           /\bextends\s+(?:\\?[A-Za-z0-9_\\]+\\)?(?:Model|CActiveRecord|ActiveRecord)\b/.test(classHeaderText);
 
-        // Parse PHPDoc `@property <type> $<name>` columns (Yii, Doctrine, Cake, Eloquent IDE helpers).
+        // Parse PHPDoc `@property <scalar> $<name>` columns (Yii, Doctrine, Cake, Eloquent IDE helpers).
+        // Skip class/array relation types (e.g. `Comment[]`, `Tracker`) and tag as `phpdoc:` so
+        // virtual getters don't trigger false schema_drift errors while remaining visible on entity cards.
         if (isModel) {
           const docWindow = source.slice(Math.max(0, node.startIndex - 4000), node.startIndex);
           const lastDocStart = docWindow.lastIndexOf('/**');
@@ -240,8 +242,9 @@ export async function extractPhpFile(
             while ((pm = propRe.exec(docBlock)) !== null) {
               const pType = pm[1]!;
               const pName = pm[2]!;
+              if (/\[\]$/.test(pType) || /^[A-Z]/.test(pType) || pType.toLowerCase() === 'array') continue;
               if (!props.some((p) => p.name === pName)) {
-                props.push({ name: pName, type: pType, required: !/null|\?/i.test(pType) });
+                props.push({ name: pName, type: `phpdoc:${pType}`, required: !/null|\?/i.test(pType) });
               }
             }
           }
@@ -268,7 +271,9 @@ export async function extractPhpFile(
                   fillable = extractStringArrayLiterals(init);
                   isModel = true;
                 } else if (propName && propName !== 'table' && propName !== 'fillable') {
-                  props.push({ name: propName, type: propType, required });
+                  // Untyped PHP properties (e.g. Yii `public $is_multiple = false;`) are usually view/form state, not DB columns.
+                  const effType = typeNode ? propType : 'phpdoc:untyped';
+                  props.push({ name: propName, type: effType, required });
                 }
               }
             } else if (member.type === 'method_declaration') {

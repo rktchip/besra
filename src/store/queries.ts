@@ -1993,14 +1993,23 @@ export function queryImpact(
     }
   }
 
+  // Skip expanding hops 2-3 through extreme God Nodes (degree >= 25, e.g. generated pb-types.ts / auth.ts)
+  // so blast radius and Affected Tests stay tightly scoped instead of pulling the whole repo.
+  const hubRows = store.db
+    .prepare('SELECT file_id FROM communities WHERE degree >= 25')
+    .all() as Array<{ file_id: number }>;
+  const godNodeIds = new Set<number>(hubRows.map((r) => Number(r.file_id)));
+
   for (let depth = 1; depth <= 3 && frontier.length > 0; depth++) {
-    const ph = frontier.map(() => '?').join(',');
+    const expandFrontier = depth === 1 ? frontier : frontier.filter((fid) => !godNodeIds.has(fid));
+    if (expandFrontier.length === 0) break;
+    const ph = expandFrontier.map(() => '?').join(',');
     const rev = store.db
       .prepare(
         `SELECT DISTINCT from_file_id, kind FROM edges
          WHERE kind IN ('imports','calls') AND to_file_id IN (${ph})`,
       )
-      .all(...frontier) as Array<{ from_file_id: number; kind: string }>;
+      .all(...expandFrontier) as Array<{ from_file_id: number; kind: string }>;
     const diRev = store.db
       .prepare(
         `SELECT DISTINCT inj.from_file_id, 'injects_di' AS kind
@@ -2008,7 +2017,7 @@ export function queryImpact(
          JOIN edges inj ON inj.kind = 'injects_di' AND inj.to_fqn = prov.to_fqn
          WHERE prov.kind = 'provides_di' AND prov.from_file_id IN (${ph})`,
       )
-      .all(...frontier) as Array<{ from_file_id: number; kind: string }>;
+      .all(...expandFrontier) as Array<{ from_file_id: number; kind: string }>;
     const next: number[] = [];
     for (const r of [...rev, ...diRev]) {
       const fid = Number(r.from_file_id);
@@ -2057,9 +2066,33 @@ export function queryImpact(
     .slice(0, 4)
     .map((g) => `- ${g.relPath} (deg=${g.degree}, bridge=${g.bridge})`);
 
-  const allPaths = allIds.map((id) => fileInfo.get(id)?.relPath ?? '').filter(Boolean);
-  const whyDocs = queryWhyDocs(store, allIds, [q], seedEntityNorms, 3, 88);
-  const linkedTests = queryLinkedTests(store, allIds, allPaths, [q], seedEntityNorms, 4);
+  // Prioritize Affected Tests by hop distance (Hop-1 direct test dependents FIRST, then Hop-2, then stem fallback).
+  const hopSortedTests: string[] = [];
+  const seenTests = new Set<string>();
+  const addTest = (rel: string): void => {
+    if (!seenTests.has(rel)) {
+      seenTests.add(rel);
+      hopSortedTests.push(`- ${rel}`);
+    }
+  };
+  for (const id of [...seedFileIds, ...hop1Files.keys()]) {
+    const info = fileInfo.get(id);
+    if (info && info.layer === 'test') addTest(info.relPath);
+  }
+  const hop2Sorted = [...hop2PlusFiles.entries()].sort((a, b) => a[1] - b[1]);
+  for (const [id] of hop2Sorted) {
+    const info = fileInfo.get(id);
+    if (info && info.layer === 'test') addTest(info.relPath);
+  }
+  const nearIds = [...new Set([...seedFileIds, ...hop1Files.keys()])];
+  const nearPaths = nearIds.map((id) => fileInfo.get(id)?.relPath ?? '').filter(Boolean);
+  for (const lt of queryLinkedTests(store, nearIds, nearPaths, [q], seedEntityNorms, 6)) {
+    const m = /^-\s+(\S+)/.exec(lt);
+    if (m?.[1]) addTest(m[1]);
+    else if (lt.startsWith('Run:')) hopSortedTests.push(lt);
+  }
+  const linkedTests = hopSortedTests.slice(0, 5);
+  const whyDocs = queryWhyDocs(store, nearIds, [q], seedEntityNorms, 3, 88);
 
   return packCardSections(
     `# Besra Impact: ${q} (${allIds.length} files in blast radius)`,

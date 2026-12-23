@@ -256,11 +256,13 @@ describe('Gate 9D — Web & Android Seams + Pure-WASM Check Depth', () => {
     const repo = makeTempDir('besra-g9-seams-');
     const { env } = makeTempEnv();
 
-    // Web seams (real .env air-gapped)
+    // Web seams (real .env air-gapped; `'use server'` actions are valid client imports, `import 'server-only'` is illegal!)
     fs.writeFileSync(path.join(repo, '.env'), 'SECRET_KEY=supersecret\n', 'utf8');
     fs.writeFileSync(path.join(repo, '.env.example'), 'PUBLIC_URL=\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'actions.ts'), "'use server';\nexport async function save() { return process.env.MISSING_TOKEN; }\n", 'utf8');
-    fs.writeFileSync(path.join(repo, 'ClientForm.tsx'), "'use client';\nimport { save } from './actions.js';\nexport function ClientForm() { return save; }\n", 'utf8');
+    fs.writeFileSync(path.join(repo, 'server-db.ts'), "import 'server-only';\nexport type DbRow = { id: number };\nexport function queryDb() { return []; }\n", 'utf8');
+    fs.writeFileSync(path.join(repo, 'ValidClient.tsx'), "'use client';\nimport { save } from './actions.js';\nimport type { DbRow } from './server-db.js';\nexport function ValidClient(r: DbRow) { return save(r); }\n", 'utf8');
+    fs.writeFileSync(path.join(repo, 'ClientForm.tsx'), "'use client';\nimport { queryDb } from './server-db.js';\nexport function ClientForm() { return queryDb; }\n", 'utf8');
 
     // Android seams: Gradle cycle + Hilt DI + Compose Nav
     fs.mkdirSync(path.join(repo, 'feat-a'), { recursive: true });
@@ -288,6 +290,7 @@ describe('Gate 9D — Web & Android Seams + Pure-WASM Check Depth', () => {
     assert.ok(check.findings.some((f) => f.rule === 'env_drift' && f.message.includes('MISSING_TOKEN')), check.formatted);
     assert.equal(check.formatted.includes('supersecret'), false);
     assert.ok(check.findings.some((f) => f.rule === 'client_server_boundary' && f.file === 'ClientForm.tsx'), check.formatted);
+    assert.equal(check.findings.some((f) => f.rule === 'client_server_boundary' && f.file === 'ValidClient.tsx'), false, check.formatted);
     assert.ok(check.findings.some((f) => f.rule === 'cycle' && f.message.includes('build.gradle.kts')), check.formatted);
     // broken_nav_route is demoted to --profile strict
     assert.equal(check.findings.some((f) => f.rule === 'broken_nav_route'), false, check.formatted);

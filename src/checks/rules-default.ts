@@ -108,8 +108,12 @@ export function runDefaultChecks(
   }
 
   const byLang = new Map<string, typeof typeDupEntities>();
+  const apiDtoCountByFile = new Map<string, number>();
   for (const e of typeDupEntities) {
     if (e.source_kind === 'ai_schema' || AUTHORITATIVE_KINDS.has(e.source_kind)) continue;
+    if (e.source_kind === 'api_dto') {
+      apiDtoCountByFile.set(e.rel_path, (apiDtoCountByFile.get(e.rel_path) ?? 0) + 1);
+    }
     const list = byLang.get(e.lang) ?? [];
     list.push(e);
     byLang.set(e.lang, list);
@@ -122,6 +126,10 @@ export function runDefaultChecks(
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j]!;
         if (!inScope(a.rel_path) && !inScope(b.rel_path)) continue;
+        // Skip distinct generated DB-table DTOs inside a single schema-generated types file (e.g. pb-types.ts).
+        if (a.rel_path === b.rel_path && a.source_kind === 'api_dto' && (apiDtoCountByFile.get(a.rel_path) ?? 0) >= 8) {
+          continue;
+        }
         // Skip intentional Room @Entity + Kotlin DTO mirror pair
         if (
           a.norm_name === b.norm_name &&
@@ -136,7 +144,9 @@ export function runDefaultChecks(
         for (const fn of aFields) {
           if (bFields.has(fn)) overlap++;
         }
-        const ratio = overlap / Math.min(aFields.size, bFields.size);
+        // Use Jaccard similarity |A ∩ B| / |A ∪ B| so small join tables never false-match wide entities.
+        const union = aFields.size + bFields.size - overlap;
+        const ratio = union > 0 ? overlap / union : 0;
         if (ratio >= 0.75) {
           const pct = Math.round(ratio * 100);
           findings.push({
@@ -153,21 +163,26 @@ export function runDefaultChecks(
   }
 
   // 3. function_clone: (a) SQL HAVING exact norm_ast_hash match (>= 20 LOC),
-  //    (b) fuzzy k-shingle near-clone via 4-band MinHash LSH (>= 15 LOC, Jaccard >= 0.72).
+  //    (b) fuzzy k-shingle near-clone via 4-band MinHash LSH (>= 16 LOC, Jaccard >= 0.78).
+  //    Skip test files and pb_migrations (repetitive test setup & migration boilerplate).
   const dupHashes = store.db
     .prepare(
-      `SELECT norm_ast_hash FROM symbols
-       WHERE norm_ast_hash IS NOT NULL AND loc >= 20
-       GROUP BY norm_ast_hash HAVING COUNT(*) > 1`,
+      `SELECT s.norm_ast_hash FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE s.norm_ast_hash IS NOT NULL AND s.loc >= 20
+         AND f.layer != 'test' AND f.rel_path NOT LIKE '%pb_migrations/%'
+       GROUP BY s.norm_ast_hash HAVING COUNT(*) > 1`,
     )
     .all() as Array<{ norm_ast_hash: string }>;
 
   const reportedClonePairs = new Set<string>();
+  const reportedDupFns = new Set<string>();
   const recordClonePair = (aFile: string, aLine: number, aName: string, bFile: string, bLine: number, bName: string, bLoc: number, detail: string): void => {
-    const k1 = `${aFile}:${aLine}|${bFile}:${bLine}`;
-    const k2 = `${bFile}:${bLine}|${aFile}:${aLine}`;
-    if (reportedClonePairs.has(k1) || reportedClonePairs.has(k2)) return;
+    const dupKey = `${bFile}:${bLine}`;
+    const k1 = `${aFile}:${aLine}|${dupKey}`;
+    const k2 = `${dupKey}|${aFile}:${aLine}`;
+    if (reportedClonePairs.has(k1) || reportedClonePairs.has(k2) || reportedDupFns.has(dupKey)) return;
     reportedClonePairs.add(k1);
+    reportedDupFns.add(dupKey);
     findings.push({
       rule: 'function_clone',
       severity: 'warn',
@@ -183,6 +198,7 @@ export function runDefaultChecks(
       `SELECT s.name, s.start_line, s.norm_ast_hash, s.loc, f.rel_path
        FROM symbols s JOIN files f ON f.id = s.file_id
        WHERE s.norm_ast_hash = ? AND s.loc >= 20
+         AND f.layer != 'test' AND f.rel_path NOT LIKE '%pb_migrations/%'
        ORDER BY f.rel_path, s.start_line`,
     );
     for (const h of dupHashes) {
@@ -216,7 +232,8 @@ export function runDefaultChecks(
         .prepare(
           `SELECT s.id, s.name, s.start_line, s.loc, s.shingles_json, s.lsh_bands, f.rel_path
            FROM symbols s JOIN files f ON f.id = s.file_id
-           WHERE s.shingles_json IS NOT NULL AND s.lsh_bands IS NOT NULL AND s.loc >= 15
+           WHERE s.shingles_json IS NOT NULL AND s.lsh_bands IS NOT NULL AND s.loc >= 16
+             AND f.layer != 'test' AND f.rel_path NOT LIKE '%pb_migrations/%'
              AND f.rel_path IN (${[...changedFiles].map(() => '?').join(',') || "''"})`,
         )
         .all(...(changedFiles.size > 0 ? [...changedFiles] : [])) as Array<{
@@ -226,7 +243,8 @@ export function runDefaultChecks(
         .prepare(
           `SELECT s.id, s.name, s.start_line, s.loc, s.shingles_json, s.lsh_bands, f.rel_path
            FROM symbols s JOIN files f ON f.id = s.file_id
-           WHERE s.shingles_json IS NOT NULL AND s.lsh_bands IS NOT NULL AND s.loc >= 15
+           WHERE s.shingles_json IS NOT NULL AND s.lsh_bands IS NOT NULL AND s.loc >= 16
+             AND f.layer != 'test' AND f.rel_path NOT LIKE '%pb_migrations/%'
            ORDER BY f.rel_path, s.start_line`,
         )
         .all() as Array<{
@@ -248,7 +266,8 @@ export function runDefaultChecks(
           .prepare(
             `SELECT s.id, s.name, s.start_line, s.loc, s.shingles_json, s.lsh_bands, f.rel_path
              FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE s.shingles_json IS NOT NULL AND s.lsh_bands IS NOT NULL AND s.loc >= 15
+             WHERE s.shingles_json IS NOT NULL AND s.lsh_bands IS NOT NULL AND s.loc >= 16
+               AND f.layer != 'test' AND f.rel_path NOT LIKE '%pb_migrations/%'
                AND (${likeClause})
              LIMIT 400`,
           )
@@ -292,7 +311,7 @@ export function runDefaultChecks(
         const shB = getSh(c);
         if (shB.length < 4) continue;
         const sim = jaccardSets(shA, shB);
-        if (sim >= 0.72) {
+        if (sim >= 0.78) {
           const pct = Math.round(sim * 100);
           // Report the later file:line as duplicate for deterministic output.
           const tFirst = t.rel_path < c.rel_path || (t.rel_path === c.rel_path && t.start_line <= c.start_line);
@@ -506,6 +525,8 @@ export function runDefaultChecks(
       const isToolInput = /_TOOL$/i.test(consumer.name);
 
       for (const f of fields) {
+        // PHPDoc @property annotations routinely declare virtual getters/computed attributes; skip in schema_drift.
+        if (typeof f.type === 'string' && f.type.startsWith('phpdoc:')) continue;
         const lower = f.name.toLowerCase();
         // Allow canonical `<entity>_id` alias for primary key `id`.
         if (lower === `${normName}_id` && authFieldNames.has('id')) continue;

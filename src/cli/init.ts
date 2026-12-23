@@ -274,6 +274,55 @@ function writeCodexToml(
   return { client: 'codex', path: cfgPath, action: existed ? 'updated' : 'created' };
 }
 
+export function syncGlobalAgentConfigs(
+  entryScript: string,
+  env: NodeJS.ProcessEnv = process.env,
+): InitFileAction[] {
+  const actions: InitFileAction[] = [];
+  const homeDir = env.BESRA_HOME_OVERRIDE?.trim() || os.homedir();
+  const cfgPath = path.join(getBesraDataDir(env), 'config.json');
+  if (!fs.existsSync(cfgPath)) return actions;
+  let chosen: ConcreteBesraClient[] = [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { clients?: unknown };
+    if (Array.isArray(parsed.clients)) {
+      chosen = parsed.clients.filter((c): c is ConcreteBesraClient => typeof c === 'string' && c in CLIENT_SPECS);
+    }
+  } catch {
+    return actions;
+  }
+
+  for (const client of new Set(chosen)) {
+    const spec = CLIENT_SPECS[client];
+    if (spec.mcpScope !== 'home' || !spec.mcpPath) continue;
+    const targetCfg = path.join(homeDir, spec.mcpPath);
+    // Preserve existing user server flags (--readonly, --fast-kernel, --local-llm).
+    let readOnly = false;
+    let fastKernel = false;
+    let localLlm = false;
+    if (fs.existsSync(targetCfg)) {
+      try {
+        const raw = fs.readFileSync(targetCfg, 'utf8');
+        readOnly = raw.includes('--readonly');
+        fastKernel = raw.includes('--fast-kernel');
+        localLlm = raw.includes('--local-llm');
+      } catch {
+        // ignore
+      }
+    }
+    const mcpEntry = buildBesraMcpEntry(entryScript, { readOnly, fastKernel, localLlm });
+    if (spec.mcpFormat === 'toml') {
+      actions.push(writeCodexToml(targetCfg, mcpEntry));
+    } else {
+      actions.push(writeMcpJson(targetCfg, mcpEntry, client, spec.mcpFormat ?? 'json'));
+      if (client === 'antigravity') {
+        actions.push(writeAntigravitySessionHook(path.join(homeDir, '.gemini', 'config', 'hooks.json'), entryScript));
+      }
+    }
+  }
+  return actions;
+}
+
 export function resolveTargetClients(
   rawClient: BesraClient | undefined,
   repoRoot: string,

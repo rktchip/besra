@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { runChecks, type CheckCommandSpec, type RunChecksInput } from '../adapters/agy-fast.js';
 import { openRepoStore } from '../adapters/sqlite-store.js';
 import { detectGitChangedFiles, runArchCheck } from '../checks/engine.js';
@@ -23,6 +25,27 @@ export interface BesraRunChecksInput extends Partial<Omit<RunChecksInput, 'comma
   profile?: BesraProfile;
 }
 
+function detectJsTestRunner(repoRoot: string, testScript: string | undefined): 'vitest' | 'jest' | 'node' {
+  const s = (testScript ?? '').toLowerCase();
+  if (s.includes('vitest')) return 'vitest';
+  if (s.includes('jest')) return 'jest';
+  const pkgPath = path.join(repoRoot, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const all = { ...pkg.dependencies, ...pkg.devDependencies };
+      if (all.vitest) return 'vitest';
+      if (all.jest) return 'jest';
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+  return 'node';
+}
+
 function buildAffectedTestCommands(
   repoRoot: string,
   env?: NodeJS.ProcessEnv,
@@ -39,12 +62,25 @@ function buildAffectedTestCommands(
     .map((l) => /^-\s+(\S+)/.exec(l)?.[1] ?? '')
     .filter((f) => f && !f.startsWith('Run:'));
   const unique = [...new Set(testFiles)];
+  const manifest = extractRuntimeManifest(repoRoot);
   const cmds: CheckCommandSpec[] = [];
-  const jsTests = unique.filter((f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f));
+  const jsUnitTests = unique.filter(
+    (f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f) && !/(?:^|\/)e2e\/|\.e2e\./i.test(f),
+  );
   const pyTests = unique.filter((f) => /(?:^|\/)test_[^/]+\.py$|_test\.py$/.test(f));
   const goTests = unique.filter((f) => /_test\.go$/.test(f));
-  if (jsTests.length > 0) {
-    cmds.push({ name: 'affected-node-tests', command: `node --no-warnings=ExperimentalWarning --test ${jsTests.map((f) => `"${f}"`).join(' ')}` });
+  if (jsUnitTests.length > 0) {
+    const quoted = jsUnitTests.map((f) => `"${f}"`).join(' ');
+    const runner = detectJsTestRunner(repoRoot, manifest.scripts.test);
+    if (runner === 'vitest') {
+      cmds.push({ name: 'affected-vitest', command: `npx vitest run ${quoted}` });
+    } else if (runner === 'jest') {
+      cmds.push({ name: 'affected-jest', command: `npx jest ${quoted}` });
+    } else if (jsUnitTests.some((f) => /\.[cm]?tsx?$/.test(f)) && manifest.scripts.test) {
+      cmds.push({ name: 'affected-manifest-test', command: manifest.scripts.test });
+    } else {
+      cmds.push({ name: 'affected-node-tests', command: `node --no-warnings=ExperimentalWarning --test ${quoted}` });
+    }
   }
   if (pyTests.length > 0) {
     cmds.push({ name: 'affected-pytest', command: `pytest ${pyTests.map((f) => `"${f}"`).join(' ')}` });
@@ -53,9 +89,8 @@ function buildAffectedTestCommands(
     const pkgs = [...new Set(goTests.map((f) => `./${f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.'}`))];
     cmds.push({ name: 'affected-go-tests', command: `go test ${pkgs.join(' ')}` });
   }
-  if (cmds.length === 0) {
-    const manifest = extractRuntimeManifest(repoRoot);
-    if (manifest.scripts.test) cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
+  if (cmds.length === 0 && manifest.scripts.test) {
+    cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
   }
   return cmds;
 }
