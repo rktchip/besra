@@ -26,6 +26,12 @@ const MAX_STDIN_BYTES = 256 * 1024;
 const MAX_SNAPSHOT_BYTES = 1380;
 const TREE_SKIP_DIRS = new Set([
   '.git',
+  '.besra',
+  '.cursor',
+  '.gemini',
+  '.claude',
+  '.codex',
+  '.windsurf',
   'node_modules',
   '.next',
   '.nuxt',
@@ -35,6 +41,9 @@ const TREE_SKIP_DIRS = new Set([
   '.turbo',
   '.cache',
   'coverage',
+  'test-results',
+  'playwright-report',
+  'screenshots',
   '__pycache__',
   '.venv',
   'venv',
@@ -42,6 +51,15 @@ const TREE_SKIP_DIRS = new Set([
   '.gradle',
   '.idea',
   '.vs',
+]);
+const TREE_SKIP_FILES = new Set([
+  '.mcp.json',
+  '.gitignore',
+  '.dockerignore',
+  'AGENTS.md',
+  'CLAUDE.md',
+  'GEMINI.md',
+  'next-env.d.ts',
 ]);
 
 function readId(a: unknown, b: unknown): string | null {
@@ -120,6 +138,7 @@ function readTopLevelTree(repoRoot: string, maxEntries = 24): string {
       if (TREE_SKIP_DIRS.has(e.name)) continue;
       dirs.push(`${e.name}/`);
     } else if (e.isFile()) {
+      if (TREE_SKIP_FILES.has(e.name)) continue;
       files.push(e.name);
     }
   }
