@@ -1,23 +1,27 @@
 /**
- * Opt-in adapter wrapping vendor/spannercg-local-win's prebuilt codegraph-kernel.node.
- * MIT License — Copyright (c) 2026 Google LLC; Copyright (c) 2026 Colby Mchenry
+ * Opt-in adapter for Besra's native Rust extraction kernel (`besra-kernel.node`).
+ * MIT License — Copyright (c) 2026 Besra Contributors; core AST walkers adapted from
+ * MIT codegraph-kernel (Copyright (c) 2026 Google LLC; Copyright (c) 2026 Colby Mchenry).
  *
  * Rules:
- * - Default OFF (enabled only via --fast-kernel or .besra.json "fastKernel": true).
- * - NEVER compiles Rust and NEVER copies .node binaries into Besra's node_modules.
- * - Falls back silently to WASM on marker-bearing files, changed files in arch_check,
- *   parse errors, ABI mismatches, or missing binaries.
+ * - Default OFF (enabled only via --fast-kernel or .besra.json "fastKernel": true, when ALLOW_NATIVE_BINARY !== false).
+ * - NEVER compiles Rust during npm install and NEVER copies .node binaries into Besra's node_modules.
+ * - Falls back silently to pure WASM on framework/entity marker-bearing files, changed files
+ *   when forced, parse errors, ABI mismatches, or missing binaries.
  */
 
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { getDataDir, inferLayer, type SupportedLang } from '../core/paths.js';
+import { resolveLocalInclude } from '../extractors/cpp-extractor.js';
 import {
   countLines,
   sha1Hex,
+  type EdgeKind,
   type ExtractedEdge,
   type ExtractedFileRecord,
+  type ExtractedLoopIo,
   type ExtractedSymbol,
   type SymbolKind,
 } from '../extractors/protocol.js';
@@ -39,9 +43,53 @@ interface KernelBuffers {
   arena: Buffer;
 }
 
+interface BesraNativeSymbol {
+  fqn: string;
+  name: string;
+  kind: string;
+  signature: string;
+  startLine: number;
+  endLine: number;
+  isExported: boolean;
+  loc: number;
+  bodyHash?: string;
+  normAstHash?: string;
+  shingles?: string[];
+  lshBands?: string;
+}
+
+interface BesraNativeEdge {
+  fromSymbolFqn?: string;
+  toFqn: string;
+  kind: string;
+  line: number;
+}
+
+interface BesraNativeInclude {
+  path: string;
+  line: number;
+}
+
+interface BesraNativeLoopIo {
+  symbolFqn?: string;
+  line: number;
+  ioKind: string;
+  snippet: string;
+}
+
+interface BesraNativeResult {
+  parseError?: string;
+  isCuda: boolean;
+  symbols: BesraNativeSymbol[];
+  edges: BesraNativeEdge[];
+  includes: BesraNativeInclude[];
+  loopIoSites: BesraNativeLoopIo[];
+}
+
 interface KernelContractInfo {
   abiVersion: number;
   kernelVersion: string;
+  besraNative?: boolean;
   nodeKinds: string[];
   edgeKinds: string[];
   languages: string[];
@@ -49,6 +97,7 @@ interface KernelContractInfo {
 
 interface NativeKernelModule {
   extractFile(filePath: string, content: string, language: string): KernelBuffers;
+  extractBesraFile?(filePath: string, content: string, language: string): BesraNativeResult;
   contractInfo(): KernelContractInfo;
 }
 
@@ -57,6 +106,7 @@ export interface RustKernelProbeResult {
   path: string | null;
   kernelVersion: string | null;
   abiVersion: number | null;
+  besraNative: boolean;
   languages: string[];
   reason?: string;
 }
@@ -80,14 +130,9 @@ export function candidateKernelPaths(
   const besraRoot = path.resolve(import.meta.dirname, '..', '..', '..');
   const rootForJoin = platform === 'win32' ? besraRoot : besraRoot.replaceAll('\\', '/');
   candidates.push(
-    joinPath(rootForJoin, 'vendor', 'spannercg-local-win', 'codegraph-kernel', 'prebuilds', platArch, 'codegraph-kernel.node'),
+    joinPath(rootForJoin, 'native', 'besra-kernel', 'prebuilds', platArch, 'besra-kernel.node'),
   );
-  candidates.push(joinPath(getDataDir(platform, env), 'kernel', platArch, 'codegraph-kernel.node'));
-  if (platform === 'win32' && env.LOCALAPPDATA) {
-    candidates.push(
-      path.win32.join(env.LOCALAPPDATA, 'spannercg-local-win', 'codegraph-kernel', 'prebuilds', platArch, 'codegraph-kernel.node'),
-    );
-  }
+  candidates.push(joinPath(getDataDir(platform, env), 'kernel', platArch, 'besra-kernel.node'));
   return candidates;
 }
 
@@ -100,13 +145,14 @@ function loadKernelCached(env: NodeJS.ProcessEnv = process.env): { mod: NativeKe
         path: null,
         kernelVersion: null,
         abiVersion: null,
+        besraNative: false,
         languages: [],
         reason: 'disabled via BESRA_KERNEL_DISABLE=1',
       },
     };
   }
 
-  const key = `${env.BESRA_KERNEL_PATH ?? ''}|${env.BESRA_DATA_DIR ?? ''}|${env.LOCALAPPDATA ?? ''}`;
+  const key = `${env.BESRA_KERNEL_PATH ?? ''}|${env.BESRA_DATA_DIR ?? ''}|${env.LOCALAPPDATA ?? ''}|${env.XDG_DATA_HOME ?? ''}`;
   const cached = probeCache.get(key);
   if (cached) return cached;
 
@@ -127,6 +173,7 @@ function loadKernelCached(env: NodeJS.ProcessEnv = process.env): { mod: NativeKe
             path: candidate,
             kernelVersion: contract.kernelVersion,
             abiVersion: contract.abiVersion,
+            besraNative: Boolean(contract.besraNative),
             languages: [],
             reason: `ABI mismatch (got ${contract.abiVersion}, expected ${EXPECTED_ABI_VERSION})`,
           },
@@ -141,6 +188,7 @@ function loadKernelCached(env: NodeJS.ProcessEnv = process.env): { mod: NativeKe
           path: candidate,
           kernelVersion: contract.kernelVersion,
           abiVersion: contract.abiVersion,
+          besraNative: Boolean(contract.besraNative),
           languages: contract.languages,
         },
       };
@@ -154,6 +202,7 @@ function loadKernelCached(env: NodeJS.ProcessEnv = process.env): { mod: NativeKe
           path: candidate,
           kernelVersion: null,
           abiVersion: null,
+          besraNative: false,
           languages: [],
           reason: err instanceof Error ? err.message : String(err),
         },
@@ -170,8 +219,9 @@ function loadKernelCached(env: NodeJS.ProcessEnv = process.env): { mod: NativeKe
       path: null,
       kernelVersion: null,
       abiVersion: null,
+      besraNative: false,
       languages: [],
-      reason: 'no prebuilt codegraph-kernel.node found (WASM fallback active)',
+      reason: 'no prebuilt besra-kernel.node found (WASM fallback active)',
     },
   };
   probeCache.set(key, missing);
@@ -199,11 +249,18 @@ export function canRouteToRustKernel(
   opts: { fastKernel?: boolean; forceWasm?: boolean; env?: NodeJS.ProcessEnv },
 ): boolean {
   if (!opts.fastKernel || opts.forceWasm) return false;
-  if (lang !== 'php' && lang !== 'kotlin' && lang !== 'java') return false;
   const loaded = loadKernelCached(opts.env);
   if (!loaded.mod || !loaded.info.languages.includes(lang)) return false;
 
-  // Keep Besra's custom signals intact by routing marker-bearing files to WASM.
+  const hasRichBesraApi = typeof loaded.mod.extractBesraFile === 'function';
+  // C and C++/CUDA route directly to Besra's native Rust kernel when extractBesraFile is available.
+  if ((lang === 'c' || lang === 'cpp') && hasRichBesraApi) {
+    return true;
+  }
+
+  if (lang !== 'php' && lang !== 'kotlin' && lang !== 'java') return false;
+
+  // Keep Besra's custom framework/ORM signals intact by routing marker-bearing files to WASM.
   if (lang === 'php') {
     if (PHP_MARKER_RE.test(source)) return false;
     if (source.includes('function ') && countLines(source) >= 20) return false;
@@ -238,13 +295,25 @@ function mapKernelKind(raw: string | undefined): SymbolKind {
       return 'method';
     case 'constant':
       return 'constant';
+    case 'route':
+      return 'route';
+    case 'composable':
+    case 'component':
+      return 'composable';
     default:
       return 'function';
   }
 }
 
+function mapEdgeKind(raw: string): EdgeKind | null {
+  if (raw === 'calls' || raw === 'imports' || raw === 'extends' || raw === 'implements') {
+    return raw;
+  }
+  return null;
+}
+
 export function tryExtractWithRustKernel(
-  _repoRoot: string,
+  repoRoot: string,
   relPath: string,
   source: string,
   stat: { mtimeMs: number; byteSize: number },
@@ -256,11 +325,89 @@ export function tryExtractWithRustKernel(
   if (!loaded.mod) return null;
 
   try {
+    if (typeof loaded.mod.extractBesraFile === 'function') {
+      const rich = loaded.mod.extractBesraFile(relPath, source, lang);
+      if (rich.parseError && !rich.isCuda && lang !== 'c' && lang !== 'cpp') {
+        return null;
+      }
+
+      const symbols: ExtractedSymbol[] = rich.symbols.map((s) => ({
+        fqn: s.fqn,
+        name: s.name,
+        kind: mapKernelKind(s.kind),
+        signature: s.signature,
+        startLine: s.startLine,
+        endLine: s.endLine,
+        isExported: s.isExported,
+        loc: Math.max(1, s.loc),
+        bodyHash: s.bodyHash ?? undefined,
+        normAstHash: s.normAstHash ?? undefined,
+        shingles: s.shingles && s.shingles.length > 0 ? s.shingles : undefined,
+        lshBands: s.lshBands ?? undefined,
+      }));
+
+      const edges: ExtractedEdge[] = [];
+      const absFile = path.join(repoRoot, relPath);
+      if (rich.includes.length > 0 && (lang === 'c' || lang === 'cpp')) {
+        for (const inc of rich.includes) {
+          const target = resolveLocalInclude(repoRoot, absFile, inc.path);
+          if (target && target !== relPath) {
+            edges.push({
+              toFqPath: target,
+              toFqn: inc.path,
+              kind: 'imports',
+              confidence: 'extracted',
+              line: inc.line,
+            });
+          }
+        }
+      }
+
+      for (const e of rich.edges) {
+        const mapped = mapEdgeKind(e.kind);
+        if (!mapped) continue;
+        if (mapped === 'imports' && (lang === 'c' || lang === 'cpp')) continue;
+        edges.push({
+          fromSymbolFqn: e.fromSymbolFqn ?? undefined,
+          toFqn: e.toFqn,
+          kind: mapped,
+          confidence: 'extracted',
+          line: Math.max(1, e.line),
+        });
+      }
+
+      const loopIoSites: ExtractedLoopIo[] = rich.loopIoSites.map((io) => ({
+        symbolFqn: io.symbolFqn ?? undefined,
+        line: io.line,
+        ioKind:
+          io.ioKind === 'http' || io.ioKind === 'orm_lazy' || io.ioKind === 'llm'
+            ? io.ioKind
+            : 'db_query',
+        snippet: io.snippet,
+      }));
+
+      return {
+        relPath,
+        lang,
+        mtimeMs: stat.mtimeMs,
+        byteSize: stat.byteSize,
+        contentHash: sha1Hex(source),
+        loc: countLines(source),
+        layer: inferLayer(relPath),
+        parseError: rich.parseError ?? null,
+        symbols,
+        edges,
+        entities: [],
+        entityRelations: [],
+        loopIoSites,
+      };
+    }
+
+    // Legacy raw-buffer fallback (only when extractBesraFile is absent)
     const contract = loaded.mod.contractInfo();
     const buffers = loaded.mod.extractFile(relPath, source, lang);
     if (!buffers || buffers.meta.length < META_SIZE) return null;
     if (buffers.meta.readUInt8(0) !== EXPECTED_ABI_VERSION) return null;
-    // Defer any file with syntax/parse errors back to canonical WASM extraction.
     if (buffers.meta.readUInt32LE(META_ERRORS_OFF) !== NONE) return null;
 
     const nodeCount = buffers.meta.readUInt32LE(META_NODE_COUNT);

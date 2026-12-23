@@ -12,6 +12,7 @@ AGENTS=""
 CLIENT=""
 READONLY=0
 LOCAL_LLM=0
+FAST_KERNEL=0
 NO_NATIVE_BINARY=0
 PROFILE="solo"
 MODE="mcp"
@@ -41,6 +42,7 @@ Usage: install.sh [options]
   --client SPEC         Alias for --agents
   --readonly            Register besra serve --readonly (4 tools)
   --local-llm           Register besra serve --local-llm (compact schemas)
+  --fast-kernel         Download and enable Besra native Rust kernel asset
   --no-native-binary    Force strict pure-JS/WASM mode (ALLOW_NATIVE_BINARY=false)
   --profile solo|strict Default profile for --repo-path init (default: solo)
   --mode mcp|cli        Init mode (default: mcp)
@@ -62,6 +64,7 @@ while [[ $# -gt 0 ]]; do
     --client) CLIENT="$2"; shift 2 ;;
     --readonly) READONLY=1; shift ;;
     --local-llm) LOCAL_LLM=1; shift ;;
+    --fast-kernel) FAST_KERNEL=1; shift ;;
     --no-native-binary) NO_NATIVE_BINARY=1; shift ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
@@ -102,6 +105,7 @@ manage_mcp() {
   BESRA_AGENTS="$AGENTS" \
   BESRA_READONLY="$READONLY" \
   BESRA_LOCAL_LLM="$LOCAL_LLM" \
+  BESRA_FAST_KERNEL="$FAST_KERNEL" \
   BESRA_NO_NATIVE_BINARY="$NO_NATIVE_BINARY" \
   node --input-type=module - <<'NODE_EOF'
 import fs from 'node:fs';
@@ -114,6 +118,7 @@ const entry = process.env.BESRA_ENTRY || '';
 const specRaw = (process.env.BESRA_AGENTS || 'auto').trim();
 const readOnly = process.env.BESRA_READONLY === '1';
 const localLlm = process.env.BESRA_LOCAL_LLM === '1';
+const fastKernel = process.env.BESRA_FAST_KERNEL === '1';
 const noNativeBinary = process.env.BESRA_NO_NATIVE_BINARY === '1' || /^(0|false|no|off)$/i.test(process.env.ALLOW_NATIVE_BINARY || '');
 
 const defs = [
@@ -305,6 +310,7 @@ const selected = resolveSelected();
 const serverArgs = ['--no-warnings=ExperimentalWarning', entry, 'serve'];
 if (readOnly) serverArgs.push('--readonly');
 if (noNativeBinary) serverArgs.push('--no-native-binary');
+else if (fastKernel) serverArgs.push('--fast-kernel');
 if (localLlm) serverArgs.push('--local-llm');
 
 let wired = 0;
@@ -407,13 +413,37 @@ else
   echo "3/5  npm ci + build + link  OK"
 fi
 
+# 3b. Optional Besra Rust kernel asset (outside node_modules under $DATA_DIR)
+if [[ "$FAST_KERNEL" -eq 1 && "$NO_NATIVE_BINARY" -eq 0 ]]; then
+  PLAT_OS="linux"
+  [[ "$OS_NAME" == "Darwin" ]] && PLAT_OS="darwin"
+  PLAT_ARCH="$(uname -m)"
+  case "$PLAT_ARCH" in
+    x86_64|amd64) PLAT_ARCH="x64" ;;
+    arm64|aarch64) PLAT_ARCH="arm64" ;;
+  esac
+  HOST_PLAT="${PLAT_OS}-${PLAT_ARCH}"
+  K_DEST="$DATA_DIR/kernel/$HOST_PLAT/besra-kernel.node"
+  K_LOCAL="$INSTALL_DIR/native/besra-kernel/prebuilds/$HOST_PLAT/besra-kernel.node"
+  if [[ -f "$K_LOCAL" ]]; then
+    mkdir -p "$(dirname "$K_DEST")"
+    cp -f "$K_LOCAL" "$K_DEST"
+  elif [[ ! -f "$K_DEST" ]]; then
+    ASSET_URL="https://github.com/rktchip/besra/releases/latest/download/besra-kernel-${HOST_PLAT}.node"
+    curl -fsSL "$ASSET_URL" -o "${K_DEST}.tmp" 2>/dev/null && mkdir -p "$(dirname "$K_DEST")" && mv -f "${K_DEST}.tmp" "$K_DEST" || rm -f "${K_DEST}.tmp"
+  fi
+fi
+
 # 4. Verify with besra doctor (+ optional --repo-path init)
-node --no-warnings=ExperimentalWarning "$BESRA_ENTRY" doctor --cwd "$INSTALL_DIR" >/dev/null
+DOC_ARGS=("doctor" "--cwd" "$INSTALL_DIR")
+if [[ "$FAST_KERNEL" -eq 1 && "$NO_NATIVE_BINARY" -eq 0 ]]; then DOC_ARGS+=("--fast-kernel"); fi
+node --no-warnings=ExperimentalWarning "$BESRA_ENTRY" "${DOC_ARGS[@]}" >/dev/null
 if [[ -n "$REPO_PATH" ]]; then
   INIT_ARGS=("--cwd" "$REPO_PATH" "--profile" "$PROFILE" "--mode" "$MODE")
   if [[ "$HOOKS" -eq 1 ]]; then INIT_ARGS+=("--hooks"); fi
   if [[ "$READONLY" -eq 1 ]]; then INIT_ARGS+=("--readonly"); fi
-  if [[ "$NO_NATIVE_BINARY" -eq 1 ]]; then INIT_ARGS+=("--no-native-binary"); fi
+  if [[ "$NO_NATIVE_BINARY" -eq 1 ]]; then INIT_ARGS+=("--no-native-binary");
+  elif [[ "$FAST_KERNEL" -eq 1 ]]; then INIT_ARGS+=("--fast-kernel"); fi
   if [[ "$LOCAL_LLM" -eq 1 ]]; then INIT_ARGS+=("--local-llm"); fi
   if [[ "$AGENTS" != "none" ]]; then INIT_ARGS+=("--client" "$AGENTS"); fi
   node --no-warnings=ExperimentalWarning "$BESRA_ENTRY" init "${INIT_ARGS[@]}" >/dev/null

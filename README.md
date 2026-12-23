@@ -63,7 +63,7 @@ Building real web, backend, CLI, or Android apps across multiple AI assistants (
 | Pillar | Heritage | What It Gives You |
 | :--- | :--- | :--- |
 | **Batched Execution Speed** | `agy-fast` | Parallel `batch_search`, deduped `read_slices`, atomic multi-file `apply_edits` with rollback + `besra undo`, parallel `run_checks` with failure condenser and 45 s soft timeout |
-| **Zero-Daemon Code Graph** | `spannercg-local-win` | Built-in `node:sqlite` (WAL + FTS5) + pure-WASM `web-tree-sitter`, lazy uncommitted-edit sync, SQL dump fast-path (`> 512 KB`), optional prebuilt Rust kernel (`--fast-kernel`) |
+| **Zero-Daemon Code Graph** | Besra Kernel & SQLite | Built-in `node:sqlite` (WAL + FTS5) + pure-WASM `web-tree-sitter`, lazy uncommitted-edit sync, SQL dump fast-path (`> 512 KB`), optional Besra Rust kernel release asset (`--fast-kernel`) |
 | **Deterministic Anti-Drift** | `tectum` | Changed-file `arch_check`, `--profile strict`, cross-file `broken_call` (TS + pure-WASM Python), anti-tamper guards, tree-SHA check stamps, and `--mode cli` (`0` schema tokens) |
 | **Knowledge & Continuity** | Built-in | Zero-LLM Markdown/ADR/decision memory (`.besra/decisions.md`), `extracted` vs `inferred` edge confidence, modularity reports (`GRAPH_REPORT.md`/`graph.html`), multi-repo federation, and `< 800 B` handoff cards |
 
@@ -332,7 +332,8 @@ besra doctor [--cwd <dir>] [--fast-kernel]
 ║  Permissive MIT / Apache-2.0 / Unlicense stack (THIRD_PARTY_NOTICES.md):   ║
 ║                                                                            ║
 ║    * agy-fast            (MIT)        Batched tool speed & MCP server      ║
-║    * spannercg-local-win (MIT)        SQLite WAL+FTS5 & PS1 installer base ║
+║    * besra-kernel        (MIT)        Native Rust AST + signal kernel     ║
+║    * codegraph/spannercg (MIT)        Adapted SQLite & AST walker base     ║
 ║    * tectum              (MIT)        Anti-drift checks & CLI discipline   ║
 ║    * web-tree-sitter     (MIT)        Pure-WASM polyglot parsing runtime   ║
 ║    * @repomix/tree-sitter-wasms       Prebuilt WASM grammar bundle         ║

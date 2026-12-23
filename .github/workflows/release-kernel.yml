@@ -1,0 +1,68 @@
+name: Release Besra Rust Kernel
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-kernel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            plat: win32-x64
+            target: x86_64-pc-windows-msvc
+            lib_name: besra_kernel.dll
+          - os: ubuntu-latest
+            plat: linux-x64
+            target: x86_64-unknown-linux-gnu
+            lib_name: libbesra_kernel.so
+          - os: macos-latest
+            plat: darwin-arm64
+            target: aarch64-apple-darwin
+            lib_name: libbesra_kernel.dylib
+          - os: macos-latest
+            plat: darwin-x64
+            target: x86_64-apple-darwin
+            lib_name: libbesra_kernel.dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build besra-kernel release cdylib
+        working-directory: native/besra-kernel
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Stage release asset & sha256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-assets | Out-Null
+          $src = "native/besra-kernel/target/${{ matrix.target }}/release/${{ matrix.lib_name }}"
+          $asset = "besra-kernel-${{ matrix.plat }}.node"
+          Copy-Item -Force $src "dist-assets/$asset"
+          $hash = (Get-FileHash -Algorithm SHA256 "dist-assets/$asset").Hash.ToLowerInvariant()
+          "$hash  $asset" | Out-File -FilePath "dist-assets/$asset.sha256" -Encoding ascii -NoNewline
+      - uses: actions/upload-artifact@v4
+        with:
+          name: besra-kernel-${{ matrix.plat }}
+          path: dist-assets/*
+
+  publish-release:
+    needs: build-kernel
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*

@@ -1,0 +1,122 @@
+// Besra native extraction kernel (MIT License).
+// Core per-language AST walkers adapted from MIT codegraph-kernel (Copyright 2026 Google LLC).
+// Enriched by besra_signals for Besra-specific hashes, LSH shingles, loop_io, and CUDA/C++ calls.
+
+#![deny(clippy::all)]
+
+mod besra_signals;
+mod buffers;
+mod ccpp;
+mod csharp;
+mod docstring;
+mod go;
+mod ids;
+mod java;
+mod kotlin;
+mod langs;
+mod php;
+mod python;
+mod rustlang;
+mod textutil;
+mod tsjs;
+
+use napi::bindgen_prelude::*;
+use napi_derive::napi;
+
+#[napi(object)]
+pub struct ExtractBuffers {
+    pub meta: Buffer,
+    pub nodes: Buffer,
+    pub edges: Buffer,
+    pub refs: Buffer,
+    pub arena: Buffer,
+}
+
+#[napi(object)]
+pub struct ContractInfo {
+    pub abi_version: u32,
+    pub kernel_version: String,
+    pub besra_native: bool,
+    pub node_kinds: Vec<String>,
+    pub edge_kinds: Vec<String>,
+    pub languages: Vec<String>,
+}
+
+#[napi(object)]
+pub struct GrammarInfo {
+    pub abi_version: u32,
+    pub node_kind_count: u32,
+    pub field_count: u32,
+    pub node_kinds: Vec<String>,
+    pub field_names: Vec<String>,
+}
+
+#[napi]
+pub fn contract_info() -> ContractInfo {
+    ContractInfo {
+        abi_version: buffers::KERNEL_ABI_VERSION as u32,
+        kernel_version: env!("CARGO_PKG_VERSION").to_string(),
+        besra_native: true,
+        node_kinds: buffers::NODE_KINDS.iter().map(|s| s.to_string()).collect(),
+        edge_kinds: buffers::EDGE_KINDS.iter().map(|s| s.to_string()).collect(),
+        languages: langs::LANGUAGES.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+#[napi]
+pub fn grammar_info(language: String) -> Option<GrammarInfo> {
+    let lang = langs::grammar_for(&language)?;
+    let node_kind_count = lang.node_kind_count();
+    let field_count = lang.field_count();
+    let node_kinds = (0..node_kind_count)
+        .map(|i| lang.node_kind_for_id(i as u16).unwrap_or("").to_string())
+        .collect();
+    let field_names = (1..=field_count)
+        .map(|i| lang.field_name_for_id(i as u16).unwrap_or("").to_string())
+        .collect();
+    Some(GrammarInfo {
+        abi_version: lang.abi_version() as u32,
+        node_kind_count: node_kind_count as u32,
+        field_count: field_count as u32,
+        node_kinds,
+        field_names,
+    })
+}
+
+fn run_raw_extract(file_path: &str, content: &str, language: &str) -> std::result::Result<buffers::EmitOut, String> {
+    match language {
+        "java" => java::extract(file_path, content),
+        "python" => python::extract(file_path, content),
+        "go" => go::extract(file_path, content),
+        "c" | "cpp" => ccpp::extract(file_path, content, language),
+        "rust" => rustlang::extract(file_path, content),
+        "csharp" => csharp::extract(file_path, content),
+        "php" => php::extract(file_path, content),
+        "kotlin" => kotlin::extract(file_path, content),
+        _ => tsjs::extract(file_path, content, language),
+    }
+}
+
+#[napi]
+pub fn extract_file(file_path: String, content: String, language: String) -> Result<ExtractBuffers> {
+    let out = run_raw_extract(&file_path, &content, &language).map_err(Error::from_reason)?;
+    Ok(ExtractBuffers {
+        meta: out.meta.into(),
+        nodes: out.nodes.into(),
+        edges: out.edges.into(),
+        refs: out.refs.into(),
+        arena: out.arena.into(),
+    })
+}
+
+#[napi]
+pub fn extract_besra_file(
+    file_path: String,
+    content: String,
+    language: String,
+) -> Result<besra_signals::BesraExtractResult> {
+    let (prepared, is_cuda) = besra_signals::prepare_cuda_if_needed(&file_path, &content, &language);
+    let out = run_raw_extract(&file_path, &prepared, &language).map_err(Error::from_reason)?;
+    besra_signals::enrich_from_emit(&file_path, &content, &language, out, &prepared, is_cuda)
+        .map_err(Error::from_reason)
+}

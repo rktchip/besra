@@ -4,6 +4,3 @@
 [submodule "vendor/tectum"]
 	path = vendor/tectum
 	url = https://github.com/rktchip/tectum.git
-[submodule "vendor/spannercg-local-win"]
-	path = vendor/spannercg-local-win
-	url = https://github.com/rktchip/spannercg-local-win.git

@@ -322,19 +322,20 @@ describe('Gate 5C — Cross-OS Paths, Rust Kernel Fallback, Multi-Host Init & In
     );
   });
 
-  it('prioritizes vendor/spannercg-local-win in rust-kernel and degrades cleanly when unavailable', async () => {
-    const winPaths = candidateKernelPaths({ LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local' }, 'win32', 'x64');
-    assert.ok(winPaths[0]!.includes('vendor') && winPaths[0]!.includes('spannercg-local-win'));
-    assert.ok(winPaths.some((p) => p.includes('AppData\\Local\\spannercg-local-win')));
+  it('prioritizes Besra native kernel prebuilds/release cache in rust-kernel and degrades cleanly when unavailable', async () => {
+    const winPaths = candidateKernelPaths({ BESRA_DATA_DIR: 'C:\\Users\\dev\\AppData\\Local\\besra' }, 'win32', 'x64');
+    assert.ok(winPaths[0]!.includes('native') && winPaths[0]!.includes('besra-kernel.node'));
+    assert.ok(winPaths.some((p) => p.includes('AppData\\Local\\besra\\kernel\\win32-x64\\besra-kernel.node')));
+    assert.equal(winPaths.some((p) => p.includes('spannercg-local-win')), false);
 
-    const macPaths = candidateKernelPaths({ LOCALAPPDATA: 'C:\\Ignored' }, 'darwin', 'arm64');
+    const macPaths = candidateKernelPaths({ BESRA_DATA_DIR: '/Users/dev/Library/Application Support/besra' }, 'darwin', 'arm64');
     assert.ok(macPaths[0]!.includes('darwin-arm64'));
-    assert.equal(macPaths.some((p) => p.includes('Ignored')), false);
+    assert.ok(macPaths.some((p) => p.endsWith('/kernel/darwin-arm64/besra-kernel.node')));
 
     resetRustKernelCache();
     const missingEnv = {
       ...process.env,
-      BESRA_KERNEL_PATH: path.join(os.tmpdir(), 'does-not-exist-codegraph-kernel.node'),
+      BESRA_KERNEL_PATH: path.join(os.tmpdir(), 'does-not-exist-besra-kernel.node'),
     };
     const probe = probeRustKernel(missingEnv);
     assert.equal(probe.available, false);

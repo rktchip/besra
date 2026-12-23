@@ -15,3 +15,5 @@ coverage/
 !.env.template
 *.log
 npm-debug.log*
+native/besra-kernel/target/
+native/besra-kernel/prebuilds/

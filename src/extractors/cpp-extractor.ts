@@ -55,7 +55,7 @@ function loadCompileDbIncludes(repoRoot: string): string[] {
   }
 }
 
-function resolveLocalInclude(repoRoot: string, absFile: string, includeName: string): string | null {
+export function resolveLocalInclude(repoRoot: string, absFile: string, includeName: string): string | null {
   const fileDir = path.dirname(absFile);
   const candidates = [
     path.join(fileDir, includeName),

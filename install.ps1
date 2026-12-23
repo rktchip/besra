@@ -1,7 +1,7 @@
 # ============================================================================
 # Besra Windows 11 Installer (one-line: irm https://raw.githubusercontent.com/rktchip/besra/master/install.ps1 | iex)
 #
-# Base template adapted from vendor/spannercg-local-win/install.ps1
+# Adapted from MIT installer UI helpers (Copyright (c) 2026 Colby Mchenry; Google LLC)
 # Derived commit: a7f799a7acc9563eeb20708a4ad2a63cb12e859f
 # MIT License - Copyright (c) 2026 Google LLC; Copyright (c) 2026 Colby Mchenry
 #
@@ -787,26 +787,20 @@ Show-Step 3 $step3Label "$buildNote ($step3Time)"
 # ============================================================================
 $kernelStatus = "pure WASM (default)"
 $kDestDir = Join-Path $DataDir "kernel\$hostPlat"
-$kDest = Join-Path $kDestDir "codegraph-kernel.node"
+$kDest = Join-Path $kDestDir "besra-kernel.node"
 $expectedSha = ""
 $resolvedKernel = ""
 if ($FastKernel) {
-  $kVendor = Join-Path $InstallDir "vendor\spannercg-local-win\codegraph-kernel\prebuilds\$hostPlat\codegraph-kernel.node"
-  $kLocal = Join-Path $env:LOCALAPPDATA "spannercg-local-win\codegraph-kernel\prebuilds\$hostPlat\codegraph-kernel.node"
-  if (Test-Path $kVendor) {
-    $resolvedKernel = $kVendor
-    $kernelStatus = "Rust kernel (vendor prebuild)"
+  $kLocalBuild = Join-Path $InstallDir "native\besra-kernel\prebuilds\$hostPlat\besra-kernel.node"
+  if (Test-Path $kLocalBuild) {
+    $resolvedKernel = $kLocalBuild
+    $kernelStatus = "Besra Rust kernel (local prebuild)"
   } elseif (Test-Path $kDest) {
     $resolvedKernel = $kDest
-    $kernelStatus = "Rust kernel (cached in data dir)"
-  } elseif (Test-Path $kLocal) {
-    New-Item -ItemType Directory -Force -Path $kDestDir | Out-Null
-    Copy-Item -Force $kLocal $kDest
-    $resolvedKernel = $kDest
-    $kernelStatus = "Rust kernel (reused local prebuild)"
+    $kernelStatus = "Besra Rust kernel (cached in data dir)"
   } else {
-    $assetName = "codegraph-kernel-$hostPlat.node"
-    $baseUrl = "https://github.com/rktchip/spannercg-local-win/releases/latest/download"
+    $assetName = "besra-kernel-$hostPlat.node"
+    $baseUrl = "https://github.com/rktchip/besra/releases/latest/download"
     $savedProg = $ProgressPreference
     try {
       $ProgressPreference = "SilentlyContinue"
@@ -822,7 +816,7 @@ if ($FastKernel) {
           New-Item -ItemType Directory -Force -Path $kDestDir | Out-Null
           Move-Item -Force $kTmp $kDest
           $resolvedKernel = $kDest
-          $kernelStatus = "Rust kernel (downloaded, sha256 ok)"
+          $kernelStatus = "Besra Rust kernel (downloaded, sha256 ok)"
         } finally {
           if (Test-Path $kTmp) { Remove-Item -Force $kTmp -ErrorAction SilentlyContinue }
         }

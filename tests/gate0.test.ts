@@ -145,14 +145,14 @@ describe('Gate 0 — TypeScript Compiler API parses TS fixtures cleanly', () => 
 });
 
 describe('Gate 0 — License audit & submodule integrity', () => {
-  it('records all 3 vendor submodules, LICENSE files, and current commit SHAs in THIRD_PARTY_NOTICES.md', () => {
+  it('records all active vendor submodules, LICENSE files, and current commit SHAs in THIRD_PARTY_NOTICES.md', () => {
     const gitmodulesPath = path.join(REPO_ROOT, '.gitmodules');
     const noticesPath = path.join(REPO_ROOT, 'THIRD_PARTY_NOTICES.md');
     const gitmodules = fs.readFileSync(gitmodulesPath, 'utf8');
     const notices = fs.readFileSync(noticesPath, 'utf8');
 
     const subPaths = [...gitmodules.matchAll(/^\s*path\s*=\s*(.+)$/gm)].map((m) => m[1]!.trim());
-    const expectedPaths = ['vendor/agy-fast', 'vendor/tectum', 'vendor/spannercg-local-win'];
+    const expectedPaths = ['vendor/agy-fast', 'vendor/tectum'];
     assert.deepEqual(subPaths, expectedPaths);
 
     for (const subPath of subPaths) {

@@ -1,16 +1,19 @@
 # Third-Party Notices
 
-Besra incorporates or adapts code and prebuilt WebAssembly grammars from the third-party repositories and npm packages listed below. All audited components use permissive licenses (MIT, Apache-2.0, or Unlicense); no copyleft dependencies are bundled.
+Besra incorporates or adapts code and prebuilt WebAssembly grammars from the permissive third-party repositories and npm packages listed below (MIT, Apache-2.0, or Unlicense). No copyleft dependencies are bundled.
 
 ## 1. Vendored Git Submodules (`vendor/*`)
 
-All three upstream repositories are linked read-only as Git submodules pointing to `rktchip/*` forks with `upstream` remotes configured (see `UPSTREAMS.json` and `UPSTREAM_FORKS.md`).
+Two upstream repositories are linked read-only as Git submodules pointing to `rktchip/*` forks with `upstream` remotes configured:
 
 | Submodule Path | Fork (`origin`) | Upstream (`upstream`) | Audited Commit SHA | License | Copyright Holder(s) | `NOTICE` File | Redistribution Obligations |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `vendor/agy-fast` | `https://github.com/rktchip/agy-fast.git` | `https://github.com/INK-Q/agy-fast.git` | `572a694ec7663db00077c046ba4ce729eb26e82d` | MIT | `Copyright (c) 2026 agy-fast contributors` | None | Retain copyright & MIT permission notice in adapted modules/adapters |
 | `vendor/tectum` | `https://github.com/rktchip/tectum.git` | `https://github.com/078sky/tectum.git` | `368e6bc0323024651aebdc02f2547ce00298b10d` | MIT | `Copyright (c) 2026 078sky` | None | Retain copyright & MIT permission notice in adapted modules/adapters |
-| `vendor/spannercg-local-win` | `https://github.com/rktchip/spannercg-local-win.git` | `https://github.com/cloudspannerecosystem/spannercg.git` | `a7f799a7acc9563eeb20708a4ad2a63cb12e859f` | MIT | `Copyright (c) 2026 Google LLC`; `Copyright (c) 2026 Colby Mchenry` | None | Retain copyright & MIT permission notice in adapted `install.ps1` and SQLite store adapter |
+
+### Adapted MIT Components (Integrated In-Tree)
+
+- **`native/besra-kernel/`, `src/adapters/sqlite-store.ts`, `install.ps1`:** Core Rust AST walkers, SQLite adapter base, and PowerShell installer helpers adapted from MIT `spannercg-local-win` / `codegraph-kernel` (`https://github.com/cloudspannerecosystem/spannercg.git`, commit `a7f799a7acc9563eeb20708a4ad2a63cb12e859f`, `Copyright (c) 2026 Google LLC; Copyright (c) 2026 Colby Mchenry`), extended and maintained natively in Besra as `besra-kernel` (distributed as Besra GitHub Release assets for opt-in `--fast-kernel`).
 
 ### Concept-Only Reference (Not Vendored)
 
@@ -18,7 +21,7 @@ All three upstream repositories are linked read-only as Git submodules pointing 
 
 ---
 
-## 2. Verbatim Submodule License Texts
+## 2. Verbatim Submodule & Adapted License Texts
 
 ### `vendor/agy-fast` (`572a694ec7663db00077c046ba4ce729eb26e82d`)
 
@@ -72,7 +75,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### `vendor/spannercg-local-win` (`a7f799a7acc9563eeb20708a4ad2a63cb12e859f`)
+### Adapted `codegraph-kernel` / `spannercg` Notice (`a7f799a7acc9563eeb20708a4ad2a63cb12e859f`)
 
 ```text
 MIT License
@@ -98,17 +101,3 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
-
----
-
-## 3. Pinned Runtime & Dev npm Dependencies
-
-| Package | Version | License | Role |
-| :--- | :--- | :--- | :--- |
-| `typescript` | `5.8.3` | Apache-2.0 | Compiler API extractor & TypeScript build |
-| `web-tree-sitter` | `0.27.3` | MIT | Pure WASM tree-sitter runtime (zero native build) |
-| `@repomix/tree-sitter-wasms` | `0.1.19` | Unlicense | Prebuilt WASM grammar bundle (built with `tree-sitter-cli@0.27.2`); includes upstream MIT grammars `tree-sitter-php@^0.24.2`, `tree-sitter-java@^0.23.5`, and `@tree-sitter-grammars/tree-sitter-kotlin@^1.1.0` |
-| `@lumis-sh/wasm-sql` | `0.26.8` | MIT | Prebuilt SQL WASM grammar (`tree-sitter-sql.wasm`, ABI 15; Leandro Pereira / Lumis, wrapping MIT `tree-sitter-sql`) |
-| `@types/node` *(dev)* | `22.20.8` | MIT | Node.js 22 LTS TypeScript type definitions |
-
-Node's built-in `node:sqlite` (SQLite 3.51.3 with WAL and FTS5 in Node v22.23.2) is provided directly by the Node.js runtime with zero native compilation.
