@@ -13,7 +13,8 @@ export type PacketQueryType =
   | 'callers_of'
   | 'callees_of'
   | 'writers_of'
-  | 'readers_of';
+  | 'readers_of'
+  | 'fills_of';
 
 export const PACKET_QUERY_TYPES = new Set<string>([
   'packet',
@@ -22,6 +23,7 @@ export const PACKET_QUERY_TYPES = new Set<string>([
   'callees_of',
   'writers_of',
   'readers_of',
+  'fills_of',
 ]);
 
 export interface PacketHelperDeps {
@@ -315,18 +317,55 @@ async function runServeRankedSweep(
     }
   }
 
-  const totalHidden = [...hiddenByFile.values()].reduce((a, b) => a + b, 0);
-  let hiddenFooter = '';
-  if (totalHidden > 0) {
-    const topHidden = [...hiddenByFile.entries()]
-      .sort((a, b) => deps.classifyPathRank(a[0]) - deps.classifyPathRank(b[0]) || b[1] - a[1])
-      .slice(0, 6)
-      .map(([f, n]) => `${f} (${n})`);
-    const extra = hiddenByFile.size - topHidden.length;
-    hiddenFooter = `... [${kept.length} shown; +${totalHidden} hidden across ${hiddenByFile.size} file(s): ${topHidden.join(', ')}${extra > 0 ? `, +${extra} more` : ''}]`;
-  }
-
+  const hiddenFooter = summarizeHiddenDistribution(kept.length, hiddenByFile, deps.classifyPathRank);
   return { kept, hiddenFooter, allMatchedFiles: rankedFiles };
+}
+
+function isDeclOrPrototypeLine(trimmed: string, bare: string): boolean {
+  const esc = escapeRegex(bare);
+  const declRe = new RegExp(
+    `^(?:template\\s*<[^>]*>\\s*)?(?:(?:inline|static|virtual|extern|constexpr|explicit|friend|__global__|__device__|__host__|__forceinline__)\\s+)*(?:void|bool|int|float|double|char|size_t|auto|[A-Za-z_][\\w:<>]*[*&]*)\\s+(?:[A-Za-z_][\\w:]*::)?${esc}\\s*\\([^)]*\\)\\s*(?:const\\s*)?(?:noexcept\\s*)?(?:override\\s*)?(?:=\\s*(?:0|default|delete)\\s*)?(?:;|\\{|$)`,
+  );
+  return declRe.test(trimmed);
+}
+
+function isTrivialNullWrite(lineText: string): boolean {
+  return /=\s*(?:nullptr|NULL|0|false|""|\{\})\s*;/.test(lineText);
+}
+
+function topDirArea(relPath: string): string {
+  const parts = relPath.replaceAll('\\', '/').split('/');
+  if (parts.length <= 1) return '.';
+  if (parts.length >= 3 && (parts[0] === 'src' || parts[0] === 'tests')) return `${parts[0]}/${parts[1]}`;
+  return parts[0]!;
+}
+
+export function summarizeHiddenDistribution(
+  shownCount: number,
+  hiddenByFile: ReadonlyMap<string, number>,
+  classifyPathRank: (relPath: string) => number,
+): string {
+  const totalHidden = [...hiddenByFile.values()].reduce((a, b) => a + b, 0);
+  if (totalHidden <= 0) return '';
+  const dirCounts = new Map<string, number>();
+  for (const [f, n] of hiddenByFile.entries()) {
+    const dir = topDirArea(f);
+    dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + n);
+  }
+  const topHidden = [...hiddenByFile.entries()]
+    .sort((a, b) => classifyPathRank(a[0]) - classifyPathRank(b[0]) || b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 6)
+    .map(([f, n]) => `${f} (${n})`);
+  const extra = hiddenByFile.size - topHidden.length;
+  const dirPart =
+    dirCounts.size >= 2
+      ? `; dirs: ${[...dirCounts.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 4)
+          .map(([d, n]) => `${d} (${n})`)
+          .join(', ')}`
+      : '';
+  return `... [${shownCount} shown; +${totalHidden} hidden across ${hiddenByFile.size} file(s): ${topHidden.join(', ')}${extra > 0 ? `, +${extra} more` : ''}${dirPart}]`;
 }
 
 export async function runPacketStyleQuery(opts: {
@@ -338,6 +377,7 @@ export async function runPacketStyleQuery(opts: {
   cwd: string;
   rawCwd: string;
   includeGenerated: boolean;
+  kind?: 'call' | 'decl' | 'ref';
   contextLines?: number;
   maxMatches?: number;
   budgetBytes: number;
@@ -353,6 +393,7 @@ export async function runPacketStyleQuery(opts: {
     cwd,
     rawCwd,
     includeGenerated,
+    kind = 'call',
     contextLines = 2,
     maxMatches = 8,
     budgetBytes,
@@ -427,7 +468,6 @@ export async function runPacketStyleQuery(opts: {
       out.push(`  L${c.line}: [${c.kind}] -> ${c.to_fqn}${c.target_file ? ` (${c.target_file})` : ''}`);
     }
     if (edgeCallees.length === 0) {
-      // Fallback: scan body lines directly so CUDA/macro syntax still shows calls.
       const lines = getFileLines(sym.rel_path);
       const callRe = /\b([A-Za-z_][A-Za-z0-9_:]*)(?:<[^>]*>)?\s*(?:<<<[^>]*>>>\s*)?\(/g;
       const seen = new Set<string>();
@@ -444,6 +484,105 @@ export async function runPacketStyleQuery(opts: {
       }
       if (seen.size === 0) out.push('  (no callees detected)');
     }
+    return enforceByteBudget(out.join('\n'), budgetBytes);
+  }
+
+  if (type === 'fills_of') {
+    const bareField = pattern.trim().split(/\.|->/).pop() ?? pattern.trim();
+    const esc = escapeRegex(bareField);
+    // 1. Find direct non-null writes AND output-arg / mutator calls passing `var` or `&var` (e.g. `moe_plan(w, ...)`, `cudaMalloc(&w.ex_ptr, ...)`).
+    const directAssignSweep = await runServeRankedSweep(
+      cwd,
+      {
+        type: 'regex',
+        pattern: `(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?:[^=]|$)|(?:->|\\.|\\b)${esc}(?:\\[[^\\]]*\\])?\\.(?:assign|fill|zero|push_back|emplace_back|resize|set)\\(`,
+        path: queryPath,
+        glob: baseGlob,
+      },
+      deps,
+      includeGenerated,
+      Math.max(12, maxMatches * 2),
+    );
+    const outArgSweep = await runServeRankedSweep(
+      cwd,
+      {
+        type: 'regex',
+        pattern: `\\b([A-Za-z_][A-Za-z0-9_:]*)\\s*\\([^)]*(?:&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}|(?:->|\\.|\\b)${esc}\\b)[^)]*\\)`,
+        path: queryPath,
+        glob: baseGlob,
+      },
+      deps,
+      includeGenerated,
+      Math.max(12, maxMatches * 2),
+    );
+
+    const out: string[] = [`## Query ${queryIndex} [fills_of] ${pattern}${scopeSuffix}`];
+    const directReal = directAssignSweep.kept.filter((h) => !isTrivialNullWrite(h.text));
+    const seenLines = new Set<string>();
+    for (const h of directReal.slice(0, maxMatches)) {
+      const k = `${h.relPath}:${h.line}`;
+      seenLines.add(k);
+      const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
+      const enc = info.sym ? ` [${info.sym.fqn}]` : '';
+      out.push(`- [direct_write] ${h.relPath}:${h.line}${enc} :: ${h.text.trim().slice(0, 110)}`);
+    }
+
+    // Check output-arg & struct-mutator calls (plus 2-hop look-inside matched callee when in repo).
+    const hop2Notes: string[] = [];
+    for (const h of outArgSweep.kept) {
+      const t = h.text.trim();
+      if (t.startsWith('//') || t.startsWith('#') || isDeclOrPrototypeLine(t, bareField)) continue;
+      const callM = /\b([A-Za-z_][A-Za-z0-9_:]*)\s*\(([^)]*)\)/.exec(t);
+      if (!callM?.[1]) continue;
+      const callee = callM[1];
+      if (SKIP_IDENT_RE.test(callee)) continue;
+      const hasAddrOf = new RegExp(`&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}\\b`).test(callM[2] ?? '');
+      const hasMutName = /^(?:fill|plan|init|setup|alloc|bind|build|prepare|compute|populate|set|load|cuda|moe)/i.test(
+        callee.split('::').pop() ?? callee,
+      );
+      if (!hasAddrOf && !hasMutName) continue;
+      const k = `${h.relPath}:${h.line}`;
+      if (seenLines.has(k)) continue;
+      seenLines.add(k);
+      const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
+      const enc = info.sym ? ` [${info.sym.fqn}]` : '';
+      out.push(`- [out_arg] ${h.relPath}:${h.line}${enc} -> ${callee}(${(callM[2] ?? '').slice(0, 80)})`);
+      const targetSyms = resolveMatchingSymbols(store, callee, rawCwd, cwd);
+      if (targetSyms.length > 0 && hop2Notes.length < 4) {
+        const tgt = targetSyms[0]!;
+        const tgtLines = getFileLines(tgt.rel_path);
+        const wRe = new RegExp(`(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?:[^=]|$)`);
+        for (let ln = tgt.start_line; ln <= tgt.end_line && ln <= tgtLines.length; ln++) {
+          const lt = tgtLines[ln - 1]!.trim();
+          if (wRe.test(lt) && !isTrivialNullWrite(lt)) {
+            hop2Notes.push(`    <- [2-hop fill @ ${tgt.fqn} ${tgt.rel_path}:${ln}] ${lt.slice(0, 100)}`);
+            break;
+          }
+        }
+      }
+      if (out.length >= maxMatches * 2) break;
+    }
+
+    // Also trace struct/workspace out-arg wrappers calling functions that write `field` (e.g. `moe_plan(w, pool)` -> `w.ex_ptr = ...`).
+    if (out.length <= 2) {
+      for (const dw of directReal.slice(0, 3)) {
+        const dInfo = findEnclosingSymbol(store, dw.relPath, dw.line, fileSymCache);
+        if (!dInfo.sym) continue;
+        const callers = store.db
+          .prepare(
+            `SELECT DISTINCT sf.rel_path, e.line FROM edges e JOIN files sf ON sf.id = e.from_file_id
+             WHERE (e.to_symbol_id = ? OR e.to_fqn = ? OR e.to_fqn = ?) AND e.kind = 'calls'
+             ORDER BY sf.rel_path, e.line LIMIT 4`,
+          )
+          .all(dInfo.sym.id, dInfo.sym.fqn, dInfo.sym.name) as Array<{ rel_path: string; line: number }>;
+        for (const c of callers) {
+          out.push(`- [2-hop caller] ${c.rel_path}:${c.line} calls ${dInfo.sym.fqn} -> writes ${bareField} (${dw.relPath}:${dw.line})`);
+        }
+      }
+    }
+
+    if (hop2Notes.length > 0) out.push(...hop2Notes);
+    if (out.length === 1) out.push('(no non-trivial writes or output-arg fills matched)');
     return enforceByteBudget(out.join('\n'), budgetBytes);
   }
 
@@ -464,10 +603,11 @@ export async function runPacketStyleQuery(opts: {
       { type: 'regex', pattern: rgPattern, path: queryPath, glob: baseGlob },
       deps,
       includeGenerated,
-      type === 'readers_of' ? maxMatches * 3 : maxMatches,
+      type === 'readers_of' || type === 'callers_of' ? maxMatches * 3 : maxMatches,
     );
 
-    const out: string[] = [`## Query ${queryIndex} [${type}] ${pattern}${scopeSuffix}`];
+    const kindLabel = type === 'callers_of' ? ` kind=${kind}` : '';
+    const out: string[] = [`## Query ${queryIndex} [${type}] ${pattern}${kindLabel}${scopeSuffix}`];
     const declOrWriteRe = new RegExp(`^(?:[\\w:*&<>]+\\s+)+${esc}\\s*(?:=|;|,|\\(|\\[)|(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?!=)`);
     let emitted = 0;
 
@@ -476,9 +616,11 @@ export async function runPacketStyleQuery(opts: {
       const t = h.text.trim();
       if (t.startsWith('//') || t.startsWith('#') || t.startsWith('*')) continue;
       if (type === 'callers_of') {
-        // Filter out function definitions/declarations themselves
         const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
-        if (info.sym && info.sym.name === bare && h.line === info.sym.start_line) continue;
+        const isDef = Boolean(info.sym && info.sym.name === bare && h.line === info.sym.start_line);
+        const isDecl = isDef || isDeclOrPrototypeLine(t, bare);
+        if (kind === 'call' && isDecl) continue;
+        if (kind === 'decl' && !isDecl) continue;
       }
       if (type === 'readers_of' && declOrWriteRe.test(t)) continue;
 
@@ -493,7 +635,7 @@ export async function runPacketStyleQuery(opts: {
       if (ctxBefore && contextLines >= 1) out.push(ctxBefore);
       out.push(hitLine);
 
-      if (type === 'callers_of' && info.sym) {
+      if (type === 'callers_of' && kind === 'call' && info.sym) {
         const args = extractCallArguments(lines[h.line - 1] ?? h.text);
         for (const a of args) {
           const prov = findLocalAssignment(lines, a, info.sym.start_line, h.line);
@@ -507,24 +649,31 @@ export async function runPacketStyleQuery(opts: {
     return enforceByteBudget(out.join('\n'), budgetBytes);
   }
 
-  // `type === 'packet'`: 1-call audit packet (ranked hits + ±context + enclosing + doc comment + provenance + callers + tests + coverage).
+  // `type === 'packet'`: Self-pacing layered audit packet:
+  //   Layer 1: Complete Hit Index (serve-ranked, never truncated behind details)
+  //   Layer 2: Provenance (1-2 hops) + Symbol Graph + Linked Tests + Coverage
+  //   Layer 3: Budgeted Context Details (stops cleanly between hits with resume instructions)
   const looksRegex = /[\\()[\]{}|^$+*?]/.test(pattern);
+  const indexCap = Math.max(maxMatches, 20);
   const sweep = await runServeRankedSweep(
     cwd,
     { type: looksRegex ? 'regex' : 'text', pattern, path: queryPath, glob: baseGlob },
     deps,
     includeGenerated,
-    maxMatches,
+    indexCap,
   );
 
-  const out: string[] = [`## Audit Packet: ${pattern}${scopeSuffix}`];
   const hitFileIds: number[] = [];
   const hitSymNames: string[] = [];
   const incompleteFiles = new Set<string>();
   const ctxN = Math.max(0, Math.min(4, contextLines));
   const unresolvedArgs = new Map<string, { full: string; field: string }>();
 
-  for (const h of sweep.kept) {
+  const indexLines: string[] = [`### Hit Index (${sweep.kept.length} shown)`];
+  const detailBlocks: Array<{ header: string; lines: string[]; rel: string; line: number }> = [];
+
+  for (let idx = 0; idx < sweep.kept.length; idx++) {
+    const h = sweep.kept[idx]!;
     const lines = getFileLines(h.relPath);
     const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
     if (info.fileId && !hitFileIds.includes(info.fileId)) hitFileIds.push(info.fileId);
@@ -532,38 +681,39 @@ export async function runPacketStyleQuery(opts: {
     if (info.parseError) incompleteFiles.add(h.relPath);
 
     const encLabel = info.sym ? ` [${info.sym.fqn} L${info.sym.start_line}-${info.sym.end_line}]` : '';
-    out.push(`\n### ${h.relPath}:${h.line}${encLabel}`);
+    const snippet = (lines[h.line - 1] ?? h.text).trim().replace(/\s+/g, ' ').slice(0, 72);
+    indexLines.push(`- ${h.relPath}:${h.line}${encLabel} :: ${snippet}`);
 
-    // Attach nearest leading doc comment (either right above hit or right above enclosing symbol).
+    const blockLines: string[] = [];
     const hitDoc = extractLeadingComment(lines, h.line, 2);
     const symDoc = hitDoc.length === 0 && info.sym ? extractLeadingComment(lines, info.sym.start_line, 2) : [];
     const docLines = hitDoc.length > 0 ? hitDoc : symDoc;
-    if (docLines.length > 0) {
-      out.push(`  doc: ${docLines.join(' | ')}`);
-    }
+    if (docLines.length > 0) blockLines.push(`  doc: ${docLines.join(' | ')}`);
 
     const lo = Math.max(1, h.line - ctxN);
     const hi = Math.min(lines.length, h.line + ctxN);
     for (let ln = lo; ln <= hi; ln++) {
-      const marker = ln === h.line ? '>' : ' ';
-      out.push(`${marker} ${ln}: ${lines[ln - 1]!}`);
+      blockLines.push(`${ln === h.line ? '>' : ' '} ${ln}: ${lines[ln - 1]!}`);
     }
 
-    // 1-hop argument/variable provenance from enclosing function body (skip parameter declaration signatures).
     const isDefSig = Boolean(info.sym && h.line === info.sym.start_line);
     const args = isDefSig ? [] : extractCallArguments(lines[h.line - 1] ?? h.text);
     const scanFrom = info.sym ? info.sym.start_line : Math.max(1, h.line - 60);
     for (const a of args) {
       const prov = findLocalAssignment(lines, a, scanFrom, h.line);
       if (prov) {
-        out.push(`  <- ${a.full} @ L${prov.line}: ${prov.text}`);
+        blockLines.push(`  <- ${a.full} @ L${prov.line}: ${prov.text}`);
       } else if (!unresolvedArgs.has(a.field)) {
         unresolvedArgs.set(a.field, a);
       }
     }
+    detailBlocks.push({ header: `#### ${h.relPath}:${h.line}${encLabel}`, lines: blockLines, rel: h.relPath, line: h.line });
   }
 
-  // Fallback cross-file 1-hop writer lookup for up to 2 unresolved member/field args (e.g. `w.ex_ptr`).
+  if (sweep.hiddenFooter) indexLines.push(sweep.hiddenFooter);
+
+  // Layer 2: Cross-file 1-2 hop provenance, Symbol Graph, Linked Tests, Coverage
+  const metaSections: string[] = [];
   if (unresolvedArgs.size > 0 && sweep.kept.length > 0) {
     const provLines: string[] = [];
     for (const [, arg] of [...unresolvedArgs.entries()].slice(0, 4)) {
@@ -577,31 +727,28 @@ export async function runPacketStyleQuery(opts: {
         },
         deps,
         includeGenerated,
-        4,
+        5,
       );
-      const nonHeaderFirst = [...wSweep.kept].sort((a, b) => {
-        const ha = /\.(?:h|hpp|hh|cuh)$/i.test(a.relPath) ? 1 : 0;
-        const hb = /\.(?:h|hpp|hh|cuh)$/i.test(b.relPath) ? 1 : 0;
-        return ha - hb;
+      const rankedWriters = [...wSweep.kept].sort((a, b) => {
+        const trivA = isTrivialNullWrite(a.text) || /\.(?:h|hpp|hh|cuh)$/i.test(a.relPath) ? 1 : 0;
+        const trivB = isTrivialNullWrite(b.text) || /\.(?:h|hpp|hh|cuh)$/i.test(b.relPath) ? 1 : 0;
+        return trivA - trivB || deps.classifyPathRank(a.relPath) - deps.classifyPathRank(b.relPath);
       });
-      for (const wh of nonHeaderFirst.slice(0, 2)) {
+      for (const wh of rankedWriters.slice(0, 2)) {
         const wInfo = findEnclosingSymbol(store, wh.relPath, wh.line, fileSymCache);
         const wEnc = wInfo.sym ? ` [${wInfo.sym.fqn}]` : '';
         provLines.push(`- ${arg.full} <- ${wh.relPath}:${wh.line}${wEnc} :: ${wh.text.trim().slice(0, 100)}`);
       }
     }
     if (provLines.length > 0) {
-      out.push('\n### Cross-File Provenance (1-hop writers)');
-      out.push(...provLines);
+      metaSections.push(`### Cross-File Provenance (1-hop writers)\n${provLines.join('\n')}`);
     }
   }
 
-  // Graph facts: matching definition + callers + callees + deterministic tests + coverage note.
   const seedIdent = deriveSymbolIdent(pattern);
   const seedSyms = seedIdent.length >= 2 ? resolveMatchingSymbols(store, seedIdent, rawCwd, cwd) : [];
   if (seedSyms.length > 0) {
     const primary = seedSyms[0]!;
-    out.push(`\n### Symbol Graph: ${primary.fqn} (${primary.rel_path}:${primary.start_line}-${primary.end_line})`);
     const callers = store.db
       .prepare(
         `SELECT DISTINCT sf.rel_path, e.line FROM edges e JOIN files sf ON sf.id = e.from_file_id
@@ -610,30 +757,52 @@ export async function runPacketStyleQuery(opts: {
       )
       .all(primary.id, primary.fqn) as Array<{ rel_path: string; line: number }>;
     if (callers.length > 0) {
-      out.push(`- Graph Callers: ${callers.map((c) => `${c.rel_path}:${c.line}`).join(', ')}`);
+      metaSections.push(
+        `### Symbol Graph: ${primary.fqn} (${primary.rel_path}:${primary.start_line}-${primary.end_line})\n- Graph Callers: ${callers.map((c) => `${c.rel_path}:${c.line}`).join(', ')}`,
+      );
     }
   }
 
-  const tests = queryLinkedTests(
-    store,
-    hitFileIds,
-    sweep.allMatchedFiles,
-    [seedIdent, ...hitSymNames],
-    [],
-    4,
-  );
-  if (tests.length > 0) {
-    out.push('\n### Linked Tests');
-    out.push(...tests);
-  }
+  const tests = queryLinkedTests(store, hitFileIds, sweep.allMatchedFiles, [seedIdent, ...hitSymNames], [], 4);
+  if (tests.length > 0) metaSections.push(`### Linked Tests\n${tests.join('\n')}`);
   if (incompleteFiles.size > 0) {
-    out.push(`\n[coverage note: partial/error tree-sitter parse in ${[...incompleteFiles].join(', ')}]`);
-  }
-  if (sweep.kept.length === 0) {
-    out.push('(no matches)');
-  } else if (sweep.hiddenFooter) {
-    out.push(`\n${sweep.hiddenFooter}`);
+    metaSections.push(`[coverage note: partial/error tree-sitter parse in ${[...incompleteFiles].join(', ')}]`);
   }
 
-  return enforceByteBudget(out.join('\n'), budgetBytes);
+  const headerStr = `## Audit Packet: ${pattern}${scopeSuffix}`;
+  if (sweep.kept.length === 0) {
+    return `${headerStr}\n(no matches)`;
+  }
+
+  // Fit Layer 1 (Index) + Layer 2 (Provenance/Tests/Graph) first, then greedily pack Layer 3 (Context Details).
+  const coreParts = [headerStr, indexLines.join('\n'), ...metaSections];
+  const coreText = coreParts.join('\n\n');
+  const coreBytes = Buffer.byteLength(coreText, 'utf8');
+  if (coreBytes >= budgetBytes) {
+    return enforceByteBudget(coreText, budgetBytes);
+  }
+
+  const detailBlocksOut: string[] = [];
+  let curBytes = coreBytes + 24;
+  let shownDetails = 0;
+  for (const blk of detailBlocks) {
+    if (shownDetails >= maxMatches) break;
+    const blockStr = `${blk.header}\n${blk.lines.join('\n')}`;
+    const bLen = Buffer.byteLength(blockStr, 'utf8') + 2;
+    if (curBytes + bLen > budgetBytes - 72 && shownDetails > 0) break;
+    detailBlocksOut.push(blockStr);
+    curBytes += bLen;
+    shownDetails++;
+  }
+
+  const detailResume =
+    shownDetails < detailBlocks.length
+      ? `\n... [context details: ${shownDetails}/${detailBlocks.length} hits expanded; inspect others via read_slices lineRanges or maxBytes]`
+      : '';
+  const detailsStr =
+    detailBlocksOut.length > 0
+      ? `\n\n### Context Details (${shownDetails}/${detailBlocks.length})\n${detailBlocksOut.join('\n\n')}${detailResume}`
+      : '';
+
+  return enforceByteBudget(`${coreText}${detailsStr}`, budgetBytes);
 }

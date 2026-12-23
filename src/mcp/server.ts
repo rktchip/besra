@@ -95,7 +95,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   const defs: McpToolDefinition[] = [
     {
       name: 'arch_map',
-      description: '() overview / (target) auto / file+paths[] skeletons / impact / docs (file|topic). Ex: {"queries":[{"mode":"file","target":"a.ts"}]}. <=6KB.',
+      description: '() compact / (target) auto / file+paths[] / impact / docs (file|topic). Ex: {"queries":[{"mode":"file","target":"a.ts"}]}. <=6KB.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -109,7 +109,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'batch_search',
-      description: '1-20 queries (text|regex|glob|git|packet|callers_of|callees_of|writers_of|readers_of|definition_of; <=8.8KB). Item: {type,pattern,path?,glob?,contextLines?,maxMatches?}.',
+      description: '1-20 queries (text|regex|glob|git|packet|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of; <=8.8KB). Opts: kind, contextLines, maxMatches, maxBytes.',
       inputSchema: {
         type: 'object',
         required: ['queries'],
@@ -140,7 +140,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   if (!opts?.readOnly) {
     defs.push({
       name: 'apply_edits',
-      description: 'Atomic edit + delta + `besra undo <id>`. Hunk: {target} or {startLine,endLine,firstLine,lastLine?,replacement}, or {path,create}. Opts: dryRun, verify.',
+      description: 'Atomic edit + delta + undo CLI. Hunk: {target} or {startLine,endLine,firstLine,lastLine?,replacement}, or {path,create}. dryRun, verify.',
       inputSchema: {
         type: 'object',
         required: ['edits'],
@@ -156,7 +156,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
 
   defs.push({
     name: 'run_checks',
-    description: '1-12 cmds [{name,command}] + affectedTests + archCheck {scope:"changed"|"all"} (45s, condensed; raw:true).',
+    description: '1-12 cmds [{name,command}] + affectedTests (basis:working-tree|staged|vs-ref|vs-merge-base) + archCheck (45-90s, condensed; raw).',
     inputSchema: {
       type: 'object',
       properties: {

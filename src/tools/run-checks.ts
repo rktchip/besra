@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runChecks, type CheckCommandSpec, type RunChecksInput } from '../adapters/agy-fast.js';
 import { openRepoStore } from '../adapters/sqlite-store.js';
-import { detectGitChangedFiles, runArchCheck } from '../checks/engine.js';
+import { detectChangedFilesWithBasis, runArchCheck, type DiffBasis } from '../checks/engine.js';
 import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
 import type { BesraProfile } from '../core/config.js';
 import { normalizeRepoRoot } from '../core/paths.js';
@@ -21,8 +21,10 @@ export interface BesraCheckCommandSpec extends CheckCommandSpec {
 export interface BesraRunChecksInput extends Partial<Omit<RunChecksInput, 'commands'>> {
   commands?: BesraCheckCommandSpec[];
   affectedTests?: boolean;
+  basis?: DiffBasis;
+  baseRef?: string;
   raw?: boolean;
-  archCheck?: boolean | { scope?: 'changed' | 'all' };
+  archCheck?: boolean | { scope?: 'changed' | 'all'; basis?: DiffBasis; baseRef?: string };
   profile?: BesraProfile;
 }
 
@@ -47,35 +49,15 @@ function detectJsTestRunner(repoRoot: string, testScript: string | undefined): '
   return 'node';
 }
 
-function detectLastCommitChangedFiles(repoRoot: string): string[] {
-  if (!fs.existsSync(path.join(repoRoot, '.git'))) return [];
-  try {
-    const raw = execFileSync('git', ['-C', repoRoot, 'diff', '--name-only', 'HEAD~1', 'HEAD'], {
-      encoding: 'utf8',
-      timeout: 1500,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return raw
-      .split(/\r?\n/)
-      .map((s) => s.trim().replaceAll('\\', '/'))
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
 function buildAffectedTestCommands(
   repoRoot: string,
   env?: NodeJS.ProcessEnv,
+  basis?: DiffBasis,
+  baseRef?: string,
 ): { commands: CheckCommandSpec[]; basis: string } {
-  let dirty = detectGitChangedFiles(repoRoot);
-  let basis = 'working-tree';
-  if (dirty.length === 0) {
-    dirty = detectLastCommitChangedFiles(repoRoot);
-    basis = 'HEAD~1..HEAD';
-  }
-  if (dirty.length === 0) return { commands: [], basis: 'none' };
+  const detected = detectChangedFilesWithBasis(repoRoot, basis ?? 'working-tree', baseRef, !basis);
+  const dirty = detected.files;
+  if (dirty.length === 0) return { commands: [], basis: detected.basisLabel };
   const store = openRepoStore(repoRoot, { env });
   const rows = store.db
     .prepare(`SELECT id, rel_path FROM files WHERE rel_path IN (${dirty.map(() => '?').join(',')})`)
@@ -116,7 +98,7 @@ function buildAffectedTestCommands(
   if (cmds.length === 0 && manifest.scripts.test) {
     cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
   }
-  return { commands: cmds, basis };
+  return { commands: cmds, basis: detected.basisLabel };
 }
 
 export async function runBasicArchCheck(
@@ -125,8 +107,10 @@ export async function runBasicArchCheck(
   env?: NodeJS.ProcessEnv,
   fastKernel?: boolean,
   profile?: BesraProfile,
+  basis?: DiffBasis,
+  baseRef?: string,
 ): Promise<{ ok: boolean; text: string; findingCount: number }> {
-  const report = await runArchCheck(repoRoot, { scope, env, fastKernel, profile });
+  const report = await runArchCheck(repoRoot, { scope, basis, baseRef, env, fastKernel, profile });
   return {
     ok: report.ok,
     text: report.formatted,
@@ -142,10 +126,14 @@ export async function runChecksTool(
   const parts: string[] = [];
   let isError = false;
 
+  const archObj = typeof input.archCheck === 'object' ? input.archCheck : undefined;
+  const effBasis = input.basis ?? archObj?.basis;
+  const effBaseRef = input.baseRef ?? archObj?.baseRef;
+
   let effectiveCommands: BesraCheckCommandSpec[] = Array.isArray(input.commands) ? [...input.commands] : [];
   if (effectiveCommands.length === 0 && input.affectedTests) {
     await ensureRepoSynced(cwd, { env: opts?.env, fastKernel: opts?.fastKernel });
-    const built = buildAffectedTestCommands(cwd, opts?.env);
+    const built = buildAffectedTestCommands(cwd, opts?.env, effBasis, effBaseRef);
     effectiveCommands = built.commands;
     if (effectiveCommands.length === 0) {
       parts.push(`[affectedTests basis=${built.basis}] no linked tests detected; pass commands:[...].`);
@@ -162,7 +150,9 @@ export async function runChecksTool(
     const effectiveTimeout =
       typeof input.timeoutSec === 'number' && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
         ? Math.trunc(input.timeoutSec)
-        : DEFAULT_SOFT_TIMEOUT_SEC;
+        : effectiveCommands.length > 4
+          ? Math.min(90, DEFAULT_SOFT_TIMEOUT_SEC + (effectiveCommands.length - 4) * 5)
+          : DEFAULT_SOFT_TIMEOUT_SEC;
     const strippedCommands: CheckCommandSpec[] = effectiveCommands.map(({ raw: _raw, ...rest }) => rest);
     const res = await runChecks({
       cwd,
@@ -199,7 +189,7 @@ export async function runChecksTool(
   if (runArch) {
     const scope =
       typeof input.archCheck === 'object' && input.archCheck?.scope === 'all' ? 'all' : 'changed';
-    const check = await runBasicArchCheck(cwd, scope, opts?.env, opts?.fastKernel, input.profile ?? opts?.profile);
+    const check = await runBasicArchCheck(cwd, scope, opts?.env, opts?.fastKernel, input.profile ?? opts?.profile, effBasis, effBaseRef);
     parts.push(check.text);
     if (!check.ok && !hasCommands) {
       isError = false;

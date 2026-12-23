@@ -3,13 +3,20 @@ import * as path from 'node:path';
 import { runBatchSearch, type BatchSearchInput, type SearchQuery } from '../adapters/agy-fast.js';
 import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
 import { DEFAULT_IGNORE_DIRS, isGeneratedOrMinifiedFile, isSecretEnvFile, normalizeRepoRoot } from '../core/paths.js';
-import { PACKET_QUERY_TYPES, runPacketStyleQuery, type PacketQueryType } from './search-packet.js';
+import {
+  PACKET_QUERY_TYPES,
+  runPacketStyleQuery,
+  summarizeHiddenDistribution,
+  type PacketQueryType,
+} from './search-packet.js';
 
 export type BesraQueryType = SearchQuery['type'] | PacketQueryType;
 
 export type BesraQueryInput = Omit<BatchSearchInput['queries'][number], 'type'> & {
   type: BesraQueryType;
   maxMatches?: number;
+  maxBytes?: number;
+  kind?: 'call' | 'decl' | 'ref';
 };
 
 export interface BesraBatchSearchInput extends Omit<BatchSearchInput, 'queries'> {
@@ -205,7 +212,15 @@ export async function runBatchSearchTool(
       ? 'packet'
       : rawT;
     if (PACKET_QUERY_TYPES.has(effectiveType)) {
-      const qBudget = Math.max(1200, Math.floor(hardBudget / Math.max(1, rawList.length)));
+      const siblingReserve = Math.max(0, rawList.length - 1) * 900;
+      const defaultPktBudget =
+        effectiveType === 'packet'
+          ? Math.max(2400, Math.min(5600, hardBudget - siblingReserve))
+          : Math.max(1200, Math.floor(hardBudget / Math.max(1, rawList.length)));
+      const qBudget =
+        typeof q.maxBytes === 'number' && Number.isFinite(q.maxBytes) && q.maxBytes >= 512
+          ? Math.min(Math.trunc(q.maxBytes), hardBudget)
+          : defaultPktBudget;
       const rendered = await runPacketStyleQuery({
         queryIndex: i + 1,
         type: effectiveType as PacketQueryType,
@@ -215,6 +230,7 @@ export async function runBatchSearchTool(
         cwd,
         rawCwd: rawInputCwd,
         includeGenerated,
+        kind: q.kind,
         contextLines: typeof q.contextLines === 'number' ? q.contextLines : undefined,
         maxMatches: typeof q.maxMatches === 'number' ? q.maxMatches : typeof q.maxResults === 'number' ? q.maxResults : undefined,
         budgetBytes: qBudget,
@@ -510,17 +526,13 @@ export async function runBatchSearchTool(
     const totalHidden = [...hiddenCounts.values()].reduce((a, b) => a + b, 0);
     const outSectionLines = [header, ...kept];
     if (totalHidden > 0 || sawTruncated) {
-      const topHidden = [...hiddenCounts.entries()]
-        .sort((a, b) => classifyPathRank(a[0]) - classifyPathRank(b[0]) || b[1] - a[1] || a[0].localeCompare(b[0]))
-        .slice(0, 6)
-        .map(([f, n]) => `${f} (${n})`);
-      const extraFiles = hiddenCounts.size - topHidden.length;
-      const hiddenDesc =
-        topHidden.length > 0
-          ? `; ${totalHidden} hidden across ${hiddenCounts.size} file(s): ${topHidden.join(', ')}${extraFiles > 0 ? `, +${extraFiles} more` : ''}`
-          : '';
+      const hiddenFooter = summarizeHiddenDistribution(totalShown, hiddenCounts, classifyPathRank);
       const bytesNow = Buffer.byteLength(outSectionLines.join('\n'), 'utf8');
-      outSectionLines.push(`... [truncated at ${totalShown} matches (${bytesNow} B / ${perQueryCapBytes} B cap)${hiddenDesc}]`);
+      outSectionLines.push(
+        hiddenFooter
+          ? hiddenFooter.replace('... [', `... [${bytesNow} B / ${perQueryCapBytes} B; `)
+          : `... [truncated at ${totalShown} matches (${bytesNow} B / ${perQueryCapBytes} B cap)]`,
+      );
     }
     const outSec = `${outSectionLines.join('\n')}\n`;
     if (rgIndices[qIdx] !== undefined) packetResults.set(rgIndices[qIdx]!, outSec.trimEnd());

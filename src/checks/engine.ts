@@ -11,8 +11,12 @@ import { detectActiveProviders } from '../extractors/entities/registry.js';
 import { runDefaultChecks, type CheckFinding } from './rules-default.js';
 import { runOptionalChecks } from './rules-optional.js';
 
+export type DiffBasis = 'working-tree' | 'staged' | 'vs-ref' | 'vs-merge-base';
+
 export interface ArchCheckOptions {
   scope?: 'changed' | 'all';
+  basis?: DiffBasis;
+  baseRef?: string;
   profile?: BesraProfile;
   changedFiles?: readonly string[];
   env?: NodeJS.ProcessEnv;
@@ -51,6 +55,87 @@ export function detectGitChangedFiles(repoRoot: string): string[] {
   } catch {
     return [];
   }
+}
+
+function resolveDefaultBaseRef(repoRoot: string): string | null {
+  for (const cand of ['origin/main', 'main', 'origin/master', 'master']) {
+    try {
+      execFileSync('git', ['-C', repoRoot, 'rev-parse', '--verify', '--quiet', cand], {
+        timeout: 800,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      return cand;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+export function detectChangedFilesWithBasis(
+  repoRoot: string,
+  basis: DiffBasis = 'working-tree',
+  baseRef?: string,
+  allowBranchFallback = false,
+): { files: string[]; basisLabel: string } {
+  if (!fs.existsSync(path.join(repoRoot, '.git'))) {
+    return { files: [], basisLabel: basis };
+  }
+  const runDiff = (args: string[]): string[] => {
+    try {
+      const raw = execFileSync('git', ['-C', repoRoot, ...args], {
+        encoding: 'utf8',
+        timeout: 1500,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      return raw
+        .split(/\r?\n/)
+        .map((s) => s.trim().replaceAll('\\', '/'))
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+
+  if (basis === 'staged') {
+    return { files: runDiff(['diff', '--cached', '--name-only']), basisLabel: 'staged' };
+  }
+
+  if (basis === 'vs-ref') {
+    const ref = baseRef?.trim() || resolveDefaultBaseRef(repoRoot) || 'HEAD~1';
+    const range = ref.includes('..') ? ref : `${ref}..HEAD`;
+    const merged = [...new Set([...runDiff(['diff', '--name-only', range]), ...detectGitChangedFiles(repoRoot)])];
+    return { files: merged, basisLabel: `vs-ref (${range})` };
+  }
+
+  if (basis === 'vs-merge-base') {
+    const ref = baseRef?.trim() || resolveDefaultBaseRef(repoRoot);
+    let mb: string | null = null;
+    if (ref) {
+      try {
+        mb = execFileSync('git', ['-C', repoRoot, 'merge-base', 'HEAD', ref], {
+          encoding: 'utf8',
+          timeout: 1200,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+      } catch {
+        mb = null;
+      }
+    }
+    const label = mb ? `vs-merge-base (${ref})` : 'vs-ref (HEAD~1..HEAD)';
+    const diffFiles = mb ? runDiff(['diff', '--name-only', `${mb}..HEAD`]) : runDiff(['diff', '--name-only', 'HEAD~1..HEAD']);
+    const merged = [...new Set([...diffFiles, ...detectGitChangedFiles(repoRoot)])];
+    return { files: merged, basisLabel: label };
+  }
+
+  const working = detectGitChangedFiles(repoRoot);
+  if (working.length > 0 || !allowBranchFallback) {
+    return { files: working, basisLabel: 'working-tree' };
+  }
+  return detectChangedFilesWithBasis(repoRoot, 'vs-merge-base', baseRef, false);
 }
 
 const MAX_STAMP_AGE_MS = 24 * 60 * 60 * 1000;
@@ -122,8 +207,16 @@ export async function runArchCheck(
   await ensureRepoSynced(repoRoot, { store, env: opts.env, fastKernel: opts.fastKernel });
 
   let changedSet: ReadonlySet<string> | null = null;
+  let scopeBasis = 'working-tree';
   if (scope === 'changed') {
-    const list = (opts.changedFiles ?? detectGitChangedFiles(repoRoot)).map((p) => p.replaceAll('\\', '/'));
+    let list: string[];
+    if (opts.changedFiles) {
+      list = opts.changedFiles.map((p) => p.replaceAll('\\', '/'));
+    } else {
+      const detected = detectChangedFilesWithBasis(repoRoot, opts.basis ?? 'working-tree', opts.baseRef, false);
+      list = detected.files;
+      scopeBasis = detected.basisLabel;
+    }
     if (list.length === 0) {
       return {
         ok: true,
@@ -131,7 +224,7 @@ export async function runArchCheck(
         activeProviders: [],
         findings: [],
         deltaLine: 'clean',
-        formatted: '[arch_check scope=changed] 0 changed files — clean.',
+        formatted: `[arch_check scope=changed (${scopeBasis})] 0 changed files — clean.`,
       };
     }
     // Always force WASM extraction on changed files during arch_check so optional fast-kernel never drops signals.
@@ -177,7 +270,7 @@ export async function runArchCheck(
     }
   }
 
-  const scopeDesc = scope === 'changed' ? 'working-tree' : 'full-repo';
+  const scopeDesc = scope === 'changed' ? scopeBasis : 'full-repo';
   if (findings.length === 0) {
     return {
       ok: true,
