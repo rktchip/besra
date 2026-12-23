@@ -670,7 +670,7 @@ export async function runPacketStyleQuery(opts: {
       cwd,
       {
         type: 'regex',
-        pattern: `\\b([A-Za-z_][A-Za-z0-9_:]*)\\s*\\([^)]*(?:&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}|(?:->|\\.|\\b)${esc}\\b)[^)]*\\)`,
+        pattern: `\\b([A-Za-z_][A-Za-z0-9_:]*)\\s*\\(((?:[^()]|\\([^()]*\\))*(?:&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}|(?:->|\\.|\\b)${esc}\\b)(?:[^()]|\\([^()]*\\))*)\\)`,
         path: queryPath,
         glob: baseGlob,
       },
@@ -711,7 +711,7 @@ export async function runPacketStyleQuery(opts: {
     ): { callee: string; argsPreview: string; callLine: number } | null => {
       const rawLine = lines[hitLine - 1]?.trim() ?? '';
       const single = new RegExp(
-        `\\b([A-Za-z_][A-Za-z0-9_:]*)\\s*\\(([^)]*(?:&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}|(?:->|\\.|\\b)${esc}\\b)[^)]*)\\)`,
+        `\\b([A-Za-z_][A-Za-z0-9_:]*)\\s*\\(((?:[^()]|\\([^()]*\\))*(?:&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}|(?:->|\\.|\\b)${esc}\\b)(?:[^()]|\\([^()]*\\))*)\\)`,
       ).exec(rawLine);
       if (single?.[1] && !SKIP_IDENT_RE.test(single[1])) {
         return { callee: single[1], argsPreview: (single[2] ?? '').trim(), callLine: hitLine };
