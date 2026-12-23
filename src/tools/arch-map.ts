@@ -222,19 +222,21 @@ export async function runArchMapTool(
   const hasPaths = Array.isArray(input.paths) && input.paths.length > 0;
   const mode: ArchMapMode = input.mode ?? (hasPaths ? 'file' : target ? 'auto' : 'compact');
   const filePaths = mode === 'file' ? normalizeFilePaths(target, input.paths) : [];
+  const multiFileCap = filePaths.length >= 4 ? 6144 : ARCH_MAP_HARD_MAX_BYTES;
   const defaultForMode =
     mode === 'path'
       ? 1536
       : mode === 'file' && filePaths.length > 1
-        ? ARCH_MAP_HARD_MAX_BYTES
-        : mode === 'auto' || mode === 'file' || mode === 'impact' || mode === 'handoff'
+        ? multiFileCap
+        : mode === 'file' || mode === 'impact' || mode === 'handoff'
           ? 2560
           : ARCH_MAP_DEFAULT_BYTES;
   const rawMax =
     typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 256
       ? Math.trunc(input.maxBytes)
       : defaultForMode;
-  const maxBytes = Math.min(rawMax, ARCH_MAP_HARD_MAX_BYTES);
+  const hardMax = mode === 'file' && filePaths.length >= 4 ? 6144 : ARCH_MAP_HARD_MAX_BYTES;
+  const maxBytes = Math.min(rawMax, hardMax);
 
   if (!VALID_MODES.includes(mode)) {
     return renderSingleView(store, repoRoot, mode, target, maxBytes, undefined, input.paths);

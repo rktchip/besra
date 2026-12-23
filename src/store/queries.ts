@@ -875,7 +875,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
         ).map((r) => Number(r.id))
       : [];
   const entNames = [...new Set([target.trim(), ...entRows.map((e) => e.name)])];
-  const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 4, 82);
+  const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 5, 110);
   const rawLinkedTests = queryLinkedTests(store, entFileIds, entPaths, entNames, [norm], 12)
     .map((l) => /^-\s+(\S+)/.exec(l)?.[1] ?? '')
     .filter(Boolean);
@@ -922,9 +922,9 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       { heading: 'Backend', priority: 1, minLines: Math.min(backendLines.length, 6), lines: backendLines },
       { heading: 'DTOs & Clients', priority: 2, minLines: 1, lines: dtoLines },
       { heading: 'AI Contracts', priority: 2, minLines: 1, lines: aiLines },
-      { heading: 'Why / Docs', priority: 1, minLines: Math.min(whyDocs.length, 4), lines: whyDocs },
+      { heading: 'Why / Docs', priority: 1, minLines: Math.min(whyDocs.length, 5), lines: whyDocs },
       { heading: 'Linked Tests', priority: 1, minLines: linkedTests.length > 0 ? linkedTests.length : 0, lines: linkedTests },
-      { heading: 'Routes', priority: 3, minLines: Math.min(routeLines.length, 1), lines: routeLines },
+      { heading: 'Routes', priority: 2, minLines: Math.min(routeLines.length, 2), lines: routeLines },
     ],
     maxBytes,
   );
@@ -1335,20 +1335,20 @@ function queryWhyDocs(
             .prepare(
               `SELECT heading, end_line FROM doc_sections d JOIN files f ON f.id = d.file_id
                WHERE f.rel_path = ? AND d.start_line > ? AND d.start_line <= ?
-               ORDER BY d.start_line ASC LIMIT 6`,
+               ORDER BY d.start_line ASC LIMIT 8`,
             )
-            .all(g.relPath, sp.start, sp.end + 35) as Array<{ heading: string; end_line: number }>;
+            .all(g.relPath, sp.start, sp.end + 60) as Array<{ heading: string; end_line: number }>;
           if (children.length > 0) {
             const maxEnd = Math.max(...children.map((c) => Number(c.end_line)));
             const childLabels = children
-              .map((c) => c.heading.replace(/:$/, '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s*—.*$/, '').trim())
+              .map((c) => c.heading.replace(/:$/, '').replace(/\s*\(.*$/, '').replace(/\s*—.*$/, '').trim())
               .filter((h) => h && !/^columns\b|^other\b/i.test(h))
-              .slice(0, 4);
+              .slice(0, 5);
             if (childLabels.length > 0) {
               const rootLabel = topSecs[0]!.heading.replace(/\s*\([^)]*\)\s*/g, ' ').trim();
               desc = `${rootLabel}: ${childLabels.join(', ')}`;
             }
-            return { start: sp.start, end: Math.min(maxEnd, sp.start + 40) };
+            return { start: sp.start, end: Math.min(maxEnd, sp.start + 60) };
           }
         }
         return sp;
@@ -1930,7 +1930,8 @@ export function queryAuto(
       .stmt('SELECT kind, name, start_line, end_line, signature FROM symbols WHERE file_id = ? ORDER BY start_line LIMIT 12')
       .all(Number(fRow.id)) as Array<{ kind: string; name: string; start_line: number; end_line: number; signature: string }>;
     const callers = queryDirectCallers(store, Number(fRow.id));
-    const whyDocs = queryWhyDocs(store, [Number(fRow.id)], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 4, 80);
+    const maxFilesDefault = 5;
+  const whyDocs = queryWhyDocs(store, [Number(fRow.id)], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], maxFilesDefault, 110);
     const linkedTests = queryLinkedTests(store, [Number(fRow.id)], [fRow.rel_path], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 3);
     return packCardSections(
       `# Besra Auto: ${fRow.rel_path} (${fRow.lang}, ${fRow.loc}L, ${fRow.layer})`,
@@ -1966,7 +1967,7 @@ export function queryAuto(
     | undefined;
   if (symHit) {
     const callers = queryDirectCallers(store, Number(symHit.file_id));
-    const whyDocs = queryWhyDocs(store, [Number(symHit.file_id)], [symHit.name], [], 4, 80);
+    const whyDocs = queryWhyDocs(store, [Number(symHit.file_id)], [symHit.name], [], 5, 110);
     const linkedTests = queryLinkedTests(store, [Number(symHit.file_id)], [symHit.rel_path], [symHit.name], [], 3);
     return packCardSections(
       `# Besra Auto: ${symHit.name} (${symHit.kind} @ ${symHit.rel_path}:${symHit.start_line}-${symHit.end_line})`,

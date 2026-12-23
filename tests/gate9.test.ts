@@ -53,7 +53,7 @@ describe('Gate 9A — Auto Mode, Tighter Resident Budget & Handoff Continuity', 
 
     const autoCard = await runArchMapTool({ target: 'Deal', cwd: repo }, { env });
     assert.equal(autoCard.isError, false);
-    assert.ok(utf8Bytes(autoCard.text) <= 2560, `auto bytes=${utf8Bytes(autoCard.text)}`);
+    assert.ok(utf8Bytes(autoCard.text) <= 3072, `auto bytes=${utf8Bytes(autoCard.text)}`);
     assert.ok(autoCard.text.includes('Deal'), autoCard.text);
     assert.ok(autoCard.text.includes('Why / Docs'), autoCard.text);
 
