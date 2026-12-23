@@ -2027,14 +2027,51 @@ export function queryAuto(
     | { id: number; file_id: number; rel_path: string; name: string; kind: string; signature: string; start_line: number; end_line: number }
     | undefined;
   if (symHit) {
-    const callers = queryDirectCallers(store, Number(symHit.file_id));
-    const whyDocs = queryWhyDocs(store, [Number(symHit.file_id)], [symHit.name], [], 5, 110);
-    const linkedTests = queryLinkedTests(store, [Number(symHit.file_id)], [symHit.rel_path], [symHit.name], [], 3);
+    const symId = Number(symHit.id);
+    const fileId = Number(symHit.file_id);
+    const callers = queryDirectCallers(store, fileId);
+    const flowOps = store.db
+      .prepare(
+        `SELECT DISTINCT e.line, e.kind, e.to_fqn, tf.rel_path AS target_file
+         FROM edges e LEFT JOIN files tf ON tf.id = e.to_file_id
+         WHERE e.from_symbol_id = ?
+            OR (e.from_file_id = ? AND e.kind IN ('queries_entity','mutates_entity','calls'))
+         ORDER BY (e.kind IN ('queries_entity','mutates_entity')) DESC, e.line LIMIT 10`,
+      )
+      .all(symId, fileId) as Array<{ line: number; kind: string; to_fqn: string; target_file: string | null }>;
+    const entityOps = flowOps.filter((o) => o.kind === 'queries_entity' || o.kind === 'mutates_entity');
+    const callOps = flowOps.filter((o) => o.kind !== 'queries_entity' && o.kind !== 'mutates_entity');
+    const loopIos = store.db
+      .prepare(
+        `SELECT line, io_kind, snippet FROM loop_io_sites
+         WHERE symbol_id = ? OR file_id = ? ORDER BY line LIMIT 4`,
+      )
+      .all(symId, fileId) as Array<{ line: number; io_kind: string; snippet: string }>;
+    const whyDocs = queryWhyDocs(store, [fileId], [symHit.name], [], 5, 110);
+    const linkedTests = queryLinkedTests(store, [fileId], [symHit.rel_path], [symHit.name], [], 3);
     return packCardSections(
       `# Besra Auto: ${symHit.name} (${symHit.kind} @ ${symHit.rel_path}:${symHit.start_line}-${symHit.end_line})`,
       [
         { heading: 'Definition', priority: 1, minLines: 1, lines: [`- \`${symHit.signature}\``] },
+        {
+          heading: 'Loop-I/O Warnings',
+          priority: 1,
+          minLines: loopIos.length,
+          lines: loopIos.map((l) => `- [LOOP_IO:${l.io_kind}] L${l.line} ${l.snippet}`),
+        },
         { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
+        {
+          heading: 'Entity Reads/Writes',
+          priority: 2,
+          minLines: 0,
+          lines: entityOps.map((e) => `- ${e.kind} -> ${e.to_fqn} (L${e.line})`),
+        },
+        {
+          heading: 'Callees',
+          priority: 2,
+          minLines: 0,
+          lines: callOps.map((c) => `- ${c.kind} -> ${c.target_file ?? c.to_fqn} (L${c.line})`),
+        },
         { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
         { heading: 'Linked Tests', priority: 2, minLines: 0, lines: linkedTests },
       ],

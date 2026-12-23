@@ -172,9 +172,9 @@ function readHandoffCompactLine(repoRoot: string): string | null {
 async function readExistingIndexSummary(
   repoRoot: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ summary: string; docFiles: string[] }> {
+): Promise<{ summary: string; docFiles: string[]; hubs: string[] }> {
   const dbPath = getRepoDbPath(repoRoot, env);
-  if (!fs.existsSync(dbPath)) return { summary: 'not indexed (run besra init or arch_map)', docFiles: [] };
+  if (!fs.existsSync(dbPath)) return { summary: 'not indexed (run besra init or arch_map)', docFiles: [], hubs: [] };
   try {
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
@@ -184,16 +184,28 @@ async function readExistingIndexSummary(
       const docRows = db
         .prepare("SELECT DISTINCT rel_path FROM files WHERE lang = 'markdown' ORDER BY (rel_path LIKE 'docs/%') DESC, rel_path ASC LIMIT 12")
         .all() as Array<{ rel_path: string }>;
+      const hubRows = db
+        .prepare(
+          `SELECT f.rel_path, COUNT(DISTINCT e.from_file_id) AS fan_in
+           FROM edges e JOIN files f ON f.id = e.to_file_id
+           WHERE e.to_file_id IS NOT NULL AND f.layer NOT IN ('test', 'doc')
+           GROUP BY e.to_file_id
+           HAVING fan_in >= 2
+           ORDER BY fan_in DESC, f.rel_path ASC
+           LIMIT 4`,
+        )
+        .all() as Array<{ rel_path: string; fan_in: number }>;
       const allDocs = docRows.map((r) => r.rel_path);
       const nonReadme = allDocs.filter((p) => !/^readme\.md$/i.test(p));
       const docFiles = (nonReadme.length > 0 ? nonReadme : allDocs).slice(0, 6);
+      const hubs = hubRows.map((h) => `${path.posix.basename(h.rel_path)} (${h.fan_in})`);
       const summary = entities > 0 ? `${files} files, ${entities} entities indexed` : `${files} files indexed`;
-      return { summary, docFiles };
+      return { summary, docFiles, hubs };
     } finally {
       db.close();
     }
   } catch {
-    return { summary: 'index ready', docFiles: [] };
+    return { summary: 'index ready', docFiles: [], hubs: [] };
   }
 }
 
@@ -212,13 +224,14 @@ export async function buildTurnZeroSnapshot(
 ): Promise<string> {
   const env = opts?.env ?? process.env;
   const root = normalizeRepoRoot(workspaceRoot);
-  const { summary: indexSummary, docFiles } = await readExistingIndexSummary(root, env);
+  const { summary: indexSummary, docFiles, hubs } = await readExistingIndexSummary(root, env);
   const treeLine = readTopLevelTree(root);
   const manifestLine = formatSessionManifestLine(extractRuntimeManifest(root));
   const handoffLine = readHandoffCompactLine(root);
   const cwdHint = root.replaceAll('\\', '/');
   const lines = [`[besra] ${cwdHint} | ${indexSummary}`];
   if (treeLine) lines.push(treeLine);
+  if (hubs.length > 0) lines.push(`hubs: ${hubs.join(', ')}`);
   if (docFiles.length > 0) lines.push(`docs: ${docFiles.join(', ')}`);
   if (manifestLine) lines.push(manifestLine);
   if (handoffLine) lines.push(handoffLine);
