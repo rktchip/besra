@@ -1,10 +1,10 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { closeStore } from '../adapters/sqlite-store.js';
+import { closeStore, openRepoStore } from '../adapters/sqlite-store.js';
 import { detectRepoStacks, type BesraProfile } from '../core/config.js';
 import { normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
-import { ensureRepoSynced } from '../core/sync.js';
+import { ensureRepoSynced, type SyncProgressEvent } from '../core/sync.js';
 import { detectActiveProviders } from '../extractors/entities/registry.js';
 import { loadAgentsTemplate } from '../mcp/server.js';
 
@@ -31,9 +31,9 @@ export type ConcreteBesraClient = Exclude<BesraClient, 'auto' | 'all'>;
 export type BesraInitMode = 'mcp' | 'cli';
 
 const LOCAL_LLM_TEMPLATE = `# Besra Local LLM Rules
-1. Call \`arch_map()\` or \`arch_map({ target: "name" })\` first.
+1. Call \`arch_map({ mode: "compact" })\` to orient, \`mode: "file"\` for a file skeleton, or \`mode: "auto"\` for a symbol/entity.
 2. Call \`read_slices({ symbols: ["name"] })\` instead of reading whole files.
-3. Edit with \`apply_edits\`, verify with \`run_checks\`.
+3. Edit with \`apply_edits\` using exact \`target\` and \`replacement\` hunks; verify with \`run_checks\`.
 4. Never read \`.env\` or \`.env.local\`.
 `;
 
@@ -61,6 +61,9 @@ export interface InitResult {
   files: InitFileAction[];
   agentsAction: 'created' | 'overwritten' | 'kept';
   indexedFiles: number;
+  symbols: number;
+  edges: number;
+  entities: number;
   indexMs: number;
 }
 
@@ -259,6 +262,7 @@ export async function runBesraInit(
     fastKernel?: boolean;
     skipIndex?: boolean;
     env?: NodeJS.ProcessEnv;
+    onProgress?: (event: SyncProgressEvent) => void;
   },
 ): Promise<InitResult> {
   const env = opts?.env ?? process.env;
@@ -373,9 +377,21 @@ export async function runBesraInit(
       : agentsEntry.action;
 
   let indexedFiles = 0;
+  let symbols = 0;
+  let edges = 0;
+  let entities = 0;
   let indexMs = 0;
   if (!opts?.skipIndex) {
-    const syncRes = await ensureRepoSynced(repoRoot, { env, fastKernel: opts?.fastKernel });
+    const store = openRepoStore(repoRoot, { env });
+    const syncRes = await ensureRepoSynced(repoRoot, {
+      store,
+      env,
+      fastKernel: opts?.fastKernel,
+      onProgress: opts?.onProgress,
+    });
+    symbols = (store.db.prepare('SELECT COUNT(*) AS n FROM symbols').get() as { n: number }).n;
+    edges = (store.db.prepare('SELECT COUNT(*) AS n FROM edges').get() as { n: number }).n;
+    entities = (store.db.prepare('SELECT COUNT(DISTINCT norm_name) AS n FROM entities').get() as { n: number }).n;
     closeStore(repoRoot, env);
     indexedFiles = syncRes.indexed;
     indexMs = syncRes.durationMs;
@@ -391,6 +407,9 @@ export async function runBesraInit(
     files,
     agentsAction,
     indexedFiles,
+    symbols,
+    edges,
+    entities,
     indexMs,
   };
 }

@@ -159,7 +159,7 @@ describe('Gate 8A — Tectum Parity (Near-Clones, Barrel broken_call, Hygiene, D
     );
     fs.writeFileSync(
       path.join(repo, 'cfg_b.ts'),
-      'export const MAX_RETRIES = 5;\nexport function g() { try { return 1; } catch (e) { /* besra-ignore */ } }\n',
+      'export const MAX_RETRIES = 5;\nexport function g() { try { return 1; } catch (e) { // intentional fallback\n} }\n',
       'utf8',
     );
     fs.writeFileSync(
@@ -168,7 +168,13 @@ describe('Gate 8A — Tectum Parity (Near-Clones, Barrel broken_call, Hygiene, D
       'utf8',
     );
 
-    const check = await runArchCheck(repo, { scope: 'all', env });
+    // Default solo profile keeps heuristic swallowed_error & duplicate_constant silent.
+    const soloCheck = await runArchCheck(repo, { scope: 'all', env });
+    assert.equal(soloCheck.findings.some((f) => f.rule === 'swallowed_error'), false, soloCheck.formatted);
+    assert.equal(soloCheck.findings.some((f) => f.rule === 'duplicate_constant'), false, soloCheck.formatted);
+
+    // Strict profile catches truly empty catch blocks & drifted constants while ignoring commented catch.
+    const check = await runArchCheck(repo, { scope: 'all', profile: 'strict', env });
     const sw = check.findings.filter((f) => f.rule === 'swallowed_error');
     assert.ok(sw.some((f) => f.file === 'cfg_a.ts'), check.formatted);
     assert.equal(sw.some((f) => f.file === 'cfg_b.ts'), false, check.formatted);

@@ -118,7 +118,8 @@ export function extractRuntimeManifest(repoRoot: string): RuntimeManifest {
         }
         for (const s of ['test', 'typecheck', 'lint', 'build']) {
           if (!scripts[s] && typeof pkg.scripts?.[s] === 'string') {
-            scripts[s] = pkg.scripts[s]!.slice(0, 60);
+            const raw = pkg.scripts[s]!;
+            scripts[s] = raw.length > 36 ? (s === 'test' ? 'npm test' : `npm run ${s}`) : raw;
           }
         }
       } catch {

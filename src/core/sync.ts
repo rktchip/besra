@@ -16,7 +16,6 @@ import {
 import { extractAiContractsFromTs } from '../extractors/ai-contract-extractor.js';
 import { extractJavaFile, extractKotlinFile } from '../extractors/android-extractor.js';
 import { extractAndroidManifestFile, extractGradleFile } from '../extractors/android-seams.js';
-import { findUnreasonedSuppressions } from '../cli/guard.js';
 import { extractCppFile } from '../extractors/cpp-extractor.js';
 import { extractCSharpFile } from '../extractors/csharp-extractor.js';
 import { extractDrizzleTablesFromTs } from '../extractors/entities/drizzle.js';
@@ -28,7 +27,7 @@ import { extractDockerComposeFile, extractTerraformFile } from '../extractors/in
 import { extractGraphQlFile, extractOpenApiFile } from '../extractors/manifest-extractor.js';
 import { extractMarkdownFile } from '../extractors/markdown-extractor.js';
 import { extractPhpFile } from '../extractors/php-extractor.js';
-import { countLines, extractInlineDocTags, sha1Hex, type ExtractedFileRecord, type ExtractedHygieneIssue } from '../extractors/protocol.js';
+import { countLines, extractInlineDocTags, findUnreasonedSuppressions, sha1Hex, type ExtractedFileRecord, type ExtractedHygieneIssue } from '../extractors/protocol.js';
 import { extractPythonFile } from '../extractors/python-extractor.js';
 import { extractRustFile } from '../extractors/rust-extractor.js';
 import { extractSfcFile, extractTsFile, registerTsSourceHook } from '../extractors/ts-extractor.js';
@@ -258,9 +257,23 @@ function getGitDirtyPaths(repoRoot: string, bypassCache = false): { head: string
   }
 }
 
+export interface SyncProgressEvent {
+  phase: 'scan' | 'parse' | 'link' | 'communities' | 'done';
+  current?: number;
+  total?: number;
+  label?: string;
+}
+
 export async function ensureRepoSynced(
   rawRepoRoot: string,
-  opts?: { force?: boolean; store?: BesraStore; env?: NodeJS.ProcessEnv; fastKernel?: boolean; forceWasm?: boolean },
+  opts?: {
+    force?: boolean;
+    store?: BesraStore;
+    env?: NodeJS.ProcessEnv;
+    fastKernel?: boolean;
+    forceWasm?: boolean;
+    onProgress?: (event: SyncProgressEvent) => void;
+  },
 ): Promise<SyncResult> {
   const t0 = performance.now();
   const repoRoot = normalizeRepoRoot(rawRepoRoot);
@@ -298,8 +311,10 @@ export async function ensureRepoSynced(
 
   if (storedStats.size === 0) {
     strategy = 'cold';
+    opts?.onProgress?.({ phase: 'scan', label: 'Scanning files...' });
     allWalkedFiles = walkRepoSourceFiles(repoRoot, cfg.ignore);
     toReparse.push(...allWalkedFiles);
+    opts?.onProgress?.({ phase: 'scan', current: allWalkedFiles.length, total: allWalkedFiles.length });
   } else {
     const gitState = getGitDirtyPaths(repoRoot, Boolean(opts?.force));
     const savedHead = store.getMeta('git_head');
@@ -354,12 +369,23 @@ export async function ensureRepoSynced(
   }
 
   const records: ExtractedFileRecord[] = [];
+  const parseTotal = toReparse.length;
+  let parseDone = 0;
+  let lastProgressAt = 0;
   for (const rel of toReparse) {
     const rec = await extractOneFile(repoRoot, rel, {
       fastKernel: useFastKernel,
       forceWasm: opts?.forceWasm,
       env: opts?.env,
     });
+    parseDone++;
+    if (opts?.onProgress && parseTotal > 0) {
+      const now = performance.now();
+      if (parseDone === parseTotal || now - lastProgressAt >= 45) {
+        lastProgressAt = now;
+        opts.onProgress({ phase: 'parse', current: parseDone, total: parseTotal, label: rel });
+      }
+    }
     if (rec) {
       const prev = storedStats.get(rel);
       if (prev && prev.contentHash === rec.contentHash && prev.mtimeMs === rec.mtimeMs && prev.byteSize === rec.byteSize) {
@@ -391,8 +417,10 @@ export async function ensureRepoSynced(
     upsertedIds = store.upsertFiles(records);
   }
   if (records.length > 0 || toDelete.length > 0) {
+    opts?.onProgress?.({ phase: 'link', label: 'Connecting references...' });
     store.resolveCrossFileLinks(strategy === 'cold' ? undefined : upsertedIds);
     if (!(strategy !== 'cold' && records.length + toDelete.length <= 5 && indexedCount > 2500)) {
+      opts?.onProgress?.({ phase: 'communities', label: 'Clustering subsystems...' });
       recomputeCommunities(store);
     }
     gitStatusCache.delete(repoRoot);
@@ -403,6 +431,7 @@ export async function ensureRepoSynced(
 
   const finalCount = store.getFileCount();
   lastSyncByDb.set(store.dbPath, { atMs: Date.now(), fileCount: finalCount });
+  opts?.onProgress?.({ phase: 'done', current: finalCount, total: finalCount });
 
   return {
     repoRoot,

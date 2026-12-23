@@ -1,7 +1,7 @@
 import type { BesraStore } from '../adapters/sqlite-store.js';
 import type { BesraConfig } from '../core/config.js';
 import type { SymbolParamSpec } from '../extractors/protocol.js';
-import type { CheckFinding } from './rules-default.js';
+import { queryScopedRows, type CheckFinding } from './rules-default.js';
 
 const DEFAULT_STRICT_LAYER_RULES: Record<string, string[]> = {
   ui: ['ui', 'dto', 'core', 'service', 'api'],
@@ -27,6 +27,9 @@ export function runOptionalChecks(
     enabled.add('broken_call');
     enabled.add('dead_export');
     enabled.add('unreasoned_suppression');
+    enabled.add('swallowed_error');
+    enabled.add('duplicate_constant');
+    enabled.add('broken_nav_route');
   }
   if (enabled.size === 0) return [];
   const findings: CheckFinding[] = [];
@@ -357,6 +360,106 @@ export function runOptionalChecks(
         message: `Suppression lacks rationale: ${s.snippet}`,
         fix: 'Add `-- <reason>` or `because <reason>` after the directive.',
       });
+    }
+  }
+
+  if (enabled.has('swallowed_error')) {
+    const hygieneRows = queryScopedRows<{ rel_path: string; line: number; snippet: string }>(
+      store,
+      `SELECT f.rel_path, h.line, h.snippet FROM hygiene_issues h JOIN files f ON f.id = h.file_id WHERE h.kind = 'swallowed_error' ORDER BY f.rel_path, h.line`,
+      (ph) => `SELECT f.rel_path, h.line, h.snippet FROM hygiene_issues h JOIN files f ON f.id = h.file_id WHERE h.kind = 'swallowed_error' AND f.rel_path IN (${ph}) ORDER BY f.rel_path, h.line`,
+      changedFiles,
+    );
+    for (const h of hygieneRows) {
+      findings.push({
+        rule: 'swallowed_error',
+        severity: 'warn',
+        file: h.rel_path,
+        line: h.line,
+        message: `Silent error swallowing: ${h.snippet}`,
+        fix: 'Handle, log, or rethrow error (or add an explanatory comment / // besra-ignore).',
+      });
+    }
+  }
+
+  if (enabled.has('duplicate_constant')) {
+    const driftedConsts =
+      changedFiles !== null
+        ? changedFiles.size === 0
+          ? []
+          : (store.db
+              .prepare(
+                `SELECT name FROM symbols
+                 WHERE kind = 'constant' AND const_value IS NOT NULL
+                   AND name IN (
+                     SELECT s2.name FROM symbols s2 JOIN files f2 ON f2.id = s2.file_id
+                     WHERE s2.kind = 'constant' AND s2.const_value IS NOT NULL
+                       AND f2.rel_path IN (${[...changedFiles].map(() => '?').join(',')})
+                   )
+                 GROUP BY name HAVING COUNT(DISTINCT const_value) > 1`,
+              )
+              .all(...changedFiles) as Array<{ name: string }>)
+        : (store.db
+            .prepare(
+              `SELECT name FROM symbols
+               WHERE kind = 'constant' AND const_value IS NOT NULL
+               GROUP BY name HAVING COUNT(DISTINCT const_value) > 1`,
+            )
+            .all() as Array<{ name: string }>);
+    if (driftedConsts.length > 0) {
+      const constStmt = store.db.prepare(
+        `SELECT f.rel_path, s.start_line, s.const_value
+         FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE s.kind = 'constant' AND s.name = ? AND s.const_value IS NOT NULL
+         ORDER BY f.rel_path, s.start_line`,
+      );
+      for (const dc of driftedConsts) {
+        const occs = constStmt.all(dc.name) as Array<{ rel_path: string; start_line: number; const_value: string }>;
+        if (occs.length < 2 || !occs.some((o) => inScope(o.rel_path))) continue;
+        const base = occs[0]!;
+        const dup = occs.find((o) => o.const_value !== base.const_value);
+        if (dup) {
+          findings.push({
+            rule: 'duplicate_constant',
+            severity: 'warn',
+            file: dup.rel_path,
+            line: dup.start_line,
+            message: `Constant "${dc.name}" drifted: ${dup.const_value} vs ${base.const_value} in ${base.rel_path}:${base.start_line}.`,
+            fix: `Centralize "${dc.name}" in a shared config/constants module.`,
+          });
+        }
+      }
+    }
+  }
+
+  if (enabled.has('broken_nav_route')) {
+    const navExposed = store
+      .stmt("SELECT DISTINCT to_fqn FROM edges WHERE kind = 'exposes_route' AND to_fqn NOT LIKE '%://%'")
+      .all() as Array<{ to_fqn: string }>;
+    if (navExposed.length > 0) {
+      const exposedPatterns = navExposed.map((r) => {
+        const base = r.to_fqn.split('?')[0]!;
+        return new RegExp(`^${base.replace(/[.+^$()|[\]\\]/g, '\\$&').replace(/\{[^}]+\}/g, '[^/]+')}(?:\\?.*)?$`);
+      });
+      const navCalls = queryScopedRows<{ rel_path: string; line: number; to_fqn: string }>(
+        store,
+        `SELECT f.rel_path, e.line, e.to_fqn FROM edges e JOIN files f ON f.id = e.from_file_id WHERE e.kind = 'consumes_route' AND f.lang = 'kotlin'`,
+        (ph) => `SELECT f.rel_path, e.line, e.to_fqn FROM edges e JOIN files f ON f.id = e.from_file_id WHERE e.kind = 'consumes_route' AND f.lang = 'kotlin' AND f.rel_path IN (${ph})`,
+        changedFiles,
+      );
+      for (const nc of navCalls) {
+        if (nc.to_fqn.includes('$')) continue;
+        if (!exposedPatterns.some((re) => re.test(nc.to_fqn))) {
+          findings.push({
+            rule: 'broken_nav_route',
+            severity: 'error',
+            file: nc.rel_path,
+            line: nc.line,
+            message: `Compose navigate("${nc.to_fqn}") matches no registered composable("...") route.`,
+            fix: `Register composable("${nc.to_fqn}") or fix route name.`,
+          });
+        }
+      }
     }
   }
 

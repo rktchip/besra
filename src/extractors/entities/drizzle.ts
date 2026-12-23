@@ -85,6 +85,28 @@ export const drizzleProvider: EntityProvider = {
         // ignore
       }
     }
-    return relFiles.some((f) => /schema\.[tj]s$|drizzle/i.test(f));
+    if (relFiles.some((f) => /(?:^|\/)drizzle\.config\.[cm]?[tj]s$/i.test(f))) {
+      return true;
+    }
+    for (const f of relFiles) {
+      if (!/(?:^|\/)(?:schema\.[tj]s$|.*drizzle.*\.[tj]s$)/i.test(f)) continue;
+      try {
+        const abs = path.join(repoRoot, f);
+        const fd = fs.openSync(abs, 'r');
+        try {
+          const buf = Buffer.alloc(4096);
+          const n = fs.readSync(fd, buf, 0, buf.length, 0);
+          const head = buf.subarray(0, n).toString('utf8');
+          if (head.includes('drizzle-orm') || /\b(?:pgTable|mysqlTable|sqliteTable)\s*\(/.test(head)) {
+            return true;
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        // ignore unreadable candidate
+      }
+    }
+    return false;
   },
 };

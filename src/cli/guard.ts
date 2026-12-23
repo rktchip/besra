@@ -68,27 +68,7 @@ function deny(reason: string): GuardDecision {
   };
 }
 
-const SUPPRESSION_RE = /(@ts-ignore|@ts-expect-error|eslint-disable(?:-next-line|-line)?|@Suppress\b|#\s*noqa\b|besra-ignore)(.*)$/i;
-const RATIONALE_RE = /(?:--|:|because|reason\s*[:=])\s*[A-Za-z0-9]{2,}|\s+[A-Za-z][A-Za-z0-9_-]{3,}\s+[A-Za-z][A-Za-z0-9_-]{2,}/i;
-
-/**
- * Shared single-source-of-truth scanner for lint/type/Besra suppressions lacking a trailing reason.
- */
-export function findUnreasonedSuppressions(source: string): Array<{ line: number; snippet: string }> {
-  const hits: Array<{ line: number; snippet: string }> = [];
-  const lines = source.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (!/(?:@ts-ignore|@ts-expect-error|eslint-disable|@Suppress|#\s*noqa|besra-ignore)/i.test(line)) continue;
-    const m = SUPPRESSION_RE.exec(line);
-    if (!m) continue;
-    const tail = (m[2] ?? '').replace(/\*\/\s*$|-->\s*$|"\s*\)\s*$|\)\s*$/, '').trim();
-    if (!RATIONALE_RE.test(tail)) {
-      hits.push({ line: i + 1, snippet: line.trim().slice(0, 100) });
-    }
-  }
-  return hits;
-}
+export { findUnreasonedSuppressions } from '../extractors/protocol.js';
 
 /**
  * Shared anti-tamper validator for `.besra.json` (used by both PreToolUse guard and in-engine apply_edits).

@@ -84,6 +84,50 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         return;
       }
+      const isTty = Boolean(process.stdout.isTTY);
+      const barW = 24;
+      let parseLineActive = false;
+      const writeProgress = (ev: { phase: string; current?: number; total?: number; label?: string }): void => {
+        if (!isTty) return;
+        if (ev.phase === 'scan') {
+          if (typeof ev.current === 'number') {
+            process.stdout.write(`\r|  * Scanning files - ${ev.current.toLocaleString()} found${' '.repeat(12)}\n`);
+          } else {
+            process.stdout.write(`T  Building codebase knowledge\n|\n|  . Scanning files...`);
+          }
+          return;
+        }
+        if (ev.phase === 'parse' && typeof ev.current === 'number' && typeof ev.total === 'number' && ev.total > 0) {
+          parseLineActive = true;
+          const pct = Math.min(100, Math.round((ev.current * 100) / ev.total));
+          const fill = Math.round((barW * pct) / 100);
+          const bar = '#'.repeat(fill) + '-'.repeat(barW - fill);
+          const icon = pct >= 100 ? '*' : '+';
+          const short = ev.label ? ` ${ev.label.slice(-26)}` : '';
+          process.stdout.write(`\r|  ${icon} Parsing code  [${bar}] ${String(pct).padStart(3)}% (${ev.current}/${ev.total})${short}   `);
+          if (ev.current >= ev.total) {
+            process.stdout.write(`\r|  * Parsing code - ${ev.total.toLocaleString()} files done${' '.repeat(36)}\n`);
+            parseLineActive = false;
+          }
+          return;
+        }
+        if (ev.phase === 'link') {
+          if (parseLineActive) {
+            process.stdout.write('\n');
+            parseLineActive = false;
+          }
+          process.stdout.write(`|  . Connecting symbol references...`);
+          return;
+        }
+        if (ev.phase === 'communities') {
+          process.stdout.write(`\r|  * Connecting symbol references - done${' '.repeat(12)}\n|  . Clustering subsystems...`);
+          return;
+        }
+        if (ev.phase === 'done') {
+          process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(20)}\n|\n`);
+        }
+      };
+
       const res = await runBesraInit(cwd, {
         force,
         client: rawClient,
@@ -95,15 +139,18 @@ async function main(): Promise<void> {
         localLlm: args.includes('--local-llm'),
         readOnly,
         fastKernel,
+        onProgress: writeProgress,
       });
       process.stdout.write(
         [
-          `Initialized Besra for ${res.repoRoot}`,
-          `stacks: ${res.stacks.join(', ') || 'auto'}`,
-          `providers: ${res.providers.join(', ') || 'none'}`,
-          `mode: ${res.mode} | profile: ${res.profile} | clients: ${res.clients.join(', ')}`,
-          ...res.files.map((f) => `  [${f.client}] ${f.action}: ${f.path}`),
-          `indexed: ${res.indexedFiles} file(s) (${res.indexMs} ms)`,
+          `*  Initialized Besra for ${res.repoRoot}`,
+          `|  stacks: ${res.stacks.join(', ') || 'auto'}`,
+          `|  providers: ${res.providers.join(', ') || 'none'}`,
+          `|  mode: ${res.mode} | profile: ${res.profile} | clients: ${res.clients.join(', ')}`,
+          ...res.files.map((f) => `|    [${f.client}] ${f.action}: ${f.path}`),
+          `|`,
+          `•  Indexed ${res.indexedFiles.toLocaleString()} files — ${res.symbols.toLocaleString()} symbols, ${res.edges.toLocaleString()} relationships, ${res.entities.toLocaleString()} entities in ${res.indexMs} ms`,
+          `—  Done`,
           '',
         ].join('\n'),
       );

@@ -28,8 +28,15 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     const localDefs: McpToolDefinition[] = [
       {
         name: 'arch_map',
-        description: 'Map repo or `target` (<=1.5KB).',
-        inputSchema: { type: 'object', properties: { target: { type: 'string' }, cwd: { type: 'string' } } },
+        description: 'Map repo (compact), file skeleton (file), or symbol/entity (auto). <=1.5KB.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            mode: { type: 'string', enum: ['auto', 'file', 'compact'] },
+            target: { type: 'string' },
+            cwd: { type: 'string' },
+          },
+        },
       },
       {
         name: 'batch_search',
@@ -45,8 +52,35 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     if (!opts?.readOnly) {
       localDefs.push({
         name: 'apply_edits',
-        description: 'Edit files atomically.',
-        inputSchema: { type: 'object', required: ['edits'], properties: { edits: { type: 'array', items: { type: 'object' } }, cwd: { type: 'string' } } },
+        description: 'Replace exact text hunks atomically.',
+        inputSchema: {
+          type: 'object',
+          required: ['edits'],
+          properties: {
+            edits: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['path', 'hunks'],
+                properties: {
+                  path: { type: 'string' },
+                  hunks: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      required: ['target', 'replacement'],
+                      properties: {
+                        target: { type: 'string' },
+                        replacement: { type: 'string' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            cwd: { type: 'string' },
+          },
+        },
       });
     }
     localDefs.push({
@@ -180,10 +214,16 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
 
   server.registerTool(findDef('arch_map'), async (args) => {
     const input = args as ArchMapInput;
-    return runArchMapTool(
-      opts.localLlm ? { target: input.target, cwd: input.cwd, maxBytes: 1536 } : input,
-      { defaultCwd, env: opts.env, fastKernel: opts.fastKernel },
-    );
+    if (opts.localLlm) {
+      const allowed = input.mode === 'file' || input.mode === 'compact' || input.mode === 'auto'
+        ? input.mode
+        : input.target ? 'auto' : 'compact';
+      return runArchMapTool(
+        { mode: allowed, target: input.target, cwd: input.cwd, maxBytes: 1536 },
+        { defaultCwd, env: opts.env, fastKernel: opts.fastKernel },
+      );
+    }
+    return runArchMapTool(input, { defaultCwd, env: opts.env, fastKernel: opts.fastKernel });
   });
 
   server.registerTool(findDef('batch_search'), async (args) => {

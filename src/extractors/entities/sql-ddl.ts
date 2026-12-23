@@ -60,13 +60,73 @@ function parseSqlColumnDef(
   };
 }
 
+const LARGE_SQL_BYTES = 512 * 1024;
+
+/**
+ * Strips bulky INSERT/REPLACE/COPY data rows from large SQL dumps (> 512 KB)
+ * while preserving DDL statements (CREATE TABLE, ALTER TABLE, etc.) and line count.
+ */
+function stripLargeSqlDataRows(source: string): string {
+  if (source.length <= LARGE_SQL_BYTES) return source;
+  const out: string[] = [];
+  const lines = source.split(/\r?\n/);
+  let inCopy = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (inCopy) {
+      if (line === '\\.') inCopy = false;
+      out.push('');
+      continue;
+    }
+    const trimmed = line.trimStart();
+    if (/^(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|LOCK\s+TABLES|UNLOCK\s+TABLES)\b/i.test(trimmed)) {
+      out.push('');
+      continue;
+    }
+    if (/^COPY\s+.+\s+FROM\s+stdin\s*;/i.test(trimmed)) {
+      inCopy = true;
+      out.push('');
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function isOnlySqliteExtensionErrors(root: SyntaxNode): boolean {
+  let sawError = false;
+  let allSqliteExt = true;
+  const visit = (node: SyntaxNode): void => {
+    if (!allSqliteExt) return;
+    if (node.type === 'ERROR' || node.isMissing) {
+      sawError = true;
+      const text = node.text;
+      const parentText = node.parent?.text ?? '';
+      const combined = `${parentText}\n${text}`;
+      if (!/\bCREATE\s+VIRTUAL\s+TABLE\b|\bUSING\s+fts\d\b|\bPRAGMA\b/i.test(combined)) {
+        allSqliteExt = false;
+      }
+      return;
+    }
+    if (node.hasError) {
+      for (let i = 0; i < node.childCount; i++) {
+        const c = node.child(i);
+        if (c) visit(c);
+      }
+    }
+  };
+  visit(root);
+  return sawError && allSqliteExt;
+}
+
 export async function extractSqlFile(
   _repoRoot: string,
   relPath: string,
   source: string,
   stat: { mtimeMs: number; byteSize: number },
 ): Promise<ExtractedFileRecord> {
-  const parsed = await parseSource('sql', source);
+  const ddlSource = stripLargeSqlDataRows(source);
+  const parsed = await parseSource('sql', ddlSource);
   const entities: ExtractedEntity[] = [];
   const entityRelations: ExtractedEntityRelation[] = [];
 
@@ -137,7 +197,7 @@ export async function extractSqlFile(
     const alterRe =
       /ALTER\s+TABLE\s+([A-Za-z0-9_."`]+)\s+ADD\s+(?:CONSTRAINT\s+\S+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_."`]+)\s*\(([^)]+)\)/gi;
     let am: RegExpExecArray | null;
-    while ((am = alterRe.exec(source)) !== null) {
+    while ((am = alterRe.exec(ddlSource)) !== null) {
       const fromTable = cleanSqlIdent(am[1]!.split('.').pop() ?? am[1]!);
       const fromField = cleanSqlIdent(am[2]!);
       const toTable = cleanSqlIdent(am[3]!.split('.').pop() ?? am[3]!);
@@ -150,9 +210,12 @@ export async function extractSqlFile(
         toNorm: normalizeEntityName(toTable),
         toField,
         cardinality: 'N:1',
-        line: countLines(source.slice(0, am.index)),
+        line: countLines(ddlSource.slice(0, am.index)),
       });
     }
+
+    const hasRealError =
+      root.hasError && !(entities.length > 0 && isOnlySqliteExtensionErrors(root));
 
     return {
       relPath,
@@ -162,7 +225,7 @@ export async function extractSqlFile(
       contentHash: sha1Hex(source),
       loc: countLines(source),
       layer: inferLayer(relPath),
-      parseError: root.hasError ? 'SQL syntax error detected' : null,
+      parseError: hasRealError ? 'SQL syntax error detected' : null,
       symbols: [],
       edges: [],
       entities,

@@ -289,7 +289,10 @@ describe('Gate 9D — Web & Android Seams + Pure-WASM Check Depth', () => {
     assert.equal(check.formatted.includes('supersecret'), false);
     assert.ok(check.findings.some((f) => f.rule === 'client_server_boundary' && f.file === 'ClientForm.tsx'), check.formatted);
     assert.ok(check.findings.some((f) => f.rule === 'cycle' && f.message.includes('build.gradle.kts')), check.formatted);
-    assert.ok(check.findings.some((f) => f.rule === 'broken_nav_route' && f.message.includes('missing_screen')), check.formatted);
+    // broken_nav_route is demoted to --profile strict
+    assert.equal(check.findings.some((f) => f.rule === 'broken_nav_route'), false, check.formatted);
+    const strictCheck = await runArchCheck(repo, { scope: 'all', profile: 'strict', env });
+    assert.ok(strictCheck.findings.some((f) => f.rule === 'broken_nav_route' && f.message.includes('missing_screen')), strictCheck.formatted);
 
     const diImpact = await runArchMapTool({ mode: 'impact', target: 'DiModule.kt', cwd: repo }, { env });
     assert.ok(diImpact.text.includes('DealVm.kt'), diImpact.text);

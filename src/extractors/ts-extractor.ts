@@ -156,8 +156,47 @@ function resolveTsImport(repoRoot: string, absFile: string, specifier: string): 
   return null;
 }
 
-const LOOP_IO_RE = /\b(?:fetch|axios\.\w+|prisma\.\w+\.\w+|db\.\w+|knex\(|query\(|findMany|findFirst|findOne|create\(|update\(|delete\(|completions\.create|generateContent)\b/;
-const SWALLOW_IGNORE_RE = /besra-ignore|allow-swallow/i;
+const SWALLOW_IGNORE_RE = /besra-ignore|allow-swallow|\/\/|\/\*/i;
+const DB_SPECIFIC_METHODS = new Set(['findMany', 'findFirst', 'findOne', 'findUnique', 'findById', 'executeQuery', 'query', 'queryOne', 'queryAll', 'upsert']);
+const DB_GENERIC_METHODS = new Set(['create', 'update', 'delete', 'insert', 'select', 'exec', 'run', 'all']);
+const HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'request', 'head']);
+const NON_DB_RECEIVER_RE = /^(?:document|window|crypto|hash|url|searchParams|out|stack|blocked|bmap|pool|childPool|cache|map|set)$/i;
+const DB_RECEIVER_RE = /^(?:prisma\.\w+|db|tx|trx|knex|conn|sql|sqlite|supabase|mongoose|pb)$/i;
+
+function classifyLoopIoCall(
+  expr: ts.LeftHandSideExpression,
+  sf: ts.SourceFile,
+): { ioKind: 'http' | 'llm' | 'db_query'; method: string } | null {
+  if (ts.isIdentifier(expr)) {
+    if (expr.text === 'fetch') return { ioKind: 'http', method: 'fetch' };
+    if (expr.text === 'knex') return { ioKind: 'db_query', method: 'knex' };
+    return null;
+  }
+  if (!ts.isPropertyAccessExpression(expr)) return null;
+  const method = expr.name.text;
+  const recv = expr.expression.getText(sf).replace(/\s+/g, '');
+  if (method === 'generateContent' || (method === 'create' && /\.(?:completions|messages|responses)$/i.test(recv))) {
+    return { ioKind: 'llm', method };
+  }
+  if ((/^(?:axios|got|ky|http|https)$/i.test(recv) || /(?:HttpClient|ApiClient)$/i.test(recv)) && HTTP_METHODS.has(method)) {
+    return { ioKind: 'http', method };
+  }
+  if (DB_SPECIFIC_METHODS.has(method)) {
+    if (NON_DB_RECEIVER_RE.test(recv)) return null;
+    return { ioKind: 'db_query', method };
+  }
+  if (DB_GENERIC_METHODS.has(method)) {
+    if (NON_DB_RECEIVER_RE.test(recv)) return null;
+    if (
+      /\.(?:collection|from|table)\s*\(/i.test(recv) ||
+      DB_RECEIVER_RE.test(recv) ||
+      /(?:Repo|Repository|Dao|Db|Table|Model)$/i.test(recv)
+    ) {
+      return { ioKind: 'db_query', method };
+    }
+  }
+  return null;
+}
 const STORE_FACTORY_RE = /\b(?:createStore|defineStore|atom|writable|signal|reactive)\s*\(|\bnew\s+(?:Map|Set)\s*\(/;
 const STORE_NAME_RE = /(?:store|state|cache|registry)$/i;
 const STORE_MUT_METHODS = new Set(['set', 'delete', 'clear', 'push', 'pop', 'splice', 'dispatch', 'setState', 'update', 'add']);
@@ -287,6 +326,7 @@ export function extractTsFile(
   const entities: ExtractedEntity[] = [];
   const entityRelations: ExtractedEntityRelation[] = [];
   const loopIoSites: ExtractedLoopIo[] = [];
+  const seenLoopIo = new Set<string>();
   const callSites: ExtractedCallSite[] = [];
   const hygieneIssues: ExtractedHygieneIssue[] = [];
   const reexports: ExtractedReexport[] = [];
@@ -663,16 +703,16 @@ export function extractTsFile(
         });
       }
 
-      // loop_io detection
+      // loop_io detection (callee-only AST check + per-line dedup)
       if (nextInLoop) {
-        const text = node.getText(sf).replace(/\s+/g, ' ').slice(0, 120);
-        if (LOOP_IO_RE.test(text)) {
-          const ioKind = /\b(?:fetch|axios)\b/i.test(text)
-            ? 'http'
-            : /\b(?:completions|generateContent)\b/i.test(text)
-              ? 'llm'
-              : 'db_query';
-          loopIoSites.push({ symbolFqn: nextFn, line, ioKind, snippet: text });
+        const hit = classifyLoopIoCall(node.expression, sf);
+        if (hit) {
+          const dedupKey = `${line}:${hit.ioKind}:${hit.method}`;
+          if (!seenLoopIo.has(dedupKey)) {
+            seenLoopIo.add(dedupKey);
+            const text = node.getText(sf).replace(/\s+/g, ' ').slice(0, 120);
+            loopIoSites.push({ symbolFqn: nextFn, line, ioKind: hit.ioKind, snippet: text });
+          }
         }
       }
 
