@@ -150,6 +150,10 @@ pub struct Walker<'t> {
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
+    extract_with_tree(file_path, source).map(|(out, _)| out)
+}
+
+pub fn extract_with_tree(file_path: &str, source: &str) -> Result<(EmitOut, tree_sitter::Tree), String> {
     let grammar = crate::langs::grammar_for("kotlin").ok_or("no kotlin grammar")?;
     let t0 = std::time::Instant::now();
     let mut parser = Parser::new();
@@ -246,13 +250,16 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
 
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
-    Ok(EmitOut {
-        meta,
-        nodes: w.tables.nodes,
-        edges: w.tables.edges,
-        refs: w.tables.refs,
-        arena: w.arena.into_vec(),
-    })
+    Ok((
+        EmitOut {
+            meta,
+            nodes: w.tables.nodes,
+            edges: w.tables.edges,
+            refs: w.tables.refs,
+            arena: w.arena.into_vec(),
+        },
+        tree,
+    ))
 }
 
 impl<'t> Walker<'t> {

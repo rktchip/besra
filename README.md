@@ -18,7 +18,7 @@
 ║  ▓▓▓  Zero Docker  ·  Zero Cloud  ·  Zero Daemons  ·  Pure WASM Core  ▓▓▓  ║
 ║                                                                            ║
 ╠════════════════════════════════════════════════════════════════════════════╣
-║  RELEASE     : BESRA v0.1.0  (MIT License)                                 ║
+║  RELEASE     : BESRA v0.2.0  (MIT License)                                 ║
 ║  MAINTAINER  : rktchip  //  https://github.com/rktchip/besra               ║
 ║  TYPE        : Unified Local MCP Server + Architecture & Anti-Drift CLI    ║
 ║  PLATFORMS   : Windows 11  ·  macOS  ·  Linux   (Node >= 22.18 LTS)        ║
@@ -341,6 +341,6 @@ besra doctor [--cwd <dir>] [--fast-kernel]
 ║    * typescript          (Apache-2.0) Compiler API extractor & build       ║
 ╠════════════════════════════════════════════════════════════════════════════╣
 ║      ░▒▓█  STAY LOCAL · STAY FAST · ZERO DRIFT · KEEP SHIPPING  █▓▒░       ║
-║    [ EOF // BESRA v0.1.0 // LICENSE: MIT // github.com/rktchip/besra ]     ║
+║    [ EOF // BESRA v0.2.0 // LICENSE: MIT // github.com/rktchip/besra ]     ║
 ╚════════════════════════════════════════════════════════════════════════════╝
 ```

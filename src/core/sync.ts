@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { openRepoStore, type BesraStore } from '../adapters/sqlite-store.js';
-import { tryExtractWithRustKernel } from '../adapters/rust-kernel.js';
+import { runTsJsPrePassWithRustKernel, tryExtractWithRustKernel } from '../adapters/rust-kernel.js';
 import { loadBesraConfig } from './config.js';
 import {
   detectFileLang,
@@ -110,7 +110,23 @@ export async function extractOneFileFromSource(
   if (!lang) return null;
   let record: ExtractedFileRecord;
   if (lang === 'ts' || lang === 'js') {
-    record = extractTsFile(repoRoot, relPath, source, meta, lang);
+    const kernelRec =
+      lang === 'js'
+        ? tryExtractWithRustKernel(repoRoot, relPath, source, meta, lang, {
+            fastKernel: opts?.fastKernel,
+            forceWasm: opts?.forceWasm,
+            env: opts?.env,
+          })
+        : null;
+    if (kernelRec) {
+      record = kernelRec;
+    } else {
+      const prePass =
+        opts?.fastKernel && !opts?.forceWasm
+          ? runTsJsPrePassWithRustKernel(relPath, source, lang, opts)
+          : null;
+      record = extractTsFile(repoRoot, relPath, source, meta, lang, prePass ?? undefined);
+    }
   } else {
     const kernelRec = tryExtractWithRustKernel(repoRoot, relPath, source, meta, lang, {
       fastKernel: opts?.fastKernel,

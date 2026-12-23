@@ -25,7 +25,7 @@ const CS_IO_RE =
 const CS_ROUTE_ATTR_RE = /\[\s*Http(?:Get|Post|Put|Delete|Patch)\b/i;
 const CS_IDENT_TYPES = new Set(['identifier']);
 
-function resolveCsUsing(repoRoot: string, absFile: string, ns: string): string | null {
+export function resolveCsUsing(repoRoot: string, absFile: string, ns: string): string | null {
   const segs = ns.split('.').filter(Boolean);
   if (segs.length === 0) return null;
   const dirs = new Set<string>([path.resolve(repoRoot), path.dirname(absFile)]);

@@ -1,6 +1,7 @@
 // Besra native extraction kernel (MIT License).
 // Core per-language AST walkers adapted from MIT codegraph-kernel (Copyright 2026 Google LLC).
-// Enriched by besra_signals for Besra-specific hashes, LSH shingles, loop_io, and CUDA/C++ calls.
+// Single-parse pipeline enriched by besra_signals for Besra hashes, LSH shingles, loop_io,
+// paramSpec/callSites, hygieneIssues, constValue, and CUDA/C++ calls across all languages.
 
 #![deny(clippy::all)]
 
@@ -83,23 +84,27 @@ pub fn grammar_info(language: String) -> Option<GrammarInfo> {
     })
 }
 
-fn run_raw_extract(file_path: &str, content: &str, language: &str) -> std::result::Result<buffers::EmitOut, String> {
+fn run_raw_extract_with_tree(
+    file_path: &str,
+    content: &str,
+    language: &str,
+) -> std::result::Result<(buffers::EmitOut, tree_sitter::Tree), String> {
     match language {
-        "java" => java::extract(file_path, content),
-        "python" => python::extract(file_path, content),
-        "go" => go::extract(file_path, content),
-        "c" | "cpp" => ccpp::extract(file_path, content, language),
-        "rust" => rustlang::extract(file_path, content),
-        "csharp" => csharp::extract(file_path, content),
-        "php" => php::extract(file_path, content),
-        "kotlin" => kotlin::extract(file_path, content),
-        _ => tsjs::extract(file_path, content, language),
+        "java" => java::extract_with_tree(file_path, content),
+        "python" => python::extract_with_tree(file_path, content),
+        "go" => go::extract_with_tree(file_path, content),
+        "c" | "cpp" => ccpp::extract_with_tree(file_path, content, language),
+        "rust" => rustlang::extract_with_tree(file_path, content),
+        "csharp" => csharp::extract_with_tree(file_path, content),
+        "php" => php::extract_with_tree(file_path, content),
+        "kotlin" => kotlin::extract_with_tree(file_path, content),
+        _ => tsjs::extract_with_tree(file_path, content, language),
     }
 }
 
 #[napi]
 pub fn extract_file(file_path: String, content: String, language: String) -> Result<ExtractBuffers> {
-    let out = run_raw_extract(&file_path, &content, &language).map_err(Error::from_reason)?;
+    let (out, _) = run_raw_extract_with_tree(&file_path, &content, &language).map_err(Error::from_reason)?;
     Ok(ExtractBuffers {
         meta: out.meta.into(),
         nodes: out.nodes.into(),
@@ -116,7 +121,7 @@ pub fn extract_besra_file(
     language: String,
 ) -> Result<besra_signals::BesraExtractResult> {
     let (prepared, is_cuda) = besra_signals::prepare_cuda_if_needed(&file_path, &content, &language);
-    let out = run_raw_extract(&file_path, &prepared, &language).map_err(Error::from_reason)?;
-    besra_signals::enrich_from_emit(&file_path, &content, &language, out, &prepared, is_cuda)
+    let (out, tree) = run_raw_extract_with_tree(&file_path, &prepared, &language).map_err(Error::from_reason)?;
+    besra_signals::enrich_from_emit(&file_path, &content, &language, out, &tree, &prepared, is_cuda)
         .map_err(Error::from_reason)
 }

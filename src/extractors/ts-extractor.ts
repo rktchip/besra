@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import ts from 'typescript';
+import type { BesraTsPrePass } from '../adapters/rust-kernel.js';
 import { inferLayer, toPosixRelPath } from '../core/paths.js';
 import {
   computeNormalizedAstHash,
@@ -113,7 +114,7 @@ function resolveCandidateFile(basePath: string): string | null {
   return null;
 }
 
-function resolveTsImport(repoRoot: string, absFile: string, specifier: string): string | null {
+export function resolveTsImport(repoRoot: string, absFile: string, specifier: string): string | null {
   if (!specifier) return null;
   const dir = path.dirname(absFile);
   if (specifier.startsWith('.')) {
@@ -303,6 +304,7 @@ export function extractTsFile(
   source: string,
   stat: { mtimeMs: number; byteSize: number },
   lang: 'ts' | 'js' | 'vue' | 'svelte',
+  prePass?: BesraTsPrePass,
 ): ExtractedFileRecord {
   const absFile = path.resolve(repoRoot, relPath);
   const scriptKind =
@@ -334,7 +336,7 @@ export function extractTsFile(
   const importedEntityStems = new Set<string>();
   const tsImportedFns = new Map<string, { file: string; name: string }>();
   const tsImportedNs = new Map<string, string>();
-  const isClientFile = hasLeadingDirective(source, 'use client');
+  const isClientFile = prePass ? prePass.isClientDirective : hasLeadingDirective(source, 'use client');
   const isTestFile =
     /(?:^|\/)(?:__tests__|tests?|e2e|spec)\//i.test(relPath) ||
     /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(relPath);
@@ -386,6 +388,8 @@ export function extractTsFile(
     if (owner) classMethodNames.add(fqn);
     const paramText = params.map((p) => p.getText(sf)).join(', ');
     const sig = `${name}(${paramText})${retType ? `: ${retType.getText(sf)}` : ''}`.slice(0, 180);
+    const preSym = prePass?.hashByNameLine.get(`${name}:${startLine}`);
+    let bodyHash = preSym?.bodyHash;
     let normAstHash: string | undefined;
     let shingles: string[] | undefined;
     let lshBands: string | undefined;
@@ -408,6 +412,7 @@ export function extractTsFile(
       startLine,
       endLine,
       isExported: exported,
+      bodyHash,
       normAstHash,
       shingles,
       lshBands,

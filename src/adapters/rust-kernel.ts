@@ -5,9 +5,10 @@
  *
  * Rules:
  * - Default OFF (enabled only via --fast-kernel or .besra.json "fastKernel": true, when ALLOW_NATIVE_BINARY !== false).
+ * - Zero artificial handicaps across Python, Go, Rust, C#, PHP, Kotlin, Java, C, C++/CUDA, and JS/TS pre-pass.
  * - NEVER compiles Rust during npm install and NEVER copies .node binaries into Besra's node_modules.
- * - Falls back silently to pure WASM on framework/entity marker-bearing files, changed files
- *   when forced, parse errors, ABI mismatches, or missing binaries.
+ * - Falls back silently to WASM/TS on syntax errors where canonical error recovery differs, ORM/DI AST-only files,
+ *   or missing native binaries.
  */
 
 import * as fs from 'node:fs';
@@ -15,16 +16,32 @@ import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { getDataDir, inferLayer, type SupportedLang } from '../core/paths.js';
 import { resolveLocalInclude } from '../extractors/cpp-extractor.js';
+import { resolveCsUsing } from '../extractors/csharp-extractor.js';
+import { extractEfCoreEntities, hasEfCoreMarkers } from '../extractors/entities/efcore.js';
+import { extractPythonOrmEntities } from '../extractors/entities/sqlalchemy-django.js';
+import { resolveGoImport } from '../extractors/go-extractor.js';
+import { resolvePsr4Class } from '../extractors/php-extractor.js';
 import {
   countLines,
+  normalizeEntityName,
   sha1Hex,
   type EdgeKind,
+  type ExtractedCallSite,
   type ExtractedEdge,
+  type ExtractedEntity,
+  type ExtractedEntityField,
+  type ExtractedEntityRelation,
   type ExtractedFileRecord,
+  type ExtractedHygieneIssue,
   type ExtractedLoopIo,
+  type ExtractedReexport,
   type ExtractedSymbol,
   type SymbolKind,
+  type SymbolParamSpec,
 } from '../extractors/protocol.js';
+import { resolvePythonImport } from '../extractors/python-extractor.js';
+import { resolveRustUsePath } from '../extractors/rust-extractor.js';
+import { resolveTsImport } from '../extractors/ts-extractor.js';
 
 const EXPECTED_ABI_VERSION = 2;
 const NONE = 0xffffffff;
@@ -43,6 +60,13 @@ interface KernelBuffers {
   arena: Buffer;
 }
 
+interface BesraNativeParamSpec {
+  params: string[];
+  minArgs: number;
+  maxArgs?: number | null;
+  hasKwargs: boolean;
+}
+
 interface BesraNativeSymbol {
   fqn: string;
   name: string;
@@ -56,6 +80,8 @@ interface BesraNativeSymbol {
   normAstHash?: string;
   shingles?: string[];
   lshBands?: string;
+  constValue?: string;
+  paramSpec?: BesraNativeParamSpec;
 }
 
 interface BesraNativeEdge {
@@ -77,13 +103,31 @@ interface BesraNativeLoopIo {
   snippet: string;
 }
 
-interface BesraNativeResult {
+interface BesraNativeHygieneIssue {
+  kind: string;
+  line: number;
+  snippet: string;
+}
+
+interface BesraNativeCallSite {
+  calleeName: string;
+  positionalCount: number;
+  keywordNames: string[];
+  hasStarArgs: boolean;
+  hasDoubleStar: boolean;
+  line: number;
+}
+
+export interface BesraNativeResult {
   parseError?: string;
   isCuda: boolean;
+  isClientDirective: boolean;
   symbols: BesraNativeSymbol[];
   edges: BesraNativeEdge[];
   includes: BesraNativeInclude[];
   loopIoSites: BesraNativeLoopIo[];
+  hygieneIssues: BesraNativeHygieneIssue[];
+  callSites: BesraNativeCallSite[];
 }
 
 interface KernelContractInfo {
@@ -109,6 +153,14 @@ export interface RustKernelProbeResult {
   besraNative: boolean;
   languages: string[];
   reason?: string;
+}
+
+export interface BesraTsPrePass {
+  isClientDirective: boolean;
+  parseError: string | null;
+  loopIoSites: ExtractedLoopIo[];
+  hygieneIssues: ExtractedHygieneIssue[];
+  hashByNameLine: ReadonlyMap<string, { bodyHash?: string; normAstHash?: string; shingles?: string[]; lshBands?: string }>;
 }
 
 const require = createRequire(import.meta.url);
@@ -236,12 +288,36 @@ export function resetRustKernelCache(): void {
   probeCache.clear();
 }
 
-const PHP_MARKER_RE =
-  /\$table\b|\$fillable\b|\b(?:belongsTo|hasMany|hasOne|belongsToMany)\s*\(|Schema::|Route::|\b(?:foreach|for|while|do)\s*\(/;
-const KOTLIN_MARKER_RE =
-  /@(?:Entity|Dao|Query|Insert|Update|Delete|Composable|GET|POST|PUT|PATCH|DELETE)\b|\bdata\s+class\b|\bForeignKey\b/;
-const JAVA_MARKER_RE =
-  /@(?:GET|POST|PUT|PATCH|DELETE|Entity|Dao)\b|\b[A-Z]\w*(?:Dto|DTO|Entity)\b/;
+// Only framework/schema declarations whose AST-heavy entity extractors live in php-extractor/android-extractor defer to WASM;
+// general code, loops, long files, and all C/C++/Python/Go/Rust/C#/JS stay 100% on besra-kernel.
+const PHP_ENTITY_MARKER_RE = /\$table\b|\$fillable\b|\b(?:belongsTo|hasMany|hasOne|belongsToMany)\s*\(|Schema::|Route::/;
+const KOTLIN_FRAMEWORK_MARKER_RE =
+  /@(?:Entity|Dao|Query|Insert|Update|Delete|Composable|Provides|Binds|Inject|GET|POST|PUT|PATCH|DELETE)\b|\bdata\s+class\b|\bForeignKey\b/;
+const JAVA_FRAMEWORK_MARKER_RE =
+  /@(?:GET|POST|PUT|PATCH|DELETE|Entity|Dao|Provides|Inject)\b|\b[A-Z]\w*(?:Dto|DTO|Entity)\b/;
+const JS_COMPLEX_MARKER_RE =
+  /\b(?:pgTable|mysqlTable|sqliteTable|outputSchema|defineStore|createStore)\b|^\s*['"]use (?:client|server)['"]|this\.[A-Za-z_]/m;
+
+function mapSupportedLangToKernel(relPath: string, lang: SupportedLang): string | null {
+  switch (lang) {
+    case 'c':
+    case 'cpp':
+    case 'python':
+    case 'go':
+    case 'rust':
+    case 'csharp':
+    case 'php':
+    case 'kotlin':
+    case 'java':
+      return lang;
+    case 'js':
+      return relPath.endsWith('.jsx') ? 'jsx' : 'javascript';
+    case 'ts':
+      return relPath.endsWith('.tsx') ? 'tsx' : 'typescript';
+    default:
+      return null;
+  }
+}
 
 export function canRouteToRustKernel(
   lang: SupportedLang,
@@ -250,26 +326,86 @@ export function canRouteToRustKernel(
 ): boolean {
   if (!opts.fastKernel || opts.forceWasm) return false;
   const loaded = loadKernelCached(opts.env);
-  if (!loaded.mod || !loaded.info.languages.includes(lang)) return false;
-
+  if (!loaded.mod) return false;
   const hasRichBesraApi = typeof loaded.mod.extractBesraFile === 'function';
-  // C and C++/CUDA route directly to Besra's native Rust kernel when extractBesraFile is available.
-  if ((lang === 'c' || lang === 'cpp') && hasRichBesraApi) {
-    return true;
+
+  if (hasRichBesraApi) {
+    if (lang === 'c' || lang === 'cpp' || lang === 'python' || lang === 'go' || lang === 'rust' || lang === 'csharp') {
+      return loaded.info.languages.includes(lang);
+    }
+    if (lang === 'js') {
+      return loaded.info.languages.includes('javascript') && !JS_COMPLEX_MARKER_RE.test(source);
+    }
+    if (lang === 'php') return !PHP_ENTITY_MARKER_RE.test(source);
+    if (lang === 'kotlin') return !KOTLIN_FRAMEWORK_MARKER_RE.test(source);
+    if (lang === 'java') return !JAVA_FRAMEWORK_MARKER_RE.test(source);
+    return false;
   }
 
+  // Legacy buffer-only kernel support
   if (lang !== 'php' && lang !== 'kotlin' && lang !== 'java') return false;
-
-  // Keep Besra's custom framework/ORM signals intact by routing marker-bearing files to WASM.
-  if (lang === 'php') {
-    if (PHP_MARKER_RE.test(source)) return false;
-    if (source.includes('function ') && countLines(source) >= 20) return false;
-  } else if (lang === 'kotlin') {
-    if (KOTLIN_MARKER_RE.test(source)) return false;
-  } else if (lang === 'java') {
-    if (JAVA_MARKER_RE.test(source)) return false;
-  }
+  if (!loaded.info.languages.includes(lang)) return false;
+  if (lang === 'php' && PHP_ENTITY_MARKER_RE.test(source)) return false;
+  if (lang === 'kotlin' && KOTLIN_FRAMEWORK_MARKER_RE.test(source)) return false;
+  if (lang === 'java' && JAVA_FRAMEWORK_MARKER_RE.test(source)) return false;
   return true;
+}
+
+/**
+ * Runs a fast native Rust pre-pass for TS/JS files (syntax check, client directive,
+ * loop_io, hygiene, and normalized AST symbol hashes) with zero WASM overhead.
+ */
+export function runTsJsPrePassWithRustKernel(
+  relPath: string,
+  source: string,
+  lang: 'ts' | 'js',
+  opts: { fastKernel?: boolean; forceWasm?: boolean; env?: NodeJS.ProcessEnv },
+): BesraTsPrePass | null {
+  if (!opts.fastKernel || opts.forceWasm) return null;
+  const loaded = loadKernelCached(opts.env);
+  if (!loaded.mod || typeof loaded.mod.extractBesraFile !== 'function') return null;
+  const kLang = mapSupportedLangToKernel(relPath, lang);
+  if (!kLang) return null;
+
+  try {
+    const res = loaded.mod.extractBesraFile(relPath, source, kLang);
+    const hashByNameLine = new Map<
+      string,
+      { bodyHash?: string; normAstHash?: string; shingles?: string[]; lshBands?: string }
+    >();
+    for (const s of res.symbols) {
+      hashByNameLine.set(`${s.name}:${s.startLine}`, {
+        bodyHash: s.bodyHash ?? undefined,
+        normAstHash: s.normAstHash ?? undefined,
+        shingles: s.shingles && s.shingles.length > 0 ? s.shingles : undefined,
+        lshBands: s.lshBands ?? undefined,
+      });
+    }
+    return {
+      isClientDirective: res.isClientDirective,
+      parseError: res.parseError ?? null,
+      loopIoSites: res.loopIoSites.map((io) => ({
+        symbolFqn: io.symbolFqn ?? undefined,
+        line: io.line,
+        ioKind:
+          io.ioKind === 'http' || io.ioKind === 'orm_lazy' || io.ioKind === 'llm'
+            ? io.ioKind
+            : 'db_query',
+        snippet: io.snippet,
+      })),
+      hygieneIssues: res.hygieneIssues.map((h) => ({
+        kind:
+          h.kind === 'unreasoned_suppression' || h.kind === 'env_key' || h.kind === 'client_server_leak'
+            ? h.kind
+            : 'swallowed_error',
+        line: h.line,
+        snippet: h.snippet,
+      })),
+      hashByNameLine,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function readArenaStr(arena: Buffer, row: Buffer, offset: number): string | undefined {
@@ -300,6 +436,8 @@ function mapKernelKind(raw: string | undefined): SymbolKind {
     case 'composable':
     case 'component':
       return 'composable';
+    case 'dto':
+      return 'dto';
     default:
       return 'function';
   }
@@ -310,6 +448,218 @@ function mapEdgeKind(raw: string): EdgeKind | null {
     return raw;
   }
   return null;
+}
+
+function extractBraceDtoEntities(
+  source: string,
+  headerRe: RegExp,
+  fieldRe: RegExp,
+): ExtractedEntity[] {
+  const entities: ExtractedEntity[] = [];
+  const lines = source.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const m = headerRe.exec(lines[i]!);
+    if (!m?.[1]) continue;
+    const name = m[1];
+    const startLine = i + 1;
+    let endLine = startLine;
+    let depth = (lines[i]!.match(/\{/g) ?? []).length - (lines[i]!.match(/\}/g) ?? []).length;
+    const fields: ExtractedEntityField[] = [];
+    for (let j = i + 1; j < lines.length && depth > 0; j++) {
+      const ln = lines[j]!;
+      depth += (ln.match(/\{/g) ?? []).length - (ln.match(/\}/g) ?? []).length;
+      endLine = j + 1;
+      const fm = fieldRe.exec(ln.trim());
+      if (fm?.[1] && fm[2]) {
+        const ft = fm[2].trim();
+        fields.push({ name: fm[1], type: ft, required: !ft.startsWith('*') && !ft.startsWith('Option<') && !ft.endsWith('?') });
+      }
+    }
+    if (fields.length >= 2) {
+      entities.push({ name, normName: normalizeEntityName(name), sourceKind: 'api_dto', startLine, endLine, fields });
+    }
+  }
+  return entities;
+}
+
+function applyPythonPostPass(
+  repoRoot: string,
+  relPath: string,
+  source: string,
+  symbols: ExtractedSymbol[],
+  edges: ExtractedEdge[],
+  callSitesIn: BesraNativeCallSite[],
+): {
+  entities: ExtractedEntity[];
+  entityRelations: ExtractedEntityRelation[];
+  callSites: ExtractedCallSite[];
+  reexports: ExtractedReexport[];
+} {
+  const absFile = path.resolve(repoRoot, relPath);
+  const lines = source.split(/\r?\n/);
+  const isInitFile = path.posix.basename(relPath) === '__init__.py';
+
+  // Detect `if TYPE_CHECKING:` line ranges so type-only imports don't emit dependency cycle edges.
+  const typeCheckLines = new Set<number>();
+  let tcIndent: number | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = raw.search(/\S/);
+    if (tcIndent !== null && indent <= tcIndent) tcIndent = null;
+    if (/^if\s+(?:typing\.)?TYPE_CHECKING\s*:/.test(trimmed)) {
+      tcIndent = indent;
+      typeCheckLines.add(i + 1);
+      continue;
+    }
+    if (tcIndent !== null && indent > tcIndent) typeCheckLines.add(i + 1);
+  }
+
+  // Canonicalize Python FQNs to `relPath#Name` and apply decorator semantics (`@mcp.tool`, `@router.get`, `@dataclass`, mutating decorators).
+  for (const sym of symbols) {
+    if (!sym.fqn.includes('#')) {
+      sym.fqn = `${relPath}#${sym.fqn}`;
+    }
+    const decLines: string[] = [];
+    for (let ln = sym.startLine - 2; ln >= 0 && decLines.length < 6; ln--) {
+      const dt = lines[ln]?.trim() ?? '';
+      if (dt.startsWith('@')) decLines.push(dt);
+      else if (dt !== '') break;
+    }
+    if (decLines.some((d) => /@(?:mcp\.tool|tool)\b/.test(d))) sym.kind = 'ai_tool';
+    else if (decLines.some((d) => /@(?:app|router|bp|blueprint)\.(?:get|post|put|patch|delete|route)\b/i.test(d))) {
+      sym.kind = 'route';
+    }
+    if (sym.kind === 'class') {
+      const header = lines[sym.startLine - 1] ?? '';
+      if (decLines.some((d) => /\bdataclass\b/.test(d)) || /\b(?:BaseModel|TypedDict|Schema)\b/.test(header)) {
+        sym.kind = 'dto';
+      }
+    }
+    if (sym.kind === 'method' || sym.kind === 'function') {
+      const hasMutating = decLines.some(
+        (d) =>
+          !/^@(?:staticmethod|classmethod|lru_cache|cache|override|dataclass|property|[A-Za-z_]+\.setter)\b/.test(d) &&
+          !/@(?:mcp\.tool|tool|app|router|bp|blueprint)\b/i.test(d),
+      );
+      if (decLines.some((d) => /^@(?:property|[A-Za-z_]+\.setter)\b/.test(d)) || hasMutating) {
+        sym.paramSpec = undefined;
+      }
+    }
+  }
+
+  const importedFns = new Map<string, { file: string; name: string }>();
+  const importedMods = new Map<string, string>();
+  const reexports: ExtractedReexport[] = [];
+  const seenImports = new Set<string>();
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNum = i + 1;
+    if (typeCheckLines.has(lineNum)) continue;
+    const t = lines[i]!.trim();
+    if (!t || t.startsWith('#')) continue;
+
+    const impM = /^import\s+([A-Za-z0-9_.]+)(?:\s+as\s+([A-Za-z0-9_]+))?/.exec(t);
+    if (impM?.[1]) {
+      const target = resolvePythonImport(repoRoot, absFile, impM[1], 0);
+      if (target && !seenImports.has(`${target}:${lineNum}`)) {
+        seenImports.add(`${target}:${lineNum}`);
+        edges.push({ toFqPath: target, toFqn: impM[1], kind: 'imports', confidence: 'extracted', line: lineNum });
+        const alias = impM[2] ?? impM[1].split('.').pop() ?? impM[1];
+        importedMods.set(alias, target);
+      }
+      continue;
+    }
+
+    const fromM = /^from\s+(\.*)\s*([A-Za-z0-9_.]*)\s+import\s+(.+)$/.exec(t);
+    if (fromM) {
+      const dots = fromM[1]?.length ?? 0;
+      const modSpec = fromM[2] ?? '';
+      const rawItems = fromM[3]!.replace(/[()]/g, '').split(',').map((s) => s.trim()).filter(Boolean);
+      const isStar = rawItems.includes('*');
+      const pairs = rawItems
+        .filter((x) => x !== '*')
+        .map((x) => {
+          const [orig, alias] = x.split(/\s+as\s+/);
+          return { orig: orig!.trim(), local: (alias ?? orig)!.trim() };
+        });
+      const target = resolvePythonImport(repoRoot, absFile, modSpec, dots, pairs.map((p) => p.orig));
+      if (target) {
+        if (!seenImports.has(`${target}:${lineNum}`)) {
+          seenImports.add(`${target}:${lineNum}`);
+          edges.push({
+            toFqPath: target,
+            toFqn: `${'.'.repeat(dots)}${modSpec}` || pairs[0]?.orig || target,
+            kind: 'imports',
+            confidence: 'extracted',
+            line: lineNum,
+          });
+        }
+        for (const p of pairs) {
+          const subTarget = resolvePythonImport(repoRoot, absFile, modSpec, dots, [p.orig]);
+          if (subTarget && subTarget.endsWith(`/${p.orig}.py`)) importedMods.set(p.local, subTarget);
+          else importedFns.set(p.local, { file: target, name: p.orig });
+          if (isInitFile) {
+            reexports.push({ exportName: p.local, targetFilePath: subTarget ?? target, origName: p.orig, isStar: false, line: lineNum });
+          }
+        }
+        if (isInitFile && isStar) {
+          reexports.push({ exportName: '*', targetFilePath: target, origName: '*', isStar: true, line: lineNum });
+        }
+      }
+    }
+  }
+
+  // Extract Python ORM + dataclass DTO entities in pure JS.
+  const ormResult = extractPythonOrmEntities(relPath, source);
+  const dtoEntities = extractBraceDtoEntities(source, /^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:/, /^$/);
+  const entities: ExtractedEntity[] = [...ormResult.entities];
+  const ormNames = new Set(entities.map((e) => e.name));
+  for (const sym of symbols) {
+    if (sym.kind !== 'dto' || ormNames.has(sym.name)) continue;
+    const fields: ExtractedEntityField[] = [];
+    for (let ln = sym.startLine; ln < sym.endLine && ln < lines.length; ln++) {
+      const fm = /^\s{2,}([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^=]+?)(?:\s*=.*)?$/.exec(lines[ln]!);
+      if (fm?.[1] && fm[2] && !fm[1].startsWith('_')) {
+        fields.push({ name: fm[1], type: fm[2].trim(), required: !lines[ln]!.includes('=') && !/Optional|None/.test(fm[2]) });
+      }
+    }
+    if (fields.length > 0) {
+      entities.push({ name: sym.name, normName: normalizeEntityName(sym.name), sourceKind: 'api_dto', startLine: sym.startLine, endLine: sym.endLine, fields });
+    }
+  }
+  void dtoEntities;
+
+  // Bind callSites to resolved files (`importedFns` / `importedMods` / self-file).
+  const localFnNames = new Set(symbols.filter((s) => s.kind === 'function' || s.kind === 'method').map((s) => s.name));
+  const callSites: ExtractedCallSite[] = [];
+  for (const cs of callSitesIn) {
+    const lineText = lines[cs.line - 1] ?? '';
+    const dotM = new RegExp(`([A-Za-z_][A-Za-z0-9_]*)\\.${cs.calleeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`).exec(lineText);
+    let calleeFile = relPath;
+    let calleeName = cs.calleeName;
+    if (dotM?.[1] && importedMods.has(dotM[1])) {
+      calleeFile = importedMods.get(dotM[1])!;
+    } else if (!dotM && importedFns.has(cs.calleeName)) {
+      const hit = importedFns.get(cs.calleeName)!;
+      calleeFile = hit.file;
+      calleeName = hit.name;
+    } else if (dotM || !localFnNames.has(cs.calleeName)) {
+      continue;
+    }
+    callSites.push({
+      calleeName,
+      calleeFilePath: calleeFile,
+      positionalCount: cs.positionalCount,
+      keywordNames: cs.keywordNames,
+      hasStarArgs: cs.hasStarArgs,
+      hasDoubleStar: cs.hasDoubleStar,
+      line: cs.line,
+    });
+  }
+
+  return { entities, entityRelations: ormResult.entityRelations, callSites, reexports };
 }
 
 export function tryExtractWithRustKernel(
@@ -326,7 +676,9 @@ export function tryExtractWithRustKernel(
 
   try {
     if (typeof loaded.mod.extractBesraFile === 'function') {
-      const rich = loaded.mod.extractBesraFile(relPath, source, lang);
+      const kLang = mapSupportedLangToKernel(relPath, lang);
+      if (!kLang) return null;
+      const rich = loaded.mod.extractBesraFile(relPath, source, kLang);
       if (rich.parseError && !rich.isCuda && lang !== 'c' && lang !== 'cpp') {
         return null;
       }
@@ -344,21 +696,24 @@ export function tryExtractWithRustKernel(
         normAstHash: s.normAstHash ?? undefined,
         shingles: s.shingles && s.shingles.length > 0 ? s.shingles : undefined,
         lshBands: s.lshBands ?? undefined,
+        constValue: s.constValue ?? undefined,
+        paramSpec: s.paramSpec
+          ? ({
+              params: s.paramSpec.params,
+              minArgs: s.paramSpec.minArgs,
+              maxArgs: s.paramSpec.maxArgs ?? null,
+              hasKwargs: s.paramSpec.hasKwargs,
+            } satisfies SymbolParamSpec)
+          : undefined,
       }));
 
       const edges: ExtractedEdge[] = [];
-      const absFile = path.join(repoRoot, relPath);
+      const absFile = path.resolve(repoRoot, relPath);
       if (rich.includes.length > 0 && (lang === 'c' || lang === 'cpp')) {
         for (const inc of rich.includes) {
           const target = resolveLocalInclude(repoRoot, absFile, inc.path);
           if (target && target !== relPath) {
-            edges.push({
-              toFqPath: target,
-              toFqn: inc.path,
-              kind: 'imports',
-              confidence: 'extracted',
-              line: inc.line,
-            });
+            edges.push({ toFqPath: target, toFqn: inc.path, kind: 'imports', confidence: 'extracted', line: inc.line });
           }
         }
       }
@@ -366,9 +721,28 @@ export function tryExtractWithRustKernel(
       for (const e of rich.edges) {
         const mapped = mapEdgeKind(e.kind);
         if (!mapped) continue;
-        if (mapped === 'imports' && (lang === 'c' || lang === 'cpp')) continue;
+        if (mapped === 'imports' && (lang === 'c' || lang === 'cpp' || lang === 'python')) continue;
+
+        if (mapped === 'imports') {
+          let resolved: string | null = null;
+          if (lang === 'go') resolved = resolveGoImport(repoRoot, absFile, e.toFqn.replace(/^"|"$/g, ''));
+          else if (lang === 'rust') resolved = resolveRustUsePath(repoRoot, absFile, e.toFqn);
+          else if (lang === 'csharp') resolved = resolveCsUsing(repoRoot, absFile, e.toFqn);
+          else if (lang === 'php') resolved = resolvePsr4Class(repoRoot, absFile, e.toFqn);
+          else if (lang === 'js') resolved = resolveTsImport(repoRoot, absFile, e.toFqn.replace(/^['"]|['"]$/g, ''));
+          if (resolved && resolved !== relPath) {
+            edges.push({ toFqPath: resolved, toFqn: e.toFqn, kind: 'imports', confidence: 'extracted', line: Math.max(1, e.line) });
+          } else {
+            edges.push({ toFqn: e.toFqn, kind: 'imports', confidence: 'extracted', line: Math.max(1, e.line) });
+          }
+          continue;
+        }
+
         edges.push({
-          fromSymbolFqn: e.fromSymbolFqn ?? undefined,
+          fromSymbolFqn:
+            e.fromSymbolFqn && lang === 'python' && !e.fromSymbolFqn.includes('#')
+              ? `${relPath}#${e.fromSymbolFqn}`
+              : e.fromSymbolFqn ?? undefined,
           toFqn: e.toFqn,
           kind: mapped,
           confidence: 'extracted',
@@ -376,14 +750,78 @@ export function tryExtractWithRustKernel(
         });
       }
 
+      let entities: ExtractedEntity[] = [];
+      let entityRelations: ExtractedEntityRelation[] = [];
+      let callSites: ExtractedCallSite[] = [];
+      let reexports: ExtractedReexport[] = [];
+
+      if (lang === 'python') {
+        const pyPost = applyPythonPostPass(repoRoot, relPath, source, symbols, edges, rich.callSites);
+        entities = pyPost.entities;
+        entityRelations = pyPost.entityRelations;
+        callSites = pyPost.callSites;
+        reexports = pyPost.reexports;
+      } else if (lang === 'csharp') {
+        if (hasEfCoreMarkers(source)) {
+          const ef = extractEfCoreEntities(relPath, source);
+          entities = ef.entities;
+          entityRelations = ef.entityRelations;
+        }
+        if (entities.length === 0) {
+          entities = extractBraceDtoEntities(
+            source,
+            /\b(?:public|internal)?\s*(?:sealed\s+)?(?:partial\s+)?(?:record|struct|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\{/,
+            /^(?:public|internal)?\s*([A-Za-z_][A-Za-z0-9_<>,?]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/,
+          ).map((e) => ({
+            ...e,
+            fields: e.fields.map((f) => ({ name: f.type, type: f.name, required: f.required })),
+          }));
+        }
+      } else if (lang === 'go') {
+        entities = extractBraceDtoEntities(
+          source,
+          /^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\s*\{/,
+          /^([A-Za-z_][A-Za-z0-9_]*)\s+([*[\]A-Za-z0-9_.]+)(?:\s+`[^`]*`)?$/,
+        );
+      } else if (lang === 'rust') {
+        entities = extractBraceDtoEntities(
+          source,
+          /^(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/,
+          /^(?:pub(?:\([^)]*\))?\s+)?([a-z_][A-Za-z0-9_]*)\s*:\s*([^,]+),?$/,
+        );
+        // Rust `mod foo;` module edges
+        const lines = source.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          const modM = /^(?:pub\s+)?mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;/.exec(lines[i]!.trim());
+          if (modM?.[1]) {
+            const modTarget = resolveRustUsePath(repoRoot, absFile, `use self::${modM[1]};`);
+            if (modTarget) {
+              edges.push({ toFqPath: modTarget, toFqn: `mod ${modM[1]}`, kind: 'imports', confidence: 'extracted', line: i + 1 });
+            }
+          }
+        }
+      }
+
       const loopIoSites: ExtractedLoopIo[] = rich.loopIoSites.map((io) => ({
-        symbolFqn: io.symbolFqn ?? undefined,
+        symbolFqn:
+          io.symbolFqn && lang === 'python' && !io.symbolFqn.includes('#')
+            ? `${relPath}#${io.symbolFqn}`
+            : io.symbolFqn ?? undefined,
         line: io.line,
         ioKind:
           io.ioKind === 'http' || io.ioKind === 'orm_lazy' || io.ioKind === 'llm'
             ? io.ioKind
             : 'db_query',
         snippet: io.snippet,
+      }));
+
+      const hygieneIssues: ExtractedHygieneIssue[] = rich.hygieneIssues.map((h) => ({
+        kind:
+          h.kind === 'unreasoned_suppression' || h.kind === 'env_key' || h.kind === 'client_server_leak'
+            ? h.kind
+            : 'swallowed_error',
+        line: h.line,
+        snippet: h.snippet,
       }));
 
       return {
@@ -397,13 +835,16 @@ export function tryExtractWithRustKernel(
         parseError: rich.parseError ?? null,
         symbols,
         edges,
-        entities: [],
-        entityRelations: [],
+        entities,
+        entityRelations,
         loopIoSites,
+        callSites: callSites.length > 0 ? callSites : undefined,
+        hygieneIssues: hygieneIssues.length > 0 ? hygieneIssues : undefined,
+        reexports: reexports.length > 0 ? reexports : undefined,
       };
     }
 
-    // Legacy raw-buffer fallback (only when extractBesraFile is absent)
+    // Legacy raw-buffer fallback
     const contract = loaded.mod.contractInfo();
     const buffers = loaded.mod.extractFile(relPath, source, lang);
     if (!buffers || buffers.meta.length < META_SIZE) return null;

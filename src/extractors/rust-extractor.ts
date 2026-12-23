@@ -52,7 +52,7 @@ function tryResolveRustModule(repoRoot: string, baseDir: string, segs: readonly 
   return null;
 }
 
-function resolveRustUsePath(repoRoot: string, absFile: string, useText: string): string | null {
+export function resolveRustUsePath(repoRoot: string, absFile: string, useText: string): string | null {
   const clean = useText
     .replace(/^pub\s+/, '')
     .replace(/^use\s+/, '')

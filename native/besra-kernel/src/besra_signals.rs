@@ -1,27 +1,37 @@
-// Besra-authored native AST signal enricher (MIT License — Copyright 2026 Besra Contributors).
-// Computes protocol-compatible normalized AST hashes, 3-gram FNV-1a shingles,
-// 4-band MinHash LSH signatures, loop_io detections, C/C++ #include paths,
-// CUDA kernel call extraction, and unified rich Besra extraction results.
+// Besra-authored single-parse AST signal enricher (MIT License — Copyright 2026 Besra Contributors).
+// Reuses the already-parsed tree_sitter::Tree across all 13 Besra languages (0 duplicate parses)
+// to emit normalized clone hashes, 3-gram FNV-1a shingles, 4-band MinHash LSH bands,
+// per-language loop_io sites, paramSpec/callSites (broken_call), hygieneIssues, constValue,
+// C/C++ includes, and CUDA kernel launch calls.
 
 use crate::buffers::{
     EDGE_KINDS, EDGE_ROW_SIZE, EmitOut, NODE_KINDS, NODE_ROW_SIZE, NONE, REF_ROW_SIZE,
 };
-const META_NODE_COUNT: usize = 4;
-const META_EDGE_COUNT: usize = 8;
-const META_REF_COUNT: usize = 12;
-const META_ERRORS_OFF: usize = 20;
-use crate::langs;
 use napi_derive::napi;
 use regex::Regex;
 use sha1::{Digest as Sha1Digest, Sha1};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Tree};
+
+const META_NODE_COUNT: usize = 4;
+const META_EDGE_COUNT: usize = 8;
+const META_REF_COUNT: usize = 12;
+const META_ERRORS_OFF: usize = 20;
 
 const MINHASH_SEEDS: [u32; 8] = [
     0x811c9dc5, 0x9e3779b1, 0x85ebca77, 0xc2b2ae3d,
     0x27d4eb2f, 0x165667b1, 0x9e3779b9, 0x7f4a7c15,
 ];
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct BesraParamSpecOut {
+    pub params: Vec<String>,
+    pub min_args: u32,
+    pub max_args: Option<u32>,
+    pub has_kwargs: bool,
+}
 
 #[napi(object)]
 #[derive(Clone)]
@@ -38,6 +48,8 @@ pub struct BesraSymbolOut {
     pub norm_ast_hash: Option<String>,
     pub shingles: Option<Vec<String>>,
     pub lsh_bands: Option<String>,
+    pub const_value: Option<String>,
+    pub param_spec: Option<BesraParamSpecOut>,
 }
 
 #[napi(object)]
@@ -66,13 +78,35 @@ pub struct BesraLoopIoOut {
 }
 
 #[napi(object)]
+#[derive(Clone)]
+pub struct BesraHygieneIssueOut {
+    pub kind: String,
+    pub line: u32,
+    pub snippet: String,
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct BesraCallSiteOut {
+    pub callee_name: String,
+    pub positional_count: u32,
+    pub keyword_names: Vec<String>,
+    pub has_star_args: bool,
+    pub has_double_star: bool,
+    pub line: u32,
+}
+
+#[napi(object)]
 pub struct BesraExtractResult {
     pub parse_error: Option<String>,
     pub is_cuda: bool,
+    pub is_client_directive: bool,
     pub symbols: Vec<BesraSymbolOut>,
     pub edges: Vec<BesraEdgeOut>,
     pub includes: Vec<BesraIncludeOut>,
     pub loop_io_sites: Vec<BesraLoopIoOut>,
+    pub hygiene_issues: Vec<BesraHygieneIssueOut>,
+    pub call_sites: Vec<BesraCallSiteOut>,
 }
 
 fn sha1_16(text: &str) -> String {
@@ -104,6 +138,7 @@ fn is_ident_node(kind: &str) -> bool {
             | "namespace_identifier"
             | "name"
             | "simple_identifier"
+            | "variable_name"
     )
 }
 
@@ -114,7 +149,35 @@ fn is_comment_node(kind: &str) -> bool {
     )
 }
 
-fn normalized_ast_tokens(node: Node, max_tokens: usize) -> Vec<String> {
+fn normalized_php_ast_tokens(node: Node, src: &str) -> Vec<String> {
+    let mut tokens = Vec::with_capacity(64);
+    fn walk(n: Node, src: &str, out: &mut Vec<String>) {
+        let k = n.kind();
+        if k == "comment" || k == "text" {
+            return;
+        }
+        if k == "variable_name" {
+            out.push("$VAR".to_string());
+            return;
+        }
+        out.push(k.to_string());
+        if n.named_child_count() == 0 && matches!(k, "integer" | "float" | "string_content") {
+            out.push(src[n.byte_range()].to_string());
+        }
+        for i in 0..n.named_child_count() {
+            if let Some(ch) = n.named_child(i) {
+                walk(ch, src, out);
+            }
+        }
+    }
+    walk(node, src, &mut tokens);
+    tokens
+}
+
+fn normalized_ast_tokens(node: Node, src: &str, lang: &str, max_tokens: usize) -> Vec<String> {
+    if lang == "php" {
+        return normalized_php_ast_tokens(node, src);
+    }
     let mut tokens = Vec::with_capacity(64);
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
@@ -174,17 +237,48 @@ fn compute_shingles_and_bands(tokens: &[String]) -> Option<(Vec<String>, String)
     Some((shingles, bands.join(" ")))
 }
 
-fn cpp_io_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\b(?:fopen|fread|fwrite|send|recv|connect|curl_easy_perform|sqlite3_exec|sqlite3_step|PQexec)\s*\(").unwrap()
-    })
+fn io_re_for_lang(lang: &str) -> &'static Regex {
+    static CPP_RE: OnceLock<Regex> = OnceLock::new();
+    static PY_RE: OnceLock<Regex> = OnceLock::new();
+    static GO_RE: OnceLock<Regex> = OnceLock::new();
+    static RS_RE: OnceLock<Regex> = OnceLock::new();
+    static CS_RE: OnceLock<Regex> = OnceLock::new();
+    static PHP_RE: OnceLock<Regex> = OnceLock::new();
+    static JVM_RE: OnceLock<Regex> = OnceLock::new();
+    static JS_RE: OnceLock<Regex> = OnceLock::new();
+
+    match lang {
+        "c" | "cpp" => CPP_RE.get_or_init(|| {
+            Regex::new(r"\b(?:fopen|fread|fwrite|send|recv|connect|curl_easy_perform|sqlite3_exec|sqlite3_step|PQexec)\s*\(").unwrap()
+        }),
+        "python" => PY_RE.get_or_init(|| {
+            Regex::new(r"(?:\.(?:execute|executemany|fetchone|fetchall|scalar|scalars|query)\s*\(|\bsession\.(?:get|execute|query|scalar)|\.objects\.(?:get|filter|all|create|update|delete)|\b(?:requests|httpx)\.(?:get|post|put|delete|patch|request)|\baiohttp\.|\burllib\.|\b(?:openai|anthropic)\.)").unwrap()
+        }),
+        "go" => GO_RE.get_or_init(|| {
+            Regex::new(r"(?:\.(?:Query|QueryRow|Exec|Find|First|Create|Save|Update|Delete)\s*\(|\bhttp\.(?:Get|Post|Do)\s*\(|\bclient\.Do\s*\()").unwrap()
+        }),
+        "rust" => RS_RE.get_or_init(|| {
+            Regex::new(r"(?:\bsqlx::|\bdiesel::|\.(?:execute|fetch_all|fetch_one|fetch_optional|load|send)\s*\(|\breqwest::)").unwrap()
+        }),
+        "csharp" => CS_RE.get_or_init(|| {
+            Regex::new(r"(?:\b(?:SaveChanges|SaveChangesAsync|ToList|ToListAsync|FirstOrDefault|FirstOrDefaultAsync|FromSql|ExecuteSql|GetAsync|PostAsync|SendAsync)\s*\(|\bHttpClient\.)").unwrap()
+        }),
+        "php" => PHP_RE.get_or_init(|| {
+            Regex::new(r"(?:\bDB::|::(?:where|find|all|query)\s*\(|->(?:first|get|find|save|update|delete|query|execute|customer|activities|deals)\s*\(|\bHttp::|\bcurl_exec\s*\()").unwrap()
+        }),
+        "java" | "kotlin" => JVM_RE.get_or_init(|| {
+            Regex::new(r"(?:Dao\b|\.(?:enqueue|execute|query|findBy|save|insert|update|delete)\s*\(|\b(?:Retrofit|OkHttp|HttpURLConnection))").unwrap()
+        }),
+        _ => JS_RE.get_or_init(|| {
+            Regex::new(r"(?:\bfetch\s*\(|\baxios\.|\.(?:queryRaw|executeRaw|findMany|findUnique|findFirst|collection)\s*\(|\bpb\.|\bdb\.(?:select|insert|update|delete)|\b(?:openai|anthropic)\.)").unwrap()
+        }),
+    }
 }
 
-fn generic_db_io_re() -> &'static Regex {
+fn env_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b(?:execute|query|rawQuery|findOne|findFirst|fetch|axios|requests\.(?:get|post|put|delete)|httpx\.|client\.(?:get|post)|InvokeHTTP|openai\.|anthropic\.)").unwrap()
+        Regex::new(r#"(?:process\.env|import\.meta\.env)\.([A-Z][A-Z0-9_]{1,})|\bos\.(?:getenv|environ\.get)\s*\(\s*['"]([A-Z][A-Z0-9_]{1,})['"]|\bos\.environ\[\s*['"]([A-Z][A-Z0-9_]{1,})['"]\s*\]"#).unwrap()
     })
 }
 
@@ -245,10 +339,13 @@ fn is_loop_kind(kind: &str) -> bool {
             | "for_range_loop"
             | "while_statement"
             | "do_statement"
+            | "do_while_statement"
             | "for_in_statement"
             | "enhanced_for_statement"
             | "foreach_statement"
             | "loop_expression"
+            | "for_expression"
+            | "while_expression"
     )
 }
 
@@ -261,12 +358,79 @@ fn is_function_node(kind: &str) -> bool {
             | "method_definition"
             | "function_item"
             | "constructor_declaration"
+            | "secondary_constructor"
+            | "arrow_function"
+            | "function_expression"
+            | "anonymous_function"
     )
+}
+
+fn extract_param_spec(fn_node: Node, src: &str, lang: &str, is_method: bool) -> Option<BesraParamSpecOut> {
+    let params_node = fn_node
+        .child_by_field_name("parameters")
+        .or_else(|| fn_node.child_by_field_name("formal_parameters"))?;
+    let mut params = Vec::new();
+    let mut min_args = 0u32;
+    let mut has_varargs = false;
+    let mut has_kwargs = false;
+
+    for i in 0..params_node.named_child_count() {
+        let Some(p) = params_node.named_child(i) else { continue };
+        let pk = p.kind();
+        let raw = src[p.byte_range()].trim();
+        if raw.is_empty() || matches!(pk, "keyword_separator" | "positional_separator" | "comment") {
+            continue;
+        }
+        if matches!(pk, "dictionary_splat_pattern") || raw.starts_with("**") {
+            has_kwargs = true;
+            continue;
+        }
+        if matches!(pk, "list_splat_pattern" | "rest_pattern" | "variadic_parameter" | "variadic_declaration")
+            || raw.starts_with('*')
+            || raw.starts_with("...")
+        {
+            has_varargs = true;
+            continue;
+        }
+        let pname = p
+            .child_by_field_name("name")
+            .or_else(|| p.child_by_field_name("pattern"))
+            .map(|n| src[n.byte_range()].trim())
+            .unwrap_or_else(|| raw.split([':', '=', ' ']).next().unwrap_or(raw).trim());
+        if pname.is_empty() {
+            continue;
+        }
+        if lang == "python" && is_method && i == 0 && (pname == "self" || pname == "cls") {
+            continue;
+        }
+        if (lang == "rust" && pk == "self_parameter") || pname == "self" && is_method {
+            continue;
+        }
+        params.push(pname.to_string());
+        let is_opt = matches!(pk, "default_parameter" | "typed_default_parameter" | "optional_parameter")
+            || raw.contains('=')
+            || raw.ends_with('?');
+        if !is_opt {
+            min_args += 1;
+        }
+    }
+
+    let max_args = if has_varargs || has_kwargs {
+        None
+    } else {
+        Some(params.len() as u32)
+    };
+    Some(BesraParamSpecOut {
+        params,
+        min_args,
+        max_args,
+        has_kwargs,
+    })
 }
 
 fn collect_fn_spans<'tree>(
     root: Node<'tree>,
-    spans: &mut Vec<(u32, u32, Node<'tree>)>,
+    spans: &mut Vec<(u32, u32, Node<'tree>, Node<'tree>)>,
 ) {
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
@@ -274,7 +438,7 @@ fn collect_fn_spans<'tree>(
             let s = cur.start_position().row as u32 + 1;
             let e = cur.end_position().row as u32 + 1;
             let body = cur.child_by_field_name("body").unwrap_or(cur);
-            spans.push((s, e, body));
+            spans.push((s, e, cur, body));
         }
         let count = cur.named_child_count();
         for i in (0..count).rev() {
@@ -285,154 +449,267 @@ fn collect_fn_spans<'tree>(
     }
 }
 
-fn collect_ast_extras(
-    root: Node,
-    src: &str,
-    raw_src: &str,
-    lang: &str,
-    symbols: &[BesraSymbolOut],
-    includes: &mut Vec<BesraIncludeOut>,
-    loop_io: &mut Vec<BesraLoopIoOut>,
-    extra_edges: &mut Vec<BesraEdgeOut>,
-) {
-    let mut seen_io = HashSet::new();
-    let mut seen_calls = HashSet::new();
+fn extract_const_literal(src: &str, start_line: u32) -> Option<String> {
+    let line = src.lines().nth(start_line.saturating_sub(1) as usize)?.trim();
+    if let Some((_, rhs)) = line.split_once('=') {
+        let cleaned = rhs.trim().trim_end_matches(';').trim();
+        if !cleaned.is_empty() && cleaned.len() <= 80 {
+            return Some(cleaned.to_string());
+        }
+    } else if let Some(rest) = line.strip_prefix("#define ") {
+        let mut parts = rest.split_whitespace();
+        let _name = parts.next()?;
+        let val = parts.collect::<Vec<_>>().join(" ");
+        if !val.is_empty() && val.len() <= 80 {
+            return Some(val);
+        }
+    }
+    None
+}
 
-    let enclosing_fqn = |line: u32| -> Option<String> {
-        symbols
-            .iter()
-            .filter(|s| (s.kind == "function" || s.kind == "method") && s.start_line <= line && line <= s.end_line)
-            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
-            .map(|s| s.fqn.clone())
-    };
+fn parse_py_call_site(call_node: Node, src: &str) -> Option<BesraCallSiteOut> {
+    let fn_node = call_node.child_by_field_name("function")?;
+    let callee_raw = src[fn_node.byte_range()].trim();
+    let callee_name = callee_raw.rsplit('.').next().unwrap_or(callee_raw).trim();
+    if callee_name.is_empty() {
+        return None;
+    }
+    let args_node = call_node.child_by_field_name("arguments")?;
+    let mut positional_count = 0u32;
+    let mut keyword_names = Vec::new();
+    let mut has_star_args = false;
+    let mut has_double_star = false;
 
-    fn walk(
-        node: Node,
-        src: &str,
-        lang: &str,
-        in_loop: bool,
-        enclosing_fqn: &dyn Fn(u32) -> Option<String>,
-        includes: &mut Vec<BesraIncludeOut>,
-        loop_io: &mut Vec<BesraLoopIoOut>,
-        extra_edges: &mut Vec<BesraEdgeOut>,
-        seen_io: &mut HashSet<u32>,
-        seen_calls: &mut HashSet<String>,
-    ) {
-        let kind = node.kind();
-        if kind == "preproc_include" {
-            if let Some(path_node) = node.child_by_field_name("path") {
-                if path_node.kind() == "string_literal" {
-                    let raw = &src[path_node.start_byte()..path_node.end_byte()];
-                    let trimmed = raw.trim().trim_matches('"').to_string();
-                    if !trimmed.is_empty() {
-                        includes.push(BesraIncludeOut {
-                            path: trimmed,
-                            line: node.start_position().row as u32 + 1,
-                        });
-                    }
+    for i in 0..args_node.named_child_count() {
+        let Some(a) = args_node.named_child(i) else { continue };
+        match a.kind() {
+            "keyword_argument" => {
+                if let Some(k) = a.child_by_field_name("name") {
+                    keyword_names.push(src[k.byte_range()].trim().to_string());
                 }
             }
-            return;
+            "list_splat" => has_star_args = true,
+            "dictionary_splat" => has_double_star = true,
+            "comment" => {}
+            _ => positional_count += 1,
         }
+    }
 
-        let now_loop = in_loop || is_loop_kind(kind);
-        let is_call = matches!(
-            kind,
-            "call_expression" | "call" | "invocation_expression" | "method_invocation" | "function_call_expression" | "member_call_expression"
-        );
-        if is_call {
-            let line = node.start_position().row as u32 + 1;
-            let text = &src[node.start_byte()..node.end_byte()];
-            if now_loop && !seen_io.contains(&line) {
-                let matched_io = if lang == "c" || lang == "cpp" {
-                    cpp_io_re().is_match(text)
-                } else {
-                    generic_db_io_re().is_match(text)
-                };
-                if matched_io {
-                    seen_io.insert(line);
-                    let io_kind = if text.contains("send") || text.contains("recv") || text.contains("connect") || text.contains("curl") || text.contains("http") || text.contains("axios") || text.contains("InvokeHTTP") {
-                        "http"
-                    } else if text.contains("openai") || text.contains("anthropic") {
-                        "llm"
-                    } else {
-                        "db_query"
-                    };
-                    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let snippet = collapsed.chars().take(120).collect();
-                    loop_io.push(BesraLoopIoOut {
-                        symbol_fqn: enclosing_fqn(line),
-                        line,
-                        io_kind: io_kind.to_string(),
-                        snippet,
+    Some(BesraCallSiteOut {
+        callee_name: callee_name.to_string(),
+        positional_count,
+        keyword_names,
+        has_star_args,
+        has_double_star,
+        line: call_node.start_position().row as u32 + 1,
+    })
+}
+
+fn parse_ts_call_site(call_node: Node, src: &str) -> Option<BesraCallSiteOut> {
+    let fn_node = call_node.child_by_field_name("function")?;
+    let callee_raw = src[fn_node.byte_range()].trim();
+    let callee_name = callee_raw.rsplit('.').next().unwrap_or(callee_raw).trim();
+    if callee_name.is_empty() {
+        return None;
+    }
+    let args_node = call_node.child_by_field_name("arguments")?;
+    let mut positional_count = 0u32;
+    let mut has_star_args = false;
+
+    for i in 0..args_node.named_child_count() {
+        let Some(a) = args_node.named_child(i) else { continue };
+        if a.kind() == "spread_element" {
+            has_star_args = true;
+        } else if a.kind() != "comment" {
+            positional_count += 1;
+        }
+    }
+
+    Some(BesraCallSiteOut {
+        callee_name: callee_name.to_string(),
+        positional_count,
+        keyword_names: Vec::new(),
+        has_star_args,
+        has_double_star: false,
+        line: call_node.start_position().row as u32 + 1,
+    })
+}
+
+fn check_swallowed_except(node: Node, src: &str) -> Option<BesraHygieneIssueOut> {
+    let text = &src[node.byte_range()];
+    if text.contains("besra-ignore") || text.contains("allow-swallow") {
+        return None;
+    }
+    let body = (0..node.named_child_count())
+        .filter_map(|i| node.named_child(i))
+        .find(|c| matches!(c.kind(), "block" | "statement_block" | "compound_statement"));
+    if let Some(b) = body {
+        let mut meaningful = 0usize;
+        for i in 0..b.named_child_count() {
+            let Some(stmt) = b.named_child(i) else { continue };
+            let sk = stmt.kind();
+            if is_comment_node(sk) || sk == "pass_statement" {
+                continue;
+            }
+            if sk == "expression_statement" && src[stmt.byte_range()].trim() == "..." {
+                continue;
+            }
+            meaningful += 1;
+        }
+        if meaningful == 0 {
+            let snippet: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+            return Some(BesraHygieneIssueOut {
+                kind: "swallowed_error".to_string(),
+                line: node.start_position().row as u32 + 1,
+                snippet,
+            });
+        }
+    }
+    None
+}
+
+struct AstExtrasCtx<'a> {
+    src: &'a str,
+    lang: &'a str,
+    io_re: &'a Regex,
+    enclosing_fqn: &'a dyn Fn(u32) -> Option<String>,
+    includes: Vec<BesraIncludeOut>,
+    loop_io: Vec<BesraLoopIoOut>,
+    extra_edges: Vec<BesraEdgeOut>,
+    hygiene: Vec<BesraHygieneIssueOut>,
+    call_sites: Vec<BesraCallSiteOut>,
+    seen_io: HashSet<u32>,
+    seen_calls: HashSet<String>,
+    seen_swallow: HashSet<u32>,
+    seen_env: HashSet<String>,
+}
+
+fn walk_ast_extras(node: Node, in_loop: bool, ctx: &mut AstExtrasCtx<'_>) {
+    let kind = node.kind();
+    if kind == "preproc_include" {
+        if let Some(path_node) = node.child_by_field_name("path") {
+            if path_node.kind() == "string_literal" {
+                let raw = &ctx.src[path_node.byte_range()];
+                let trimmed = raw.trim().trim_matches('"').to_string();
+                if !trimmed.is_empty() {
+                    ctx.includes.push(BesraIncludeOut {
+                        path: trimmed,
+                        line: node.start_position().row as u32 + 1,
                     });
                 }
             }
-
-            // Capture direct/member callee names if ccpp didn't emit a ref.
-            let callee_node = node
-                .child_by_field_name("function")
-                .or_else(|| node.child_by_field_name("name"))
-                .or_else(|| node.named_child(0));
-            if let Some(cn) = callee_node {
-                let c_raw = match cn.kind() {
-                    "field_expression" | "attribute" | "member_access_expression" => cn
-                        .child_by_field_name("field")
-                        .or_else(|| cn.child_by_field_name("attribute"))
-                        .or_else(|| cn.child_by_field_name("name"))
-                        .map(|f| &src[f.start_byte()..f.end_byte()])
-                        .unwrap_or(&src[cn.start_byte()..cn.end_byte()]),
-                    _ => &src[cn.start_byte()..cn.end_byte()],
-                };
-                let cleaned = c_raw.split('<').next().unwrap_or(c_raw).trim();
-                let bare = cleaned.rsplit("::").next().unwrap_or(cleaned);
-                if bare.len() >= 2 && bare.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':') {
-                    let from_fqn = enclosing_fqn(line);
-                    let key = format!("{}->{cleaned}", from_fqn.as_deref().unwrap_or(""));
-                    if seen_calls.insert(key) {
-                        extra_edges.push(BesraEdgeOut {
-                            from_symbol_fqn: from_fqn,
-                            to_fqn: cleaned.to_string(),
-                            kind: "calls".to_string(),
-                            line,
-                        });
-                    }
-                }
-            }
         }
+        return;
+    }
 
-        let count = node.named_child_count();
-        for i in 0..count {
-            if let Some(ch) = node.named_child(i) {
-                walk(ch, src, lang, now_loop, enclosing_fqn, includes, loop_io, extra_edges, seen_io, seen_calls);
+    if matches!(kind, "except_clause" | "catch_clause") {
+        let line = node.start_position().row as u32 + 1;
+        if !ctx.seen_swallow.contains(&line) {
+            if let Some(issue) = check_swallowed_except(node, ctx.src) {
+                ctx.seen_swallow.insert(line);
+                ctx.hygiene.push(issue);
             }
         }
     }
 
-    walk(root, src, lang, false, &enclosing_fqn, includes, loop_io, extra_edges, &mut seen_io, &mut seen_calls);
+    let now_loop = in_loop || is_loop_kind(kind);
+    let is_call = matches!(
+        kind,
+        "call_expression"
+            | "call"
+            | "invocation_expression"
+            | "method_invocation"
+            | "function_call_expression"
+            | "member_call_expression"
+            | "scoped_call_expression"
+    );
+    if is_call {
+        let line = node.start_position().row as u32 + 1;
+        let text = &ctx.src[node.byte_range()];
 
-    // Recover CUDA <<<grid, block>>> launches from raw_src when CUDA syntax was blanked.
-    if (lang == "c" || lang == "cpp") && raw_src.contains("<<<") {
-        for (idx, line_str) in raw_src.lines().enumerate() {
-            if !line_str.contains("<<<") {
-                continue;
+        if ctx.lang == "python" && kind == "call" {
+            if let Some(cs) = parse_py_call_site(node, ctx.src) {
+                ctx.call_sites.push(cs);
             }
-            for cap in cuda_launch_re().captures_iter(line_str) {
-                if let Some(m) = cap.get(1) {
-                    let callee = m.as_str().to_string();
-                    let line = idx as u32 + 1;
-                    let from_fqn = enclosing_fqn(line);
-                    let key = format!("{}->{callee}", from_fqn.as_deref().unwrap_or(""));
-                    if seen_calls.insert(key) {
-                        extra_edges.push(BesraEdgeOut {
-                            from_symbol_fqn: from_fqn,
-                            to_fqn: callee,
-                            kind: "calls".to_string(),
-                            line,
-                        });
-                    }
+        } else if matches!(ctx.lang, "typescript" | "tsx" | "javascript" | "jsx") && kind == "call_expression" {
+            if let Some(cs) = parse_ts_call_site(node, ctx.src) {
+                ctx.call_sites.push(cs);
+            }
+        }
+
+        if now_loop && !ctx.seen_io.contains(&line) && ctx.io_re.is_match(text) {
+            ctx.seen_io.insert(line);
+            let io_kind = if text.contains("send")
+                || text.contains("recv")
+                || text.contains("connect")
+                || text.contains("curl")
+                || text.contains("http")
+                || text.contains("requests.")
+                || text.contains("httpx.")
+                || text.contains("aiohttp")
+                || text.contains("axios")
+                || text.contains("fetch(")
+                || text.contains("reqwest::")
+                || text.contains("Http::")
+            {
+                "http"
+            } else if text.contains("openai") || text.contains("anthropic") {
+                "llm"
+            } else if text.contains("->customer()")
+                || text.contains("->activities()")
+                || text.contains("->deals()")
+                || text.contains(".objects.")
+                || text.contains("session.")
+                || text.contains("findMany")
+            {
+                "orm_lazy"
+            } else {
+                "db_query"
+            };
+            let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            ctx.loop_io.push(BesraLoopIoOut {
+                symbol_fqn: (ctx.enclosing_fqn)(line),
+                line,
+                io_kind: io_kind.to_string(),
+                snippet: collapsed.chars().take(120).collect(),
+            });
+        }
+
+        let callee_node = node
+            .child_by_field_name("function")
+            .or_else(|| node.child_by_field_name("name"))
+            .or_else(|| node.named_child(0));
+        if let Some(cn) = callee_node {
+            let c_raw = match cn.kind() {
+                "field_expression" | "attribute" | "member_access_expression" => cn
+                    .child_by_field_name("field")
+                    .or_else(|| cn.child_by_field_name("attribute"))
+                    .or_else(|| cn.child_by_field_name("name"))
+                    .map(|f| &ctx.src[f.byte_range()])
+                    .unwrap_or(&ctx.src[cn.byte_range()]),
+                _ => &ctx.src[cn.byte_range()],
+            };
+            let cleaned = c_raw.split('<').next().unwrap_or(c_raw).trim();
+            let bare = cleaned.rsplit("::").next().unwrap_or(cleaned);
+            if bare.len() >= 2 && bare.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':') {
+                let from_fqn = (ctx.enclosing_fqn)(line);
+                let key = format!("{}->{cleaned}", from_fqn.as_deref().unwrap_or(""));
+                if ctx.seen_calls.insert(key) {
+                    ctx.extra_edges.push(BesraEdgeOut {
+                        from_symbol_fqn: from_fqn,
+                        to_fqn: cleaned.to_string(),
+                        kind: "calls".to_string(),
+                        line,
+                    });
                 }
             }
+        }
+    }
+
+    let count = node.named_child_count();
+    for i in 0..count {
+        if let Some(ch) = node.named_child(i) {
+            walk_ast_extras(ch, now_loop, ctx);
         }
     }
 }
@@ -442,16 +719,24 @@ pub fn enrich_from_emit(
     raw_content: &str,
     language: &str,
     emit: EmitOut,
+    tree: &Tree,
     blanked_content: &str,
     is_cuda: bool,
 ) -> std::result::Result<BesraExtractResult, String> {
     let parse_error = if is_cuda {
         None
     } else if read_u32_le(&emit.meta, META_ERRORS_OFF) != NONE {
-        Some(format!("{} syntax error detected by native Besra kernel in {file_path}", language.to_uppercase()))
+        Some(format!(
+            "{} syntax error detected by native Besra kernel in {file_path}",
+            language.to_uppercase()
+        ))
     } else {
         None
     };
+
+    let trimmed_head = raw_content.trim_start();
+    let is_client_directive = matches!(language, "typescript" | "tsx" | "javascript" | "jsx")
+        && (trimmed_head.starts_with("'use client'") || trimmed_head.starts_with("\"use client\""));
 
     let node_count = read_u32_le(&emit.meta, META_NODE_COUNT) as usize;
     let edge_count = read_u32_le(&emit.meta, META_EDGE_COUNT) as usize;
@@ -486,7 +771,17 @@ pub fn enrich_from_emit(
             "interface" => "interface",
             "struct" => "struct",
             "method" => "method",
-            "constant" => "constant",
+            "constant" | "variable" => {
+                if name.len() >= 3
+                    && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                {
+                    "constant"
+                } else if raw_kind == "constant" {
+                    "constant"
+                } else {
+                    continue;
+                }
+            }
             "route" => "route",
             "component" => "composable",
             _ => "function",
@@ -498,6 +793,11 @@ pub fn enrich_from_emit(
         let end_line = read_u32_le(row, 8).max(start_line);
         let loc = end_line.saturating_sub(start_line) + 1;
         let signature = read_arena(&emit.arena, row, 52).unwrap_or_else(|| format!("{mapped_kind} {name}"));
+        let const_value = if mapped_kind == "constant" {
+            extract_const_literal(blanked_content, start_line)
+        } else {
+            None
+        };
 
         symbols.push(BesraSymbolOut {
             fqn,
@@ -512,6 +812,8 @@ pub fn enrich_from_emit(
             norm_ast_hash: None,
             shingles: None,
             lsh_bands: None,
+            const_value,
+            param_spec: None,
         });
     }
 
@@ -589,60 +891,140 @@ pub fn enrich_from_emit(
         }
     }
 
-    let mut includes = Vec::new();
-    let mut loop_io_sites = Vec::new();
-    let mut extra_edges = Vec::new();
+    // Reuse the ALREADY-parsed Tree directly — zero duplicate parser runs!
+    let root = tree.root_node();
+    let mut fn_spans = Vec::new();
+    collect_fn_spans(root, &mut fn_spans);
 
-    if let Some(grammar) = langs::grammar_for(language) {
-        let mut parser = Parser::new();
-        if parser.set_language(&grammar).is_ok() {
-            if let Some(tree) = parser.parse(blanked_content, None) {
-                let root = tree.root_node();
-                let mut fn_spans = Vec::new();
-                collect_fn_spans(root, &mut fn_spans);
-
-                for sym in &mut symbols {
-                    if sym.kind != "function" && sym.kind != "method" {
-                        continue;
-                    }
-                    if let Some((_, _, body)) = fn_spans
-                        .iter()
-                        .filter(|(s, e, _)| *s <= sym.start_line && *e >= sym.end_line)
-                        .min_by_key(|(s, e, _)| e.saturating_sub(*s))
-                    {
-                        let body_slice = &blanked_content[body.start_byte()..body.end_byte()];
-                        let stripped: String = body_slice.chars().filter(|c| !c.is_whitespace()).collect();
-                        if !stripped.is_empty() {
-                            sym.body_hash = Some(sha1_16(&stripped));
-                        }
-                        if sym.loc >= 4 {
-                            let tokens = normalized_ast_tokens(*body, 256);
-                            if !tokens.is_empty() {
-                                sym.norm_ast_hash = Some(sha1_16(&tokens.join("|")));
-                                if sym.loc >= 15 {
-                                    if let Some((sh, bands)) = compute_shingles_and_bands(&tokens) {
-                                        sym.shingles = Some(sh);
-                                        sym.lsh_bands = Some(bands);
-                                    }
-                                }
-                            }
+    for sym in &mut symbols {
+        if sym.kind != "function" && sym.kind != "method" {
+            continue;
+        }
+        if let Some((_, _, fn_node, body)) = fn_spans
+            .iter()
+            .filter(|(s, e, _, _)| *s <= sym.start_line && *e >= sym.end_line)
+            .min_by_key(|(s, e, _, _)| e.saturating_sub(*s))
+        {
+            let body_slice = &blanked_content[body.byte_range()];
+            let stripped: String = body_slice.chars().filter(|c| !c.is_whitespace()).collect();
+            if !stripped.is_empty() {
+                sym.body_hash = Some(sha1_16(&stripped));
+            }
+            if sym.loc >= 4 {
+                let tokens = normalized_ast_tokens(*body, blanked_content, language, 256);
+                if !tokens.is_empty() {
+                    sym.norm_ast_hash = Some(sha1_16(&tokens.join("|")));
+                    if sym.loc >= 15 {
+                        if let Some((sh, bands)) = compute_shingles_and_bands(&tokens) {
+                            sym.shingles = Some(sh);
+                            sym.lsh_bands = Some(bands);
                         }
                     }
                 }
+            }
+            let is_method = sym.kind == "method" || sym.fqn.contains('.') || sym.fqn.contains("::");
+            sym.param_spec = extract_param_spec(*fn_node, blanked_content, language, is_method);
+        }
+    }
 
-                collect_ast_extras(
-                    root,
-                    blanked_content,
-                    raw_content,
-                    language,
-                    &symbols,
-                    &mut includes,
-                    &mut loop_io_sites,
-                    &mut extra_edges,
-                );
+    let enclosing_fqn = |line: u32| -> Option<String> {
+        symbols
+            .iter()
+            .filter(|s| (s.kind == "function" || s.kind == "method") && s.start_line <= line && line <= s.end_line)
+            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+            .map(|s| s.fqn.clone())
+    };
+
+    let mut ctx = AstExtrasCtx {
+        src: blanked_content,
+        lang: language,
+        io_re: io_re_for_lang(language),
+        enclosing_fqn: &enclosing_fqn,
+        includes: Vec::new(),
+        loop_io: Vec::new(),
+        extra_edges: Vec::new(),
+        hygiene: Vec::new(),
+        call_sites: Vec::new(),
+        seen_io: HashSet::new(),
+        seen_calls: HashSet::new(),
+        seen_swallow: HashSet::new(),
+        seen_env: HashSet::new(),
+    };
+
+    walk_ast_extras(root, false, &mut ctx);
+
+    // Recover CUDA <<<grid, block>>> launches from raw_content when CUDA syntax was blanked.
+    if (language == "c" || language == "cpp") && raw_content.contains("<<<") {
+        for (idx, line_str) in raw_content.lines().enumerate() {
+            if !line_str.contains("<<<") {
+                continue;
+            }
+            for cap in cuda_launch_re().captures_iter(line_str) {
+                if let Some(m) = cap.get(1) {
+                    let callee = m.as_str().to_string();
+                    let line = idx as u32 + 1;
+                    let from_fqn = enclosing_fqn(line);
+                    let key = format!("{}->{callee}", from_fqn.as_deref().unwrap_or(""));
+                    if ctx.seen_calls.insert(key) {
+                        ctx.extra_edges.push(BesraEdgeOut {
+                            from_symbol_fqn: from_fqn,
+                            to_fqn: callee,
+                            kind: "calls".to_string(),
+                            line,
+                        });
+                    }
+                }
             }
         }
     }
+
+    // Collect env_key + client_server_leak hygiene in TS/JS/Python.
+    if matches!(language, "typescript" | "tsx" | "javascript" | "jsx" | "python") {
+        for (idx, ln) in raw_content.lines().enumerate() {
+            let trimmed = ln.trim();
+            if trimmed.starts_with("//") || trimmed.starts_with('#') {
+                continue;
+            }
+            for cap in env_key_re().captures_iter(ln) {
+                let key = cap.get(1).or(cap.get(2)).or(cap.get(3)).map(|m| m.as_str());
+                if let Some(k) = key {
+                    if ctx.seen_env.insert(k.to_string()) {
+                        ctx.hygiene.push(BesraHygieneIssueOut {
+                            kind: "env_key".to_string(),
+                            line: idx as u32 + 1,
+                            snippet: k.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if is_client_directive {
+        for edge in &edges {
+            if edge.kind == "imports"
+                && matches!(
+                    edge.to_fqn.as_str(),
+                    "fs" | "node:fs" | "path" | "node:path" | "child_process" | "node:child_process" | "next/headers" | "server-only" | "@prisma/client"
+                )
+            {
+                ctx.hygiene.push(BesraHygieneIssueOut {
+                    kind: "client_server_leak".to_string(),
+                    line: edge.line,
+                    snippet: format!("'use client' imports server-only \"{}\"", edge.to_fqn),
+                });
+            }
+        }
+    }
+
+    let AstExtrasCtx {
+        includes,
+        loop_io: loop_io_sites,
+        extra_edges,
+        hygiene: hygiene_issues,
+        call_sites,
+        ..
+    } = ctx;
 
     for edge in extra_edges {
         let dedup = format!(
@@ -660,10 +1042,13 @@ pub fn enrich_from_emit(
     Ok(BesraExtractResult {
         parse_error,
         is_cuda,
+        is_client_directive,
         symbols,
         edges,
         includes,
         loop_io_sites,
+        hygiene_issues,
+        call_sites,
     })
 }
 

@@ -8,6 +8,7 @@ import {
   candidateKernelPaths,
   probeRustKernel,
   resetRustKernelCache,
+  runTsJsPrePassWithRustKernel,
   tryExtractWithRustKernel,
 } from '../src/adapters/rust-kernel.js';
 import { closeAllStores } from '../src/adapters/sqlite-store.js';
@@ -289,5 +290,111 @@ describe('Gate 15 — Besra Native Rust Kernel Release Asset & Rich C++/Signal P
     assert.ok(runChecksDef?.description.includes('archCheck:{scope,basis,baseRef}'));
     const schemaTokens = estimateTokens(JSON.stringify(defs));
     assert.ok(schemaTokens <= 600, `Expected schema tokens <= 600, got ${schemaTokens}`);
+  });
+
+  it('routes Python (ORM/callSites/hygiene/TYPE_CHECKING), Go, Rust, C#, long PHP, Kotlin, Java & JS/TS pre-pass without handicaps', async () => {
+    resetRustKernelCache();
+    const probe = probeRustKernel(process.env);
+    if (!probe.available) return;
+
+    const repo = mkTmp('besra-g15-poly-');
+    const dataDir = mkTmp('besra-g15-poly-db-');
+    fs.mkdirSync(path.join(repo, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'go'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'rust', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'cs'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'php'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'web'), { recursive: true });
+
+    // 1. Python with loop_io + swallowed_error + constValue + paramSpec + callSites + ORM + TYPE_CHECKING
+    const pyHelperRel = 'app/helpers.py';
+    fs.writeFileSync(path.join(repo, pyHelperRel), 'def compute_fee(amount: float) -> float:\n    return amount * 0.1\n', 'utf8');
+    const pyRel = 'app/service.py';
+    const pySrc = [
+      'from typing import TYPE_CHECKING',
+      'from .helpers import compute_fee',
+      'if TYPE_CHECKING:',
+      '    from .circular import Ghost',
+      'MAX_RETRIES = 3',
+      'def run_batch(items):',
+      '    for x in items:',
+      '        requests.get("https://example.com")',
+      '    try:',
+      '        compute_fee()',
+      '    except Exception:',
+      '        pass',
+    ].join('\n');
+    fs.writeFileSync(path.join(repo, pyRel), pySrc, 'utf8');
+    assert.equal(canRouteToRustKernel('python', pySrc, { fastKernel: true, env: process.env }), true);
+    const pyRec = tryExtractWithRustKernel(repo, pyRel, pySrc, { mtimeMs: 1, byteSize: pySrc.length }, 'python', {
+      fastKernel: true,
+      env: process.env,
+    });
+    assert.ok(pyRec);
+    assert.equal(pyRec.edges.some((e) => e.kind === 'imports' && e.toFqPath === 'app/helpers.py'), true);
+    assert.equal(pyRec.edges.some((e) => e.toFqn.includes('circular')), false);
+    assert.ok(pyRec.symbols.some((s) => s.name === 'MAX_RETRIES' && s.kind === 'constant' && s.constValue === '3'));
+    assert.ok(pyRec.loopIoSites.some((io) => io.ioKind === 'http'));
+    assert.ok(pyRec.hygieneIssues?.some((h) => h.kind === 'swallowed_error'));
+    assert.ok(pyRec.callSites?.some((cs) => cs.calleeName === 'compute_fee' && cs.calleeFilePath === 'app/helpers.py' && cs.positionalCount === 0));
+
+    // 2. Go, Rust, C#, long PHP (no 20-line or loop handicap!), JS direct + TS pre-pass
+    const goSrc = 'package svc\nfunc Poll(ids []int) {\n  for _, id := range ids {\n    client.Do(req)\n  }\n}\n';
+    assert.equal(canRouteToRustKernel('go', goSrc, { fastKernel: true, env: process.env }), true);
+    const goRec = tryExtractWithRustKernel(repo, 'go/poll.go', goSrc, { mtimeMs: 1, byteSize: goSrc.length }, 'go', {
+      fastKernel: true,
+      env: process.env,
+    });
+    assert.ok(goRec && goRec.loopIoSites.length === 1);
+
+    const rsSrc = 'pub fn sweep(rows: Vec<i32>) {\n  for r in rows {\n    sqlx::query("SELECT 1").execute(&pool);\n  }\n}\n';
+    assert.equal(canRouteToRustKernel('rust', rsSrc, { fastKernel: true, env: process.env }), true);
+    const rsRec = tryExtractWithRustKernel(repo, 'rust/src/lib.rs', rsSrc, { mtimeMs: 1, byteSize: rsSrc.length }, 'rust', {
+      fastKernel: true,
+      env: process.env,
+    });
+    assert.ok(rsRec && rsRec.loopIoSites.length === 1);
+
+    const csSrc = 'public class Job {\n  public async Task Run(List<int> items) {\n    foreach (var i in items) { await ctx.SaveChangesAsync(); }\n  }\n}\n';
+    assert.equal(canRouteToRustKernel('csharp', csSrc, { fastKernel: true, env: process.env }), true);
+    const csRec = tryExtractWithRustKernel(repo, 'cs/Job.cs', csSrc, { mtimeMs: 1, byteSize: csSrc.length }, 'csharp', {
+      fastKernel: true,
+      env: process.env,
+    });
+    assert.ok(csRec && csRec.loopIoSites.length === 1);
+
+    const phpLongSrc = `<?php\nfunction bigLoop($items) {\n${Array.from({ length: 24 }, (_, i) => `  $v${i} = ${i};`).join('\n')}\n  foreach ($items as $x) {\n    DB::select("SELECT 1");\n  }\n}\n`;
+    assert.equal(canRouteToRustKernel('php', phpLongSrc, { fastKernel: true, env: process.env }), true);
+    const phpRec = tryExtractWithRustKernel(repo, 'php/Long.php', phpLongSrc, { mtimeMs: 1, byteSize: phpLongSrc.length }, 'php', {
+      fastKernel: true,
+      env: process.env,
+    });
+    assert.ok(phpRec && phpRec.loopIoSites.length === 1);
+
+    const jsSrc = 'export function helper(a, b) {\n  return a + b;\n}\n';
+    assert.equal(canRouteToRustKernel('js', jsSrc, { fastKernel: true, env: process.env }), true);
+    const jsRec = tryExtractWithRustKernel(repo, 'web/util.js', jsSrc, { mtimeMs: 1, byteSize: jsSrc.length }, 'js', {
+      fastKernel: true,
+      env: process.env,
+    });
+    assert.ok(jsRec && jsRec.symbols.some((s) => s.name === 'helper' && Boolean(s.bodyHash)));
+
+    const tsSrc = '"use client";\nexport const API_KEY_CHECK = process.env.SECRET_KEY;\nexport function Page() { return 1; }\n';
+    const tsPre = runTsJsPrePassWithRustKernel('web/page.tsx', tsSrc, 'ts', { fastKernel: true, env: process.env });
+    assert.ok(tsPre);
+    assert.equal(tsPre.isClientDirective, true);
+    assert.ok(tsPre.hygieneIssues.some((h) => h.kind === 'env_key' && h.snippet === 'SECRET_KEY'));
+
+    // Full WASM vs fastKernel arch_check parity on Python strict repo (broken_call + loop_io + swallowed_error)
+    const wDb = mkTmp('besra-g15-pw-');
+    const fDb = mkTmp('besra-g15-pf-');
+    await ensureRepoSynced(repo, { env: { ...process.env, BESRA_DATA_DIR: wDb }, fastKernel: false });
+    await ensureRepoSynced(repo, { env: { ...process.env, BESRA_DATA_DIR: fDb }, fastKernel: true });
+    const wCheck = await runBasicArchCheck(repo, 'all', { ...process.env, BESRA_DATA_DIR: wDb }, false, 'strict');
+    const fCheck = await runBasicArchCheck(repo, 'all', { ...process.env, BESRA_DATA_DIR: fDb }, true, 'strict');
+    assert.equal(fCheck.ok, wCheck.ok);
+    assert.match(fCheck.text, /broken_call/);
+    assert.match(fCheck.text, /loop_io/);
+    assert.match(fCheck.text, /swallowed_error/);
   });
 });

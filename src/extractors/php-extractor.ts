@@ -68,7 +68,7 @@ function loadNearestPsr4(repoRoot: string, absFile: string): Psr4Entry[] {
   return [];
 }
 
-function resolvePsr4Class(repoRoot: string, absFile: string, fqn: string): string | null {
+export function resolvePsr4Class(repoRoot: string, absFile: string, fqn: string): string | null {
   const clean = fqn.replace(/^\\+/, '');
   const entries = loadNearestPsr4(repoRoot, absFile);
   for (const entry of entries) {

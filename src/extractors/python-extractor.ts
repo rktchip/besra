@@ -90,7 +90,7 @@ function tryResolveModuleFile(baseDir: string, modulePath: string): string | nul
   return null;
 }
 
-function resolvePythonImport(
+export function resolvePythonImport(
   repoRoot: string,
   absFile: string,
   moduleSpec: string,

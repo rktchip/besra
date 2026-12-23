@@ -58,7 +58,7 @@ function findNearestGoMod(repoRoot: string, absFile: string): GoModInfo | null {
   return null;
 }
 
-function resolveGoImport(repoRoot: string, absFile: string, importPath: string): string | null {
+export function resolveGoImport(repoRoot: string, absFile: string, importPath: string): string | null {
   const mod = findNearestGoMod(repoRoot, absFile);
   if (!mod) return null;
   if (importPath !== mod.modulePath && !importPath.startsWith(`${mod.modulePath}/`)) return null;

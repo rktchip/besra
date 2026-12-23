@@ -323,7 +323,7 @@ for ($r = 0; $r -lt $ROWS; $r++) {
   if ($script:VT) { $line += "$ESC[0m" }
   Write-Host $line.TrimEnd()
 }
-$bannerVer = "0.1.0"
+$bannerVer = "0.2.0"
 $bannerPkg = if ($MyInvocation.MyCommand.Path) { Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "package.json" } else { "" }
 if (-not $bannerPkg -or -not (Test-Path $bannerPkg)) { $bannerPkg = Join-Path $InstallDir "package.json" }
 if (Test-Path $bannerPkg) {

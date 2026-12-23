@@ -173,6 +173,10 @@ pub struct Walker<'t> {
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
 pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut, String> {
+    extract_with_tree(file_path, source, language).map(|(out, _)| out)
+}
+
+pub fn extract_with_tree(file_path: &str, source: &str, language: &str) -> Result<(EmitOut, tree_sitter::Tree), String> {
     let variant = Variant::from_language(language)
         .ok_or_else(|| format!("tsjs walker does not handle language: {language}"))?;
     let grammar = langs::grammar_for(language)
@@ -257,13 +261,16 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
 
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
-    Ok(EmitOut {
-        meta,
-        nodes: w.tables.nodes,
-        edges: w.tables.edges,
-        refs: w.tables.refs,
-        arena: w.arena.into_vec(),
-    })
+    Ok((
+        EmitOut {
+            meta,
+            nodes: w.tables.nodes,
+            edges: w.tables.edges,
+            refs: w.tables.refs,
+            arena: w.arena.into_vec(),
+        },
+        tree,
+    ))
 }
 
 impl<'t> Walker<'t> {
