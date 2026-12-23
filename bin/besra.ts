@@ -40,6 +40,7 @@ function printHelp(version: string): void {
       '  besra schema diff [--cwd <dir>] [--provider <id>] [--remote-url <url>] [--remote-file <path>]',
       '  besra bench <path...> | --compare <baseline> <trial> [--json]',
       '  besra undo <undoId>',
+      '  besra install [flags...]',
       '  besra upgrade [--force]',
       '  besra doctor [--cwd <dir>] [--fast-kernel]',
       '',
@@ -390,6 +391,23 @@ async function main(): Promise<void> {
       const res = await undoPatch(undoId);
       process.stdout.write(
         `Restored ${res.restored.length} file(s), deleted ${res.deleted.length} created file(s) in ${res.repoRoot}\n`,
+      );
+      return;
+    }
+
+    if (cmd === 'install') {
+      const appRoot = path.resolve(import.meta.dirname, '..', '..');
+      const isWin = process.platform === 'win32';
+      const script = path.join(appRoot, isWin ? 'install.ps1' : 'install.sh');
+      if (!fs.existsSync(script)) {
+        process.stdout.write(`No installer script found at ${script}. Run \`besra init\` inside a repo instead.\n`);
+        return;
+      }
+      const passArgs = args.slice(1);
+      execFileSync(
+        isWin ? 'powershell' : 'bash',
+        isWin ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...passArgs] : [script, ...passArgs],
+        { cwd: appRoot, stdio: 'inherit' },
       );
       return;
     }
