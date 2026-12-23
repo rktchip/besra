@@ -111,34 +111,93 @@ function extractDeclaratorName(node: SyntaxNode | null): string | null {
   return null;
 }
 
-function collectCppLoopIo(
+const CPP_SKIP_CALLEES = new Set([
+  'printf', 'fprintf', 'sprintf', 'snprintf', 'puts', 'malloc', 'calloc', 'realloc', 'free',
+  'memcpy', 'memmove', 'memset', 'memcmp', 'strlen', 'strcmp', 'strncmp', 'strcpy', 'assert',
+  'sizeof', 'alignof', 'decltype', 'static_cast', 'reinterpret_cast', 'const_cast', 'dynamic_cast',
+  'move', 'forward', 'swap', 'min', 'max', 'abs', 'make_shared', 'make_unique', 'make_pair', 'make_tuple',
+  'push_back', 'emplace_back', 'pop_back', 'size', 'empty', 'begin', 'end', 'cbegin', 'cend',
+  'data', 'resize', 'reserve', 'clear', 'c_str', 'find', 'insert', 'erase', 'at', 'get', 'reset',
+]);
+
+function extractCppCalleeName(fnNode: SyntaxNode | null): string | null {
+  if (!fnNode) return null;
+  if (fnNode.type === 'identifier' || fnNode.type === 'qualified_identifier') {
+    return fnNode.text.replace(/<[^>]*>/g, '').trim() || null;
+  }
+  if (fnNode.type === 'field_expression') {
+    const field = fnNode.childForFieldName('field');
+    return field?.text?.replace(/<[^>]*>/g, '').trim() || null;
+  }
+  if (fnNode.type === 'template_function') {
+    const nm = fnNode.childForFieldName('name');
+    return extractCppCalleeName(nm);
+  }
+  return null;
+}
+
+function collectCppBodySignals(
   node: SyntaxNode,
   symbolFqn: string | undefined,
   inLoop: boolean,
-  out: ExtractedLoopIo[],
-  seenLines: Set<number>,
+  loopIoOut: ExtractedLoopIo[],
+  seenIoLines: Set<number>,
+  edgesOut: ExtractedEdge[],
+  seenCalls: Set<string>,
 ): void {
   const isLoop =
     node.type === 'for_statement' ||
     node.type === 'for_range_loop' ||
     node.type === 'while_statement' ||
     node.type === 'do_statement';
-  if (inLoop && node.type === 'call_expression') {
+  if (node.type === 'call_expression') {
     const text = node.text;
     const line = node.startPosition.row + 1;
-    if (!seenLines.has(line) && CPP_IO_RE.test(text)) {
-      seenLines.add(line);
-      out.push({
+    if (inLoop && !seenIoLines.has(line) && CPP_IO_RE.test(text)) {
+      seenIoLines.add(line);
+      loopIoOut.push({
         symbolFqn,
         line,
         ioKind: /send|recv|connect|curl/i.test(text) ? 'http' : 'db_query',
         snippet: text.replace(/\s+/g, ' ').slice(0, 120),
       });
     }
+    const rawCallee = extractCppCalleeName(node.childForFieldName('function'));
+    const bareCallee = rawCallee?.split('::').pop() ?? rawCallee ?? '';
+    if (rawCallee && bareCallee.length >= 2 && !CPP_SKIP_CALLEES.has(bareCallee)) {
+      const ck = `${symbolFqn ?? ''}->${rawCallee}`;
+      if (!seenCalls.has(ck)) {
+        seenCalls.add(ck);
+        edgesOut.push({
+          fromSymbolFqn: symbolFqn,
+          toFqn: rawCallee,
+          kind: 'calls',
+          confidence: 'extracted',
+          line,
+        });
+      }
+    }
+  }
+  if ((node.type === 'ERROR' || node.type === 'expression_statement') && node.text.includes('<<<')) {
+    const cudaM = /\b([A-Za-z_][A-Za-z0-9_:]*)(?:<[^>]*>)?\s*<<</.exec(node.text);
+    const callee = cudaM?.[1];
+    if (callee && callee.length >= 2) {
+      const ck = `${symbolFqn ?? ''}->${callee}`;
+      if (!seenCalls.has(ck)) {
+        seenCalls.add(ck);
+        edgesOut.push({
+          fromSymbolFqn: symbolFqn,
+          toFqn: callee,
+          kind: 'calls',
+          confidence: 'extracted',
+          line: node.startPosition.row + 1,
+        });
+      }
+    }
   }
   for (let i = 0; i < node.namedChildCount; i++) {
     const ch = node.namedChild(i);
-    if (ch) collectCppLoopIo(ch, symbolFqn, inLoop || isLoop, out, seenLines);
+    if (ch) collectCppBodySignals(ch, symbolFqn, inLoop || isLoop, loopIoOut, seenIoLines, edgesOut, seenCalls);
   }
 }
 
@@ -155,6 +214,7 @@ export async function extractCppFile(
   const edges: ExtractedEdge[] = [];
   const loopIoSites: ExtractedLoopIo[] = [];
   const seenIoLines = new Set<number>();
+  const seenCalls = new Set<string>();
   let parseError: string | null = null;
 
   const parsed = await parseSource(grammarId, source);
@@ -276,7 +336,7 @@ export async function extractCppFile(
             loc,
           });
           if (bodyNode) {
-            collectCppLoopIo(bodyNode, fqn, false, loopIoSites, seenIoLines);
+            collectCppBodySignals(bodyNode, fqn, false, loopIoSites, seenIoLines, edges, seenCalls);
           }
         }
         return;

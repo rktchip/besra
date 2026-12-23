@@ -109,7 +109,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'batch_search',
-      description: '1-20 text|regex|glob|git|symbol|related queries (<=8.8KB, live-synced). Item: {type,pattern,path?,glob?,outputMode?,contextLines?,enclosing?,maxMatches?}.',
+      description: '1-20 queries (text|regex|glob|git|packet|callers_of|callees_of|writers_of|readers_of|definition_of; <=8.8KB). Item: {type,pattern,path?,glob?,contextLines?,maxMatches?}.',
       inputSchema: {
         type: 'object',
         required: ['queries'],
@@ -276,7 +276,10 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
   server.registerTool(findDef('batch_search'), async (args) => {
     const cwdErr = missingCwdError(args);
     if (cwdErr) return cwdErr;
-    const res = await runBatchSearchTool(args as unknown as Parameters<typeof runBatchSearchTool>[0], { defaultCwd });
+    const res = await runBatchSearchTool(args as unknown as Parameters<typeof runBatchSearchTool>[0], {
+      defaultCwd,
+      env: opts.env,
+    });
     return localCap && res.text.length > localCap ? { ...res, text: res.text.slice(0, localCap) } : res;
   });
 

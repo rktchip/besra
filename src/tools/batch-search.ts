@@ -1,16 +1,21 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { runBatchSearch, type BatchSearchInput } from '../adapters/agy-fast.js';
+import { runBatchSearch, type BatchSearchInput, type SearchQuery } from '../adapters/agy-fast.js';
 import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
 import { DEFAULT_IGNORE_DIRS, isGeneratedOrMinifiedFile, isSecretEnvFile, normalizeRepoRoot } from '../core/paths.js';
+import { PACKET_QUERY_TYPES, runPacketStyleQuery, type PacketQueryType } from './search-packet.js';
 
-export type BesraQueryInput = BatchSearchInput['queries'][number] & {
+export type BesraQueryType = SearchQuery['type'] | PacketQueryType;
+
+export type BesraQueryInput = Omit<BatchSearchInput['queries'][number], 'type'> & {
+  type: BesraQueryType;
   maxMatches?: number;
 };
 
 export interface BesraBatchSearchInput extends Omit<BatchSearchInput, 'queries'> {
   queries: BesraQueryInput[];
   includeGenerated?: boolean;
+  packet?: boolean;
   maxBytes?: number;
 }
 
@@ -160,24 +165,90 @@ function globPathSegments(baseDir: string, cwd: string, pattern: string, include
 
 export async function runBatchSearchTool(
   input: BesraBatchSearchInput,
-  opts?: { defaultCwd?: string },
+  opts?: { defaultCwd?: string; env?: NodeJS.ProcessEnv },
 ): Promise<{ text: string; isError: boolean }> {
-  const cwd = normalizeRepoRoot(input.cwd ?? opts?.defaultCwd ?? process.cwd());
+  const rawInputCwd = input.cwd ?? opts?.defaultCwd ?? process.cwd();
+  const cwd = normalizeRepoRoot(rawInputCwd);
   const includeGenerated = Boolean(input.includeGenerated);
   const rawList = Array.isArray(input.queries) ? input.queries : [];
-  const origPatterns = rawList.map((q) => (q && typeof q === 'object' && typeof q.pattern === 'string' ? q.pattern : ''));
+  if (rawList.length > 20) {
+    return {
+      text: "Invalid argument: 'queries' supports at most 20 queries per call.",
+      isError: true,
+    };
+  }
+  const requestedChars =
+    typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 256
+      ? Math.min(Math.trunc(input.maxBytes), TOOL_HARD_MAX_BYTES)
+      : input.maxChars;
+  const hardBudget = Math.min(requestedChars ?? TOOL_HARD_MAX_BYTES, TOOL_HARD_MAX_BYTES);
 
-  const normalizedList = rawList.map((q) => {
-    if (!q || typeof q !== 'object') return q;
+  // Partition packet/graph queries (packet, definition_of, callers_of, callees_of, writers_of, readers_of)
+  // vs standard rg/glob/git queries while preserving caller query order.
+  const packetResults = new Map<number, string>();
+  const rgIndices: number[] = [];
+  const deps = {
+    DEFAULT_RG_EXCLUDE_GLOB,
+    BINARY_MEDIA_RE,
+    classifyPathRank,
+    extractLinePath,
+  };
+
+  for (let i = 0; i < rawList.length; i++) {
+    const q = rawList[i] as BesraQueryInput | undefined;
+    if (!q || typeof q !== 'object') {
+      rgIndices.push(i);
+      continue;
+    }
+    const rawT = typeof q.type === 'string' ? q.type.toLowerCase() : '';
+    const effectiveType = input.packet && (rawT === 'text' || rawT === 'regex' || rawT === 'rg' || !rawT)
+      ? 'packet'
+      : rawT;
+    if (PACKET_QUERY_TYPES.has(effectiveType)) {
+      const qBudget = Math.max(1200, Math.floor(hardBudget / Math.max(1, rawList.length)));
+      const rendered = await runPacketStyleQuery({
+        queryIndex: i + 1,
+        type: effectiveType as PacketQueryType,
+        pattern: String(q.pattern ?? ''),
+        queryPath: typeof q.path === 'string' ? q.path : undefined,
+        glob: typeof q.glob === 'string' ? q.glob : undefined,
+        cwd,
+        rawCwd: rawInputCwd,
+        includeGenerated,
+        contextLines: typeof q.contextLines === 'number' ? q.contextLines : undefined,
+        maxMatches: typeof q.maxMatches === 'number' ? q.maxMatches : typeof q.maxResults === 'number' ? q.maxResults : undefined,
+        budgetBytes: qBudget,
+        deps,
+        env: opts?.env,
+      });
+      packetResults.set(i, rendered);
+    } else {
+      rgIndices.push(i);
+    }
+  }
+
+  if (rgIndices.length === 0) {
+    const ordered = rawList.map((_, i) => packetResults.get(i) ?? '').filter(Boolean);
+    return {
+      text: enforceByteBudget(ordered.join('\n\n'), hardBudget),
+      isError: false,
+    };
+  }
+
+  const rgRawList = rgIndices.map((i) => rawList[i]!);
+  const origPatterns = rgRawList.map((q) => (q && typeof q === 'object' && typeof q.pattern === 'string' ? q.pattern : ''));
+
+  const normalizedList = rgRawList.map((q) => {
+    if (!q || typeof q !== 'object') return q as unknown as SearchQuery;
     const qRec = q as { type?: string; pattern?: string; glob?: string; path?: string; maxResults?: number; maxMatches?: number };
     const rawType = typeof qRec.type === 'string' ? qRec.type.toLowerCase() : qRec.type;
-    const nextType = rawType === 'rg' || rawType === 'grep' || rawType === 'ripgrep' ? ('regex' as const) : q.type;
+    const nextType = rawType === 'rg' || rawType === 'grep' || rawType === 'ripgrep' ? ('regex' as const) : (q.type as SearchQuery['type']);
     const { maxMatches, ...restQ } = q;
     const nextQ = {
       ...restQ,
       type: nextType,
       maxResults: qRec.maxResults ?? maxMatches,
-    };
+    } as SearchQuery;
     const rawPat = typeof qRec.pattern === 'string' ? qRec.pattern.trim() : '';
     const rawGlob = typeof qRec.glob === 'string' ? qRec.glob.trim() : '';
     const isPlaceholderPat =
@@ -229,10 +300,6 @@ export async function runBatchSearchTool(
     return withCap;
   });
 
-  const requestedChars =
-    typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 256
-      ? Math.min(Math.trunc(input.maxBytes), TOOL_HARD_MAX_BYTES)
-      : input.maxChars;
   // Allow headroom during internal fetch before Besra trims & ranks down to TOOL_HARD_MAX_BYTES.
   const fetchInput: BatchSearchInput = {
     ...input,
@@ -356,9 +423,12 @@ export async function runBatchSearchTool(
     const safeQ = safeQueries[qIdx];
     const lines = sec.split('\n');
     let header = lines[0]!;
+    const origNum = rgIndices[qIdx] !== undefined ? rgIndices[qIdx]! + 1 : Number(qm[1]);
     if (qKind === 'glob' && origPatterns[qIdx]) {
       const inSuffix = /\s+(\(in [^)]+\))$/.exec(header)?.[1];
-      header = `## Query ${qm[1]} [glob] ${origPatterns[qIdx]}${inSuffix ? ` ${inSuffix}` : ''}`;
+      header = `## Query ${origNum} [glob] ${origPatterns[qIdx]}${inSuffix ? ` ${inSuffix}` : ''}`;
+    } else if (origNum !== Number(qm[1])) {
+      header = header.replace(/^## Query \d+ /, `## Query ${origNum} `);
     }
 
     const isContent =
@@ -452,16 +522,34 @@ export async function runBatchSearchTool(
       const bytesNow = Buffer.byteLength(outSectionLines.join('\n'), 'utf8');
       outSectionLines.push(`... [truncated at ${totalShown} matches (${bytesNow} B / ${perQueryCapBytes} B cap)${hiddenDesc}]`);
     }
-    reranked.push(`${outSectionLines.join('\n')}\n`);
+    const outSec = `${outSectionLines.join('\n')}\n`;
+    if (rgIndices[qIdx] !== undefined) packetResults.set(rgIndices[qIdx]!, outSec.trimEnd());
+    reranked.push(outSec);
   }
 
-  let finalText = reranked.join('\n').trimEnd();
+  let finalText: string;
+  if (packetResults.size > 0 && rgIndices.length < rawList.length) {
+    // Reassemble mixed packet + rg results in caller order.
+    let rgCursor = 0;
+    const merged: string[] = [];
+    for (let i = 0; i < rawList.length; i++) {
+      if (packetResults.has(i)) {
+        merged.push(packetResults.get(i)!);
+      } else if (reranked[rgCursor]) {
+        merged.push(reranked[rgCursor]!.trimEnd());
+        rgCursor++;
+      }
+    }
+    finalText = merged.join('\n\n');
+  } else {
+    finalText = reranked.join('\n').trimEnd();
+  }
   if (!includeGenerated && skippedGeneratedFiles.size > 0) {
     finalText += `\n[skipped ${skippedGeneratedFiles.size} generated/lock file${skippedGeneratedFiles.size === 1 ? '' : 's'}; pass includeGenerated: true to search]`;
   }
 
   return {
-    text: enforceByteBudget(finalText, Math.min(requestedChars ?? TOOL_HARD_MAX_BYTES, TOOL_HARD_MAX_BYTES)),
+    text: enforceByteBudget(finalText, hardBudget),
     isError: res.isError,
   };
 }
