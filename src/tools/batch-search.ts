@@ -4,8 +4,60 @@ import { runBatchSearch, type BatchSearchInput } from '../adapters/agy-fast.js';
 import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
 import { DEFAULT_IGNORE_DIRS, isGeneratedOrMinifiedFile, isSecretEnvFile, normalizeRepoRoot } from '../core/paths.js';
 
-export interface BesraBatchSearchInput extends BatchSearchInput {
+export type BesraQueryInput = BatchSearchInput['queries'][number] & {
+  maxMatches?: number;
+};
+
+export interface BesraBatchSearchInput extends Omit<BatchSearchInput, 'queries'> {
+  queries: BesraQueryInput[];
   includeGenerated?: boolean;
+  maxBytes?: number;
+}
+
+function classifyPathRank(relPath: string): number {
+  const p = relPath.replaceAll('\\', '/').toLowerCase();
+  if (/(?:^|\/)(?:docs?|changelog|adr)\/|\.md$/i.test(p)) return 3;
+  if (/(?:^|\/)(?:tests?|__tests__|e2e|fixtures?)\/|\.(?:test|spec)\.[^.]+$/i.test(p) || /(?:^|\/)test_[^/]+$/i.test(p)) return 2;
+  if (/bench/i.test(p)) return 1;
+  return 0;
+}
+
+interface ParsedFileBlock {
+  relPath: string;
+  headerLine: string;
+  matchLines: string[];
+  omittedInBlock: number;
+}
+
+function parseQueryFileBlocks(bodyLines: readonly string[], cwd: string): {
+  blocks: ParsedFileBlock[];
+  sawTruncated: boolean;
+} {
+  const blocks: ParsedFileBlock[] = [];
+  let cur: ParsedFileBlock | null = null;
+  let sawTruncated = false;
+
+  for (const line of bodyLines) {
+    const t = line.trim();
+    if (!t) continue;
+    if (t.startsWith('... [truncated') || t.startsWith('... [more files:')) {
+      sawTruncated = true;
+      continue;
+    }
+    if (t.startsWith('... [+')) {
+      const m = /\+(\d+)/.exec(t);
+      if (cur && m?.[1]) cur.omittedInBlock += Number.parseInt(m[1], 10);
+      continue;
+    }
+    if (!line.startsWith(' ') && !line.startsWith('\t')) {
+      const candidate = extractLinePath(t, cwd) ?? t.replace(/:\d+.*$/, '').replaceAll('\\', '/');
+      cur = { relPath: candidate, headerLine: line, matchLines: [], omittedInBlock: 0 };
+      blocks.push(cur);
+    } else if (cur) {
+      cur.matchLines.push(line);
+    }
+  }
+  return { blocks, sawTruncated };
 }
 
 function extractLinePath(line: string, cwd: string): string | null {
@@ -112,61 +164,84 @@ export async function runBatchSearchTool(
 ): Promise<{ text: string; isError: boolean }> {
   const cwd = normalizeRepoRoot(input.cwd ?? opts?.defaultCwd ?? process.cwd());
   const includeGenerated = Boolean(input.includeGenerated);
-  const normalizedList = Array.isArray(input.queries)
-    ? input.queries.map((q) => {
-        if (!q || typeof q !== 'object') return q;
-        const qRec = q as { type?: string; pattern?: string; glob?: string; path?: string };
-        const rawType = typeof qRec.type === 'string' ? qRec.type.toLowerCase() : qRec.type;
-        const nextQ =
-          rawType === 'rg' || rawType === 'grep' || rawType === 'ripgrep'
-            ? { ...q, type: 'regex' as const }
-            : q;
-        // Accept `glob` as an alias for `pattern` on type:"glob" queries (even when models pass placeholder "*"/"**/*"
-        // or a bare non-wildcard word while putting the real glob in `glob`), and default globs to case-insensitive.
-        const rawPat = typeof qRec.pattern === 'string' ? qRec.pattern.trim() : '';
-        const rawGlob = typeof qRec.glob === 'string' ? qRec.glob.trim() : '';
-        const isPlaceholderPat =
-          !rawPat ||
-          rawPat === '*' ||
-          rawPat === '**/*' ||
-          (!rawPat.includes('*') && !rawPat.includes('?') && rawGlob.includes('*') && rawGlob.toLowerCase().includes(rawPat.toLowerCase()));
-        const withPattern =
-          nextQ.type === 'glob' && isPlaceholderPat && rawGlob && rawGlob !== '*' && rawGlob !== '**/*'
-            ? { ...nextQ, pattern: rawGlob, glob: undefined }
-            : nextQ;
-        return withPattern.type === 'glob' && withPattern.caseSensitive === undefined
-          ? { ...withPattern, caseSensitive: false }
-          : withPattern;
-      })
-    : input.queries;
+  const rawList = Array.isArray(input.queries) ? input.queries : [];
+  const origPatterns = rawList.map((q) => (q && typeof q === 'object' && typeof q.pattern === 'string' ? q.pattern : ''));
 
-  const batchLen = Array.isArray(normalizedList) ? normalizedList.length : 1;
+  const normalizedList = rawList.map((q) => {
+    if (!q || typeof q !== 'object') return q;
+    const qRec = q as { type?: string; pattern?: string; glob?: string; path?: string; maxResults?: number; maxMatches?: number };
+    const rawType = typeof qRec.type === 'string' ? qRec.type.toLowerCase() : qRec.type;
+    const nextType = rawType === 'rg' || rawType === 'grep' || rawType === 'ripgrep' ? ('regex' as const) : q.type;
+    const { maxMatches, ...restQ } = q;
+    const nextQ = {
+      ...restQ,
+      type: nextType,
+      maxResults: qRec.maxResults ?? maxMatches,
+    };
+    const rawPat = typeof qRec.pattern === 'string' ? qRec.pattern.trim() : '';
+    const rawGlob = typeof qRec.glob === 'string' ? qRec.glob.trim() : '';
+    const isPlaceholderPat =
+      !rawPat ||
+      rawPat === '*' ||
+      rawPat === '**/*' ||
+      (!rawPat.includes('*') && !rawPat.includes('?') && rawGlob.includes('*') && rawGlob.toLowerCase().includes(rawPat.toLowerCase()));
+    const withPattern =
+      nextQ.type === 'glob' && isPlaceholderPat && rawGlob && rawGlob !== '*' && rawGlob !== '**/*'
+        ? { ...nextQ, pattern: rawGlob, glob: undefined }
+        : nextQ;
+    return withPattern.type === 'glob' && withPattern.caseSensitive === undefined
+      ? { ...withPattern, caseSensitive: false }
+      : withPattern;
+  });
+
+  const batchLen = normalizedList.length || 1;
   const defaultBatchMaxResults = batchLen >= 2 ? Math.max(12, Math.floor(48 / batchLen)) : undefined;
+  const targetMaxPerQuery = normalizedList.map((q) =>
+    q && typeof q === 'object' && typeof q.maxResults === 'number'
+      ? Math.max(1, Math.trunc(q.maxResults))
+      : defaultBatchMaxResults ?? 24,
+  );
 
-  const safeQueries = Array.isArray(normalizedList)
-    ? normalizedList.map((normalizedQ) => {
-        if (!normalizedQ || typeof normalizedQ !== 'object') return normalizedQ;
-        const explicitPbData = typeof normalizedQ.path === 'string' && /(?:^|[\\/])pb_data(?:$|[\\/])/i.test(normalizedQ.path);
-        if (explicitPbData || normalizedQ.type === 'git') return normalizedQ;
-        const withCiPattern =
-          normalizedQ.type === 'glob' && normalizedQ.caseSensitive !== true && typeof normalizedQ.pattern === 'string'
-            ? { ...normalizedQ, pattern: toCaseInsensitiveGlob(normalizedQ.pattern) }
-            : normalizedQ;
-        const withCap =
-          defaultBatchMaxResults !== undefined &&
-          withCiPattern.maxResults === undefined &&
-          withCiPattern.outputMode !== 'count' &&
-          withCiPattern.outputMode !== 'files_with_matches'
-            ? { ...withCiPattern, maxResults: defaultBatchMaxResults }
-            : withCiPattern;
-        if (!withCap.glob) {
-          return { ...withCap, glob: includeGenerated ? '!{.env,.env.local}' : DEFAULT_RG_EXCLUDE_GLOB };
-        }
-        return withCap;
-      })
-    : normalizedList;
+  const safeQueries = normalizedList.map((normalizedQ, idx) => {
+    if (!normalizedQ || typeof normalizedQ !== 'object') return normalizedQ;
+    const explicitPbData = typeof normalizedQ.path === 'string' && /(?:^|[\\/])pb_data(?:$|[\\/])/i.test(normalizedQ.path);
+    if (explicitPbData || normalizedQ.type === 'git') return normalizedQ;
+    const withCiPattern =
+      normalizedQ.type === 'glob' && normalizedQ.caseSensitive !== true && typeof normalizedQ.pattern === 'string'
+        ? { ...normalizedQ, pattern: toCaseInsensitiveGlob(normalizedQ.pattern) }
+        : normalizedQ;
+    const isContent =
+      (withCiPattern.type === 'text' || withCiPattern.type === 'regex') &&
+      withCiPattern.outputMode !== 'count' &&
+      withCiPattern.outputMode !== 'files_with_matches';
+    // Over-fetch candidates slightly on multi-file content queries so serve paths outrank bench/test hits before slicing.
+    const desiredMax = targetMaxPerQuery[idx] ?? 24;
+    const fetchMax = isContent ? Math.min(80, Math.max(48, desiredMax * 3)) : withCiPattern.maxResults ?? defaultBatchMaxResults;
+    const withCap =
+      fetchMax !== undefined &&
+      withCiPattern.outputMode !== 'count' &&
+      withCiPattern.outputMode !== 'files_with_matches'
+        ? { ...withCiPattern, maxResults: fetchMax }
+        : withCiPattern;
+    if (!withCap.glob) {
+      return { ...withCap, glob: includeGenerated ? '!{.env,.env.local}' : DEFAULT_RG_EXCLUDE_GLOB };
+    }
+    return withCap;
+  });
 
-  const res = await runBatchSearch({ ...input, cwd, queries: safeQueries });
+  const requestedChars =
+    typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 256
+      ? Math.min(Math.trunc(input.maxBytes), TOOL_HARD_MAX_BYTES)
+      : input.maxChars;
+  // Allow headroom during internal fetch before Besra trims & ranks down to TOOL_HARD_MAX_BYTES.
+  const fetchInput: BatchSearchInput = {
+    ...input,
+    cwd,
+    queries: safeQueries,
+    maxChars: Math.max(requestedChars ?? TOOL_HARD_MAX_BYTES, TOOL_HARD_MAX_BYTES * 2),
+  };
+
+  const res = await runBatchSearch(fetchInput);
   let rawText = res.text;
 
   // Fallback 1 & 2: explicit .gitignored single-file searches (non-secret) & directory-segment glob matches.
@@ -264,14 +339,129 @@ export async function runBatchSearchTool(
     outLines.push(line);
   }
 
+  // Restore original glob patterns in headers and rank/trim content queries + attach exact hidden-file counts.
+  const finalSections = outLines.join('\n').split(/(?=^## Query \d+ )/m);
+  const perQueryCapBytes = Math.max(1200, Math.floor((requestedChars ?? TOOL_HARD_MAX_BYTES) / Math.max(1, batchLen)));
+  const reranked: string[] = [];
+
+  for (const sec of finalSections) {
+    const qm = /^## Query (\d+) \[([^\]]+)\] (.+?)$/m.exec(sec);
+    if (!qm) {
+      if (sec) reranked.push(sec);
+      continue;
+    }
+    const qIdx = Number(qm[1]) - 1;
+    const qKind = qm[2]!;
+    const origQ = normalizedList[qIdx];
+    const safeQ = safeQueries[qIdx];
+    const lines = sec.split('\n');
+    let header = lines[0]!;
+    if (qKind === 'glob' && origPatterns[qIdx]) {
+      const inSuffix = /\s+(\(in [^)]+\))$/.exec(header)?.[1];
+      header = `## Query ${qm[1]} [glob] ${origPatterns[qIdx]}${inSuffix ? ` ${inSuffix}` : ''}`;
+    }
+
+    const isContent =
+      (qKind === 'text' || qKind === 'regex') &&
+      origQ?.outputMode !== 'count' &&
+      origQ?.outputMode !== 'files_with_matches';
+    const bodyLines = lines.slice(1);
+    if (!isContent || sec.includes('(no matches)') || sec.includes('ERROR:')) {
+      reranked.push([header, ...bodyLines].join('\n'));
+      continue;
+    }
+
+    const { blocks, sawTruncated } = parseQueryFileBlocks(bodyLines, cwd);
+    if (blocks.length === 0) {
+      reranked.push([header, ...bodyLines].join('\n'));
+      continue;
+    }
+
+    // Rank serve-path files above *bench*, *test*, and docs.
+    const rankedBlocks = blocks
+      .map((b, i) => ({ b, i, rank: classifyPathRank(b.relPath) }))
+      .sort((a, b) => a.rank - b.rank || a.i - b.i)
+      .map((x) => x.b);
+
+    const targetMax = targetMaxPerQuery[qIdx] ?? 24;
+    const hasExplicitMax = typeof origQ?.maxResults === 'number';
+    const maxPerFile =
+      !hasExplicitMax && rankedBlocks.length > 1
+        ? Math.max(4, Math.ceil(targetMax / Math.min(rankedBlocks.length, 4)))
+        : Number.MAX_SAFE_INTEGER;
+
+    const kept: string[] = [];
+    const shownCounts = new Map<string, number>();
+    const hiddenCounts = new Map<string, number>();
+    let totalShown = 0;
+
+    for (const blk of rankedBlocks) {
+      const avail = targetMax - totalShown;
+      const takeLimit = avail <= 0 ? 0 : Math.min(blk.matchLines.length, avail, maxPerFile);
+      if (takeLimit > 0) {
+        const slice = blk.matchLines.slice(0, takeLimit);
+        kept.push(blk.headerLine, ...slice);
+        totalShown += takeLimit;
+        shownCounts.set(blk.relPath, takeLimit);
+        const rem = blk.matchLines.length - takeLimit + blk.omittedInBlock;
+        if (rem > 0) hiddenCounts.set(blk.relPath, (hiddenCounts.get(blk.relPath) ?? 0) + rem);
+      } else {
+        const rem = blk.matchLines.length + blk.omittedInBlock;
+        if (rem > 0) hiddenCounts.set(blk.relPath, (hiddenCounts.get(blk.relPath) ?? 0) + rem);
+      }
+    }
+
+    // If ripgrep itself hit the fetch cap, do a single quick `count` query so hidden files are never silent.
+    if (sawTruncated && safeQ && (safeQ.type === 'text' || safeQ.type === 'regex')) {
+      try {
+        const countRes = await runBatchSearch({
+          cwd,
+          queries: [{ ...safeQ, outputMode: 'count', maxResults: 200 }],
+          maxChars: 8192,
+        });
+        for (const cl of countRes.text.split('\n')) {
+          const cm = /^(.+?):(\d+)$/.exec(cl.trim());
+          if (!cm?.[1] || !cm[2]) continue;
+          const rel = cm[1].replaceAll('\\', '/');
+          if (!includeGenerated && (isGeneratedOrMinifiedFile(path.join(cwd, rel), rel).skip || BINARY_MEDIA_RE.test(rel))) {
+            continue;
+          }
+          const fullCnt = Number.parseInt(cm[2], 10);
+          const alreadyShown = shownCounts.get(rel) ?? 0;
+          if (fullCnt > alreadyShown) {
+            hiddenCounts.set(rel, fullCnt - alreadyShown);
+          }
+        }
+      } catch {
+        // ignore secondary count failure
+      }
+    }
+
+    const totalHidden = [...hiddenCounts.values()].reduce((a, b) => a + b, 0);
+    const outSectionLines = [header, ...kept];
+    if (totalHidden > 0 || sawTruncated) {
+      const topHidden = [...hiddenCounts.entries()]
+        .sort((a, b) => classifyPathRank(a[0]) - classifyPathRank(b[0]) || b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 6)
+        .map(([f, n]) => `${f} (${n})`);
+      const extraFiles = hiddenCounts.size - topHidden.length;
+      const hiddenDesc =
+        topHidden.length > 0
+          ? `; ${totalHidden} hidden across ${hiddenCounts.size} file(s): ${topHidden.join(', ')}${extraFiles > 0 ? `, +${extraFiles} more` : ''}`
+          : '';
+      const bytesNow = Buffer.byteLength(outSectionLines.join('\n'), 'utf8');
+      outSectionLines.push(`... [truncated at ${totalShown} matches (${bytesNow} B / ${perQueryCapBytes} B cap)${hiddenDesc}]`);
+    }
+    reranked.push(`${outSectionLines.join('\n')}\n`);
+  }
+
+  let finalText = reranked.join('\n').trimEnd();
   if (!includeGenerated && skippedGeneratedFiles.size > 0) {
-    outLines.push(
-      `[skipped ${skippedGeneratedFiles.size} generated/lock file${skippedGeneratedFiles.size === 1 ? '' : 's'}; pass includeGenerated: true to search]`,
-    );
+    finalText += `\n[skipped ${skippedGeneratedFiles.size} generated/lock file${skippedGeneratedFiles.size === 1 ? '' : 's'}; pass includeGenerated: true to search]`;
   }
 
   return {
-    text: enforceByteBudget(outLines.join('\n'), TOOL_HARD_MAX_BYTES),
+    text: enforceByteBudget(finalText, Math.min(requestedChars ?? TOOL_HARD_MAX_BYTES, TOOL_HARD_MAX_BYTES)),
     isError: res.isError,
   };
 }

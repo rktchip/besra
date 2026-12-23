@@ -84,7 +84,13 @@ function resolveLocalInclude(repoRoot: string, absFile: string, includeName: str
 
 function extractDeclaratorName(node: SyntaxNode | null): string | null {
   if (!node) return null;
-  if (node.type === 'identifier' || node.type === 'field_identifier' || node.type === 'qualified_identifier') {
+  if (
+    node.type === 'identifier' ||
+    node.type === 'field_identifier' ||
+    node.type === 'qualified_identifier' ||
+    node.type === 'destructor_name' ||
+    node.type === 'operator_name'
+  ) {
     return node.text;
   }
   const inner = node.childForFieldName('declarator');
@@ -92,7 +98,13 @@ function extractDeclaratorName(node: SyntaxNode | null): string | null {
   for (let i = 0; i < node.namedChildCount; i++) {
     const ch = node.namedChild(i);
     if (!ch) continue;
-    if (ch.type === 'identifier' || ch.type === 'field_identifier' || ch.type === 'qualified_identifier') {
+    if (
+      ch.type === 'identifier' ||
+      ch.type === 'field_identifier' ||
+      ch.type === 'qualified_identifier' ||
+      ch.type === 'destructor_name' ||
+      ch.type === 'operator_name'
+    ) {
       return ch.text;
     }
   }
@@ -149,7 +161,10 @@ export async function extractCppFile(
   try {
     const root = parsed.tree.rootNode;
     if (root.hasError) {
-      parseError = `${grammarId.toUpperCase()} syntax error detected by tree-sitter WASM parser.`;
+      const isCudaSyntax = /\.(?:cu|cuh)$/i.test(relPath) || /<<<|__global__|__device__|__host__/.test(source);
+      parseError = isCudaSyntax
+        ? `partial: ${grammarId.toUpperCase()} parser hit CUDA syntax in ${relPath}.`
+        : `${grammarId.toUpperCase()} syntax error detected by tree-sitter WASM parser.`;
     }
 
     const walk = (node: SyntaxNode, nsPrefix: string, ownerType?: string): void => {
@@ -193,7 +208,8 @@ export async function extractCppFile(
         const bodyNode = node.childForFieldName('body');
         if (nameNode && bodyNode) {
           const name = nameNode.text;
-          const fqn = nsPrefix ? `${nsPrefix}::${name}` : name;
+          const nestedType = ownerType ? `${ownerType}::${name}` : name;
+          const fqn = nsPrefix ? `${nsPrefix}::${nestedType}` : nestedType;
           const startLine = node.startPosition.row + 1;
           const endLine = node.endPosition.row + 1;
           symbols.push({
@@ -208,7 +224,7 @@ export async function extractCppFile(
           });
           for (let i = 0; i < bodyNode.namedChildCount; i++) {
             const ch = bodyNode.namedChild(i);
-            if (ch) walk(ch, nsPrefix, name);
+            if (ch) walk(ch, nsPrefix, nestedType);
           }
           return;
         }

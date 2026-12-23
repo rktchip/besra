@@ -29,11 +29,73 @@ export interface BesraReadSlicesInput {
 }
 
 const sessionReadCache = new Map<string, string>();
-const MAX_SESSION_READ_CACHE = 512;
+const SESSION_CACHE_MAX = 512;
+const QUAL_SEP_RE = /::/;
 
-export function resetReadSlicesSessionCache(): void {
+interface SymbolHitRow {
+  rel_path: string;
+  fqn: string;
+  name: string;
+  kind: string;
+  start_line: number;
+  end_line: number;
+  layer: string;
+}
+
+function looksLikeFileQualifier(spec: string, sep: string, cwd: string): boolean {
+  if (sep === '#') return true;
+  if (spec.includes('/') || spec.includes('\\') || /\.[A-Za-z0-9]{1,8}$/.test(spec)) return true;
+  try {
+    return fs.existsSync(path.join(cwd, spec)) && fs.statSync(path.join(cwd, spec)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function scoreSymbolMatch(hit: SymbolHitRow, sym: string, cwdSubdir: string): number {
+  const fqnLower = hit.fqn.toLowerCase();
+  const symLower = sym.toLowerCase();
+  const nameLower = hit.name.toLowerCase();
+  let score = 0;
+  if (hit.fqn === sym) score += 1000;
+  else if (fqnLower === symLower) score += 900;
+  else if (fqnLower.endsWith(`::${symLower}`) || fqnLower.endsWith(`.${symLower}`) || fqnLower.endsWith(`#${symLower}`)) score += 750;
+  else if (hit.name === sym) score += 600;
+  else if (nameLower === symLower) score += 500;
+  else score += 100;
+
+  if (cwdSubdir && hit.rel_path.toLowerCase().startsWith(`${cwdSubdir.toLowerCase()}/`)) score += 250;
+  if (hit.layer !== 'test') score += 80;
+  if (!/bench/i.test(hit.rel_path)) score += 40;
+  if (hit.kind === 'class' || hit.kind === 'struct' || hit.kind === 'interface' || hit.kind === 'function') score += 30;
+  else if (hit.kind === 'method') score += 20;
+  return score;
+}
+
+function findTruncateResumePointer(head: string): string | null {
+  const lines = head.split('\n');
+  let curFile: string | null = null;
+  let lastLineNum: number | null = null;
+  for (const ln of lines) {
+    const hdr = /^##\s+([^\s:]+):\d+-\d+/.exec(ln);
+    if (hdr?.[1]) {
+      curFile = hdr[1];
+      lastLineNum = null;
+      continue;
+    }
+    const codeLn = /^(\d+):\s/.exec(ln);
+    if (curFile && codeLn?.[1]) {
+      lastLineNum = Number.parseInt(codeLn[1], 10);
+    }
+  }
+  return curFile && lastLineNum !== null ? `${curFile}:${lastLineNum + 1}` : null;
+}
+
+function resetReadSlicesSessionCache(): void {
   sessionReadCache.clear();
 }
+
+export { resetReadSlicesSessionCache };
 
 function parseLineRangeSpec(spec: string): { rel: string; ranges: Array<[number, number]> } | null {
   const colonIdx = spec.lastIndexOf(':');
@@ -76,10 +138,17 @@ export async function runReadSlicesTool(
   input: BesraReadSlicesInput,
   opts?: { defaultCwd?: string; env?: NodeJS.ProcessEnv },
 ): Promise<{ text: string; isError: boolean }> {
-  const cwd = normalizeRepoRoot(input.cwd ?? opts?.defaultCwd ?? process.cwd());
+  const rawInputCwd = input.cwd ?? opts?.defaultCwd ?? process.cwd();
+  const cwd = normalizeRepoRoot(rawInputCwd);
+  const absRawCwd = path.resolve(rawInputCwd);
+  const relSubdir = absRawCwd.toLowerCase().startsWith(cwd.toLowerCase())
+    ? path.relative(cwd, absRawCwd).replaceAll('\\', '/').replace(/^\.\/?$/, '')
+    : '';
   const includeGenerated = Boolean(input.includeGenerated);
   const force = Boolean(input.force);
-  const skipped: string[] = [];
+  const generatedSkipped: string[] = [];
+  const missingItems: string[] = [];
+  const ambiguities: string[] = [];
   const blockedSecrets: string[] = [];
   const deduped: string[] = [];
   const sections: string[] = [];
@@ -96,18 +165,18 @@ export async function runReadSlicesTool(
       abs = resolveSafeRepoPath(cwd, rawPath);
       rel = toPosixRelPath(cwd, abs);
     } catch {
-      skipped.push(`${posix} (invalid path)`);
+      missingItems.push(`${posix} (invalid path)`);
       return null;
     }
     if (!includeGenerated) {
       const check = isGeneratedOrMinifiedFile(abs, rel);
       if (check.skip) {
-        skipped.push(`${rel} (${check.reason})`);
+        generatedSkipped.push(`${rel} (${check.reason})`);
         return null;
       }
     }
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-      skipped.push(`${rel} (not found)`);
+      missingItems.push(`${rel} (not found)`);
       return null;
     }
     return { abs, rel };
@@ -123,7 +192,7 @@ export async function runReadSlicesTool(
         deduped.push(`${rel}:${span}`);
         return false;
       }
-      if (sessionReadCache.size >= MAX_SESSION_READ_CACHE) sessionReadCache.clear();
+      if (sessionReadCache.size >= SESSION_CACHE_MAX) sessionReadCache.clear();
       sessionReadCache.set(key, stamp);
     } catch {
       return true;
@@ -145,50 +214,89 @@ export async function runReadSlicesTool(
     }
   }
 
-  // 2. Symbols (bare names OR `path::sym1,sym2` / `path#sym`)
+  // 2. Symbols (bare names, qualified C++/Rust `Ns::Cls::fn`, OR `path#sym` / `path/file.cpp::sym1,sym2`)
   const resolvedRanges: Array<{ abs: string; rel: string; ranges: Array<[number, number]> }> = [];
   if (store && Array.isArray(input.symbols) && input.symbols.length > 0) {
-    const bareStmt = store.stmt(
-      `SELECT f.rel_path, s.start_line, s.end_line
+    const candStmt = store.stmt(
+      `SELECT f.rel_path, s.fqn, s.name, s.kind, s.start_line, s.end_line, f.layer
        FROM symbols s JOIN files f ON f.id = s.file_id
-       WHERE lower(s.fqn) = lower(?) OR lower(s.name) = lower(?) OR lower(s.fqn) LIKE lower(?)
-       ORDER BY (lower(s.fqn) = lower(?)) DESC, (lower(s.name) = lower(?)) DESC
-       LIMIT 1`,
+       WHERE lower(s.fqn) = lower(?)
+          OR lower(s.fqn) LIKE lower(?)
+          OR lower(s.name) = lower(?)
+       LIMIT 32`,
     );
     const fileSymStmt = store.stmt(
       `SELECT s.start_line, s.end_line
        FROM symbols s JOIN files f ON f.id = s.file_id
-       WHERE lower(f.rel_path) = lower(?) AND (lower(s.name) = lower(?) OR lower(s.fqn) = lower(?))
-       ORDER BY (lower(s.name) = lower(?)) DESC LIMIT 1`,
+       WHERE lower(f.rel_path) = lower(?) AND (lower(s.name) = lower(?) OR lower(s.fqn) = lower(?) OR lower(s.fqn) LIKE lower(?))
+       ORDER BY (lower(s.fqn) = lower(?)) DESC, (lower(s.name) = lower(?)) DESC LIMIT 1`,
     );
     for (const rawSym of input.symbols.slice(0, 12)) {
       const sym = rawSym.trim();
       if (!sym) continue;
-      if (sym.includes('::') || sym.includes('#')) {
-        const sep = sym.includes('::') ? '::' : '#';
-        const idx = sym.indexOf(sep);
-        const specPath = sym.slice(0, idx);
-        const names = sym.slice(idx + sep.length).split(',').map((s) => s.trim()).filter(Boolean);
+      const hashIdx = sym.indexOf('#');
+      const colIdx = sym.search(QUAL_SEP_RE);
+      const sep = hashIdx >= 0 ? '#' : colIdx >= 0 ? '::' : '';
+      const sepIdx = sep === '#' ? hashIdx : colIdx;
+      if (sep && sepIdx > 0 && looksLikeFileQualifier(sym.slice(0, sepIdx), sep, cwd)) {
+        const specPath = sym.slice(0, sepIdx);
+        const names = sym.slice(sepIdx + sep.length).split(',').map((s) => s.trim()).filter(Boolean);
         const ok = allowPath(specPath);
         if (!ok) continue;
         const ranges: Array<[number, number]> = [];
         for (const nm of names) {
-          const hit = fileSymStmt.get(ok.rel, nm, `${ok.rel}#${nm}`, nm) as { start_line: number; end_line: number } | undefined;
+          const hit = fileSymStmt.get(ok.rel, nm, `${ok.rel}#${nm}`, `%::${nm}`, nm, nm) as { start_line: number; end_line: number } | undefined;
           if (hit) ranges.push([Number(hit.start_line), Number(hit.end_line)]);
-          else skipped.push(`symbol:${sym} (not found)`);
+          else missingItems.push(`symbol:${sym} (not found in ${ok.rel})`);
         }
         if (ranges.length > 0) resolvedRanges.push({ ...ok, ranges });
-      } else {
-        const hit = bareStmt.get(sym, sym, `%${sym}`, sym, sym) as
-          | { rel_path: string; start_line: number; end_line: number }
-          | undefined;
-        if (!hit) {
-          skipped.push(`symbol:${sym} (not found)`);
-          continue;
-        }
-        const ok = allowPath(hit.rel_path);
-        if (ok) resolvedRanges.push({ ...ok, ranges: [[Number(hit.start_line), Number(hit.end_line)]] });
+        continue;
       }
+
+      // Qualified or bare symbol lookup across repo (honoring cwd subdir + exact-match priority + ambiguity reporting).
+      const isQualified = sym.includes('::');
+      const barePart = isQualified ? (sym.split('::').pop() ?? sym) : sym;
+      const rawHits = candStmt.all(sym, `%::${sym}`, barePart) as unknown as SymbolHitRow[];
+      const hits = isQualified
+        ? rawHits.filter((h) => {
+            const fl = h.fqn.toLowerCase();
+            const sl = sym.toLowerCase();
+            return fl === sl || fl.endsWith(`::${sl}`);
+          })
+        : rawHits;
+
+      if (hits.length === 0) {
+        if (isQualified) {
+          const nearby = rawHits
+            .slice(0, 3)
+            .map((h) => `${h.rel_path}:${h.start_line} (${h.fqn})`);
+          missingItems.push(
+            nearby.length > 0
+              ? `symbol:${sym} (not found; bare "${barePart}" in: ${nearby.join(', ')})`
+              : `symbol:${sym} (not found)`,
+          );
+        } else {
+          missingItems.push(`symbol:${sym} (not found)`);
+        }
+        continue;
+      }
+
+      const ranked = hits
+        .map((h) => ({ h, score: scoreSymbolMatch(h, sym, relSubdir) }))
+        .sort((a, b) => b.score - a.score || a.h.rel_path.localeCompare(b.h.rel_path) || a.h.start_line - b.h.start_line);
+      const best = ranked[0]!.h;
+      const uniqueOthers = ranked
+        .slice(1)
+        .filter((x) => `${x.h.rel_path}:${x.h.start_line}` !== `${best.rel_path}:${best.start_line}`);
+      if (uniqueOthers.length > 0) {
+        const preview = ranked
+          .slice(0, 4)
+          .map((x) => `${x.h.rel_path}:${x.h.start_line} (${x.h.kind})`)
+          .join(', ');
+        ambiguities.push(`"${sym}" matched ${ranked.length}: ${preview}${ranked.length > 4 ? ', ...' : ''} — pass path#symbol to select`);
+      }
+      const ok = allowPath(best.rel_path);
+      if (ok) resolvedRanges.push({ ...ok, ranges: [[Number(best.start_line), Number(best.end_line)]] });
     }
   }
 
@@ -226,12 +334,14 @@ export async function runReadSlicesTool(
   const notices: string[] = [];
   if (blockedSecrets.length > 0) notices.push(`[blocked secret env file(s): ${blockedSecrets.join(', ')}]`);
   if (deduped.length > 0) notices.push(`[unchanged since earlier read: ${deduped.join(', ')}; pass force: true to re-emit]`);
-  if (skipped.length > 0) notices.push(`[skipped ${skipped.length} item(s): ${skipped.join(', ')}; pass includeGenerated: true to read]`);
+  if (ambiguities.length > 0) notices.push(`[ambiguity: ${ambiguities.join(' | ')}]`);
+  if (generatedSkipped.length > 0) notices.push(`[skipped ${generatedSkipped.length} generated/ignored file(s): ${generatedSkipped.join(', ')}; pass includeGenerated: true to read]`);
+  if (missingItems.length > 0) notices.push(`[not found: ${missingItems.join(', ')}]`);
 
   if (sections.length === 0) {
     return {
       text: notices.join('\n') || 'No slices requested.',
-      isError: blockedSecrets.length > 0 && skipped.length === 0 && deduped.length === 0,
+      isError: blockedSecrets.length > 0 && generatedSkipped.length === 0 && missingItems.length === 0 && deduped.length === 0,
     };
   }
 
@@ -240,5 +350,13 @@ export async function runReadSlicesTool(
       ? Math.min(Math.trunc(input.maxChars), TOOL_HARD_MAX_BYTES)
       : TOOL_HARD_MAX_BYTES;
   const combined = notices.length > 0 ? `${sections.join('\n\n')}\n${notices.join('\n')}` : sections.join('\n\n');
-  return { text: enforceByteBudget(combined, cap), isError: false };
+  if (Buffer.byteLength(combined, 'utf8') > cap) {
+    const approxHead = enforceByteBudget(combined, Math.max(256, cap - 72), '');
+    const resumeAt = findTruncateResumePointer(approxHead);
+    const notice = resumeAt
+      ? `\n... [truncated <= ${cap} B; continue at ${resumeAt}]`
+      : `\n... [truncated to <= ${cap} B]`;
+    return { text: enforceByteBudget(combined, cap, notice), isError: false };
+  }
+  return { text: combined, isError: false };
 }

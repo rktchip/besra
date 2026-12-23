@@ -217,6 +217,14 @@ export async function runArchMapTool(
 
   // Batch mode: 1-4 views in 1 turn sharing the 4.5 KB hard cap with a single sync.
   if (Array.isArray(input.queries) && input.queries.length > 0) {
+    const hasTopTarget = typeof input.target === 'string' && input.target.trim().length > 0;
+    const hasTopPaths = Array.isArray(input.paths) && input.paths.length > 0;
+    if (hasTopTarget || hasTopPaths || input.mode !== undefined) {
+      return {
+        text: 'Conflicting arch_map params: pass either top-level mode/target/paths OR queries[], not both. Example: {"queries":[{"mode":"file","target":"src/app.ts"},{"mode":"impact","target":"src/app.ts"}]}',
+        isError: true,
+      };
+    }
     const totalCap = Math.min(
       typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 512
         ? Math.trunc(input.maxBytes)

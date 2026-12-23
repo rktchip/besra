@@ -95,7 +95,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   const defs: McpToolDefinition[] = [
     {
       name: 'arch_map',
-      description: 'Overview () / auto card (target) / multi-file skeletons (file + paths[]) / impact / docs. <=6KB.',
+      description: '() overview / (target) auto / file+paths[] skeletons / impact / docs (file|topic). Ex: {"queries":[{"mode":"file","target":"a.ts"}]}. <=6KB.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -109,7 +109,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'batch_search',
-      description: '1-20 text/regex/glob/git queries (<=8.8KB).',
+      description: '1-20 text|regex|glob|git|symbol|related queries (<=8.8KB, live-synced). Item: {type,pattern,path?,glob?,outputMode?,contextLines?,enclosing?,maxMatches?}.',
       inputSchema: {
         type: 'object',
         required: ['queries'],
@@ -122,7 +122,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'read_slices',
-      description: 'Symbol/range reads (<=8.8KB, deduped).',
+      description: 'Read lineRanges ("a.ts:1-40"), symbols (["Cls::fn"]), outlines, slices ([{path,ranges}]). <=8.8KB.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -130,6 +130,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
           symbols: { type: 'array', items: { type: 'string' } },
           lineRanges: { type: 'array', items: { type: 'string' } },
           slices: { type: 'array', items: { type: 'object' } },
+          outlines: { type: 'array', items: { type: 'string' } },
           force: { type: 'boolean' },
         },
       },
@@ -139,7 +140,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   if (!opts?.readOnly) {
     defs.push({
       name: 'apply_edits',
-      description: 'Atomic multi-edit + undo + delta.',
+      description: 'Atomic edit + delta + `besra undo <id>`. Hunk: {target} or {startLine,endLine,firstLine,lastLine?,replacement}, or {path,create}. Opts: dryRun, verify.',
       inputSchema: {
         type: 'object',
         required: ['edits'],
@@ -155,7 +156,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
 
   defs.push({
     name: 'run_checks',
-    description: '1-12 checks + arch_check (45s, condensed).',
+    description: '1-12 cmds [{name,command}] + affectedTests + archCheck {scope:"changed"|"all"} (45s, condensed; raw:true).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -237,7 +238,7 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
     try {
       const nowMtime = fs.statSync(serverEntryPath).mtimeMs;
       if (nowMtime > bootMtimeMs + 500) {
-        return '\n\n[besra notice: dist rebuilt after MCP startup — reconnect Besra MCP or restart IDE to load updated tools/schemas]';
+        return '[WARNING: dist_stale — Besra rebuilt after MCP startup; reconnect Besra MCP or restart IDE]\n\n';
       }
     } catch {
       // ignore stat errors
@@ -269,7 +270,7 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
         )
       : await runArchMapTool(input, { defaultCwd, env: opts.env, fastKernel: opts.fastKernel });
     const notice = staleBuildNotice();
-    return notice ? { ...res, text: `${res.text}${notice}` } : res;
+    return notice ? { ...res, text: `${notice}${res.text}` } : res;
   });
 
   server.registerTool(findDef('batch_search'), async (args) => {

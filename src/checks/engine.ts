@@ -177,6 +177,7 @@ export async function runArchCheck(
     }
   }
 
+  const scopeDesc = scope === 'changed' ? 'working-tree' : 'full-repo';
   if (findings.length === 0) {
     return {
       ok: true,
@@ -184,7 +185,7 @@ export async function runArchCheck(
       activeProviders: providerIds,
       findings,
       deltaLine,
-      formatted: `[arch_check scope=${scope} providers=${providerIds.join(',') || 'none'}] 0 findings — clean.`,
+      formatted: `[arch_check scope=${scope} (${scopeDesc}) providers=${providerIds.join(',') || 'none'}] 0 findings — clean.`,
     };
   }
 
@@ -202,6 +203,6 @@ export async function runArchCheck(
     activeProviders: providerIds,
     findings,
     deltaLine,
-    formatted: `[arch_check scope=${scope} providers=${providerIds.join(',') || 'none'}] ${findings.length} finding(s):\n${lines.join('\n')}`,
+    formatted: `[arch_check scope=${scope} (${scopeDesc}) providers=${providerIds.join(',') || 'none'}] ${findings.length} finding(s):\n${lines.join('\n')}`,
   };
 }

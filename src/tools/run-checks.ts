@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runChecks, type CheckCommandSpec, type RunChecksInput } from '../adapters/agy-fast.js';
@@ -46,12 +47,35 @@ function detectJsTestRunner(repoRoot: string, testScript: string | undefined): '
   return 'node';
 }
 
+function detectLastCommitChangedFiles(repoRoot: string): string[] {
+  if (!fs.existsSync(path.join(repoRoot, '.git'))) return [];
+  try {
+    const raw = execFileSync('git', ['-C', repoRoot, 'diff', '--name-only', 'HEAD~1', 'HEAD'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return raw
+      .split(/\r?\n/)
+      .map((s) => s.trim().replaceAll('\\', '/'))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 function buildAffectedTestCommands(
   repoRoot: string,
   env?: NodeJS.ProcessEnv,
-): CheckCommandSpec[] {
-  const dirty = detectGitChangedFiles(repoRoot);
-  if (dirty.length === 0) return [];
+): { commands: CheckCommandSpec[]; basis: string } {
+  let dirty = detectGitChangedFiles(repoRoot);
+  let basis = 'working-tree';
+  if (dirty.length === 0) {
+    dirty = detectLastCommitChangedFiles(repoRoot);
+    basis = 'HEAD~1..HEAD';
+  }
+  if (dirty.length === 0) return { commands: [], basis: 'none' };
   const store = openRepoStore(repoRoot, { env });
   const rows = store.db
     .prepare(`SELECT id, rel_path FROM files WHERE rel_path IN (${dirty.map(() => '?').join(',')})`)
@@ -92,7 +116,7 @@ function buildAffectedTestCommands(
   if (cmds.length === 0 && manifest.scripts.test) {
     cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
   }
-  return cmds;
+  return { commands: cmds, basis };
 }
 
 export async function runBasicArchCheck(
@@ -121,9 +145,12 @@ export async function runChecksTool(
   let effectiveCommands: BesraCheckCommandSpec[] = Array.isArray(input.commands) ? [...input.commands] : [];
   if (effectiveCommands.length === 0 && input.affectedTests) {
     await ensureRepoSynced(cwd, { env: opts?.env, fastKernel: opts?.fastKernel });
-    effectiveCommands = buildAffectedTestCommands(cwd, opts?.env);
+    const built = buildAffectedTestCommands(cwd, opts?.env);
+    effectiveCommands = built.commands;
     if (effectiveCommands.length === 0) {
-      parts.push('[affectedTests] no linked tests detected for current changed files.');
+      parts.push(`[affectedTests basis=${built.basis}] no linked tests detected; pass commands:[...].`);
+    } else {
+      parts.push(`[affectedTests basis=${built.basis}] running: ${effectiveCommands.map((c) => c.command).join('; ')}`);
     }
   }
 
@@ -146,13 +173,14 @@ export async function runChecksTool(
       maxChars: input.maxChars,
       failFast: input.failFast,
     });
-    const isTimeout = /\[TIMEOUT\b|timed out/i.test(res.text);
+    const cleanText = res.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, '');
+    const isTimeout = /\[TIMEOUT\b|timed out/i.test(cleanText);
     const hasFailure =
       res.isError ||
       isTimeout ||
-      /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(res.text);
+      /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(cleanText);
     if (hasFailure && !anyRaw) {
-      const condensed = condenseCheckOutput(res.text);
+      const condensed = condenseCheckOutput(cleanText);
       const timeoutNote = isTimeout
         ? `\n[soft timeout ${effectiveTimeout}s reached — partial condensed output; narrow command or pass timeoutSec]`
         : '';
@@ -162,7 +190,7 @@ export async function runChecksTool(
           : `${condensed.text}${timeoutNote}`;
       parts.push(header);
     } else {
-      parts.push(res.text);
+      parts.push(cleanText);
     }
     if (hasFailure) isError = true;
   }

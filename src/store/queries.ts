@@ -55,7 +55,7 @@ export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: numb
     .prepare(
       `SELECT f.rel_path, s.start_line, s.name, s.signature
        FROM symbols s JOIN files f ON f.id = s.file_id
-       WHERE s.kind = 'route'
+       WHERE s.kind = 'route' AND f.layer != 'test'
        ORDER BY f.rel_path, s.start_line LIMIT 16`,
     )
     .all() as Array<{ rel_path: string; start_line: number; name: string; signature: string }>;
@@ -94,6 +94,7 @@ export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: numb
 
   const layerMap = new Map<string, { files: number; loc: number }>();
   const langMap = new Map<string, number>();
+  const parseErrByLang = new Map<string, number>();
   let parseErrors = 0;
   for (const f of files) {
     const l = layerMap.get(f.layer) ?? { files: 0, loc: 0 };
@@ -101,7 +102,10 @@ export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: numb
     l.loc += Number(f.loc);
     layerMap.set(f.layer, l);
     langMap.set(f.lang, (langMap.get(f.lang) ?? 0) + 1);
-    if (f.parse_error) parseErrors++;
+    if (f.parse_error) {
+      parseErrors++;
+      parseErrByLang.set(f.lang, (parseErrByLang.get(f.lang) ?? 0) + 1);
+    }
   }
 
   const relList = files.map((f) => f.rel_path);
@@ -125,7 +129,11 @@ export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: numb
     signalParts.push(`docs: ${counts.doc_cnt}`);
   }
   signalParts.push(`loop_io: ${counts.loop_io_cnt}`);
-  signalParts.push(`parse_err: ${parseErrors}`);
+  const errDetail =
+    parseErrors > 0
+      ? ` (${[...parseErrByLang.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([l, n]) => `${l}=${n}`).join(', ')})`
+      : '';
+  signalParts.push(`parse_err: ${parseErrors}${errDetail}`);
 
   const manifestLines = formatRuntimeManifestLines(extractRuntimeManifest(repoRoot));
 
@@ -1446,9 +1454,14 @@ export function queryLinkedTests(
   }
 
   const stems = new Set<string>();
+  const sourceAreas = new Set<string>();
+  const areaRe = /(?:^|\/)(?:models|features|modules|packages|apps|services|domains)\/([^/]+)\//i;
   for (const fp of filePaths) {
-    const base = fp.split('/').pop()?.replace(/\.[^.]+$/, '').toLowerCase() ?? '';
+    const clean = fp.replaceAll('\\', '/');
+    const base = clean.split('/').pop()?.replace(/\.[^.]+$/, '').toLowerCase() ?? '';
     if (base.length >= 3) stems.add(base);
+    const am = areaRe.exec(clean);
+    if (am?.[1]) sourceAreas.add(am[1].toLowerCase());
   }
   for (const n of symbolNames) {
     if (n.length >= 4) stems.add(n.toLowerCase());
@@ -1459,9 +1472,18 @@ export function queryLinkedTests(
 
   for (const tf of testFiles) {
     if (matched.has(tf.rel_path)) continue;
-    const base = tf.rel_path.split('/').pop()?.toLowerCase() ?? '';
+    const cleanTest = tf.rel_path.replaceAll('\\', '/');
+    const tam = areaRe.exec(cleanTest);
+    // Do not link `src/models/mistral5/pack.cpp` to `tests/models/museglimmer/mx8_pack_test.cpp` via shared `pack` stem.
+    if (sourceAreas.size > 0 && tam?.[1] && !sourceAreas.has(tam[1].toLowerCase())) {
+      continue;
+    }
+    const testBase = cleanTest.split('/').pop()?.replace(/\.(?:test|spec)\.[^.]+$|\.py$|\.go$|\.cpp$|\.cc$|\.ts$|\.js$|\.php$|\.kt$/i, '').toLowerCase() ?? '';
+    const testStem = testBase.replace(/^test_+|_+test$|_+spec$|test$/i, '');
     for (const stem of stems) {
-      if (base.includes(stem)) {
+      const exactMatch = testBase === stem || testStem === stem || testBase === `test_${stem}` || testBase === `${stem}_test`;
+      const areaScopedMatch = sourceAreas.size > 0 && [...sourceAreas].some((a) => cleanTest.toLowerCase().includes(`/${a}/`)) && testBase.includes(stem);
+      if (exactMatch || areaScopedMatch) {
         matched.set(tf.rel_path, { relPath: tf.rel_path, lang: tf.lang });
         break;
       }
@@ -1473,6 +1495,49 @@ export function queryLinkedTests(
 
 export function queryDocs(store: BesraStore, target: string, maxBytes: number): string {
   const q = target.trim();
+  const qNorm = q.replaceAll('\\', '/').replace(/^\.\//, '');
+  // If target names an indexed markdown file (e.g. `docs/models/mistral5.md`), show that file's section outline
+  // rather than a repo-wide FTS aggregate.
+  if (qNorm && (qNorm.includes('/') || /\.md$/i.test(qNorm))) {
+    const docFile = store.db
+      .prepare(
+        `SELECT id, rel_path FROM files
+         WHERE lang = 'markdown' AND (lower(rel_path) = lower(?) OR lower(rel_path) LIKE lower(?))
+         ORDER BY (lower(rel_path) = lower(?)) DESC, length(rel_path) ASC LIMIT 1`,
+      )
+      .get(qNorm, `%/${qNorm}`, qNorm) as { id: number; rel_path: string } | undefined;
+    if (docFile) {
+      const fileSecs = store.db
+        .prepare(
+          `SELECT heading, level, start_line, end_line, summary, status, is_decision
+           FROM doc_sections WHERE file_id = ? ORDER BY start_line ASC LIMIT 60`,
+        )
+        .all(Number(docFile.id)) as Array<{
+        heading: string;
+        level: number;
+        start_line: number;
+        end_line: number;
+        summary: string;
+        status: string;
+        is_decision: number;
+      }>;
+      if (fileSecs.length > 0) {
+        const secLines = fileSecs.map((s) => {
+          const indent = '  '.repeat(Math.max(0, Number(s.level) - 1));
+          const tag = s.status !== 'accepted' ? ` [${s.status}]` : '';
+          const exp = expandContainerDocSummary(store, docFile.rel_path, s.start_line, s.end_line, s.heading, s.summary, 5);
+          const endLine = exp ? exp.endLine : s.end_line;
+          const summary = exp ? exp.desc : s.summary;
+          return `${indent}- [H${s.level}]${tag} ${s.heading} [${s.start_line}-${endLine}]${summary && summary !== s.heading ? ` — ${summary}` : ''}`;
+        });
+        return packCardSections(
+          `# Besra Doc: ${docFile.rel_path} (${fileSecs.length} sections)`,
+          [{ heading: 'Sections', priority: 1, minLines: Math.min(fileSecs.length, 16), lines: secLines }],
+          maxBytes,
+        );
+      }
+    }
+  }
   let rows: Array<{
     rel_path: string;
     heading: string;
@@ -1895,7 +1960,7 @@ export function queryFileSkeleton(
     .prepare(
       `SELECT kind, name, signature, start_line, end_line
        FROM symbols WHERE file_id = ?
-       ORDER BY start_line LIMIT 60`,
+       ORDER BY start_line LIMIT 80`,
     )
     .all(Number(matched.id)) as Array<{
     kind: string;
@@ -1934,7 +1999,7 @@ export function queryFileSkeleton(
       priority: 1,
       minLines: loopIos.length > 0 || matched.parse_error ? 1 : 0,
       lines: [
-        ...(matched.parse_error ? [`- [parse_error] ${matched.parse_error}`] : []),
+        ...(matched.parse_error ? [`- [incomplete_parse] ${matched.parse_error}; symbol list may omit definitions`] : []),
         ...loopIos.map((l) => `- [loop_io:${l.io_kind}] L${l.line}: ${l.snippet}`),
       ],
     },
@@ -1978,25 +2043,27 @@ export function queryAuto(
   const lower = q.toLowerCase().replaceAll('\\', '/').replace(/^\.\//, '');
   const fRow = store.db
     .prepare(
-      `SELECT id, rel_path, lang, loc, layer FROM files
+      `SELECT id, rel_path, lang, loc, layer, parse_error FROM files
        WHERE lower(rel_path) = ? OR lower(rel_path) LIKE ?
        ORDER BY (lower(rel_path) = ?) DESC LIMIT 1`,
     )
     .get(lower, `%/${lower}`, lower) as
-    | { id: number; rel_path: string; lang: string; loc: number; layer: string }
+    | { id: number; rel_path: string; lang: string; loc: number; layer: string; parse_error: string | null }
     | undefined;
 
   if (fRow) {
     const syms = store
-      .stmt('SELECT kind, name, start_line, end_line, signature FROM symbols WHERE file_id = ? ORDER BY start_line LIMIT 12')
+      .stmt('SELECT kind, name, start_line, end_line, signature FROM symbols WHERE file_id = ? ORDER BY start_line LIMIT 60')
       .all(Number(fRow.id)) as Array<{ kind: string; name: string; start_line: number; end_line: number; signature: string }>;
     const callers = queryDirectCallers(store, Number(fRow.id));
     const maxFilesDefault = 5;
-  const whyDocs = queryWhyDocs(store, [Number(fRow.id)], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], maxFilesDefault, 110);
+    const whyDocs = queryWhyDocs(store, [Number(fRow.id)], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], maxFilesDefault, 110);
     const linkedTests = queryLinkedTests(store, [Number(fRow.id)], [fRow.rel_path], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 3);
+    const warnings = fRow.parse_error ? [`- [incomplete_parse] ${fRow.parse_error}; symbol list may omit definitions`] : [];
     return packCardSections(
       `# Besra Auto: ${fRow.rel_path} (${fRow.lang}, ${fRow.loc}L, ${fRow.layer})`,
       [
+        { heading: 'Warnings', priority: 1, minLines: warnings.length, lines: warnings },
         { heading: 'Symbols', priority: 1, minLines: Math.min(syms.length, 6), lines: syms.map((s) => `- [${s.kind}] ${s.name} [${s.start_line}-${s.end_line}] :: ${s.signature.slice(0, 72)}`) },
         { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
         { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
@@ -2241,7 +2308,7 @@ export function queryImpact(
     .slice(0, 10);
   const riskLines = allIds
     .map((id) => fileInfo.get(id))
-    .filter((x): x is NonNullable<typeof x> => Boolean(x && (x.bridge > 0 || x.degree >= 3)))
+    .filter((x): x is NonNullable<typeof x> => Boolean(x && x.degree >= 5))
     .sort((a, b) => b.bridge - a.bridge || b.degree - a.degree)
     .slice(0, 4)
     .map((g) => `- ${g.relPath} (deg=${g.degree}, bridge=${g.bridge})`);

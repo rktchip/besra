@@ -55,6 +55,7 @@ export function runDefaultChecks(
     .all() as Array<{ rel_path: string; parse_error: string }>;
   for (const row of parseErrs) {
     if (!inScope(row.rel_path)) continue;
+    if (row.parse_error.startsWith('partial:')) continue;
     findings.push({
       rule: 'parse_error',
       severity: 'error',
@@ -569,22 +570,32 @@ export function runDefaultChecks(
       .prepare('SELECT f.rel_path, s.name, s.fqn FROM symbols s JOIN files f ON f.id = s.file_id')
       .all() as Array<{ rel_path: string; name: string; fqn: string }>;
     const symNames = new Set<string>();
+    const changedSymNames = new Set<string>();
     const symsByFile = new Map<string, Set<string>>();
     for (const s of allSyms) {
       symNames.add(s.name.toLowerCase());
       symNames.add(s.fqn.toLowerCase());
+      if (inScope(s.rel_path)) {
+        changedSymNames.add(s.name.toLowerCase());
+        changedSymNames.add(s.fqn.toLowerCase());
+      }
       const bucket = symsByFile.get(s.rel_path) ?? new Set<string>();
       bucket.add(s.name.toLowerCase());
       bucket.add(s.fqn.toLowerCase());
       symsByFile.set(s.rel_path, bucket);
     }
     const entityNames = new Set<string>();
+    const changedEntityNames = new Set<string>();
     const allEntNames = store.db
-      .prepare('SELECT DISTINCT name, norm_name FROM entities')
-      .all() as Array<{ name: string; norm_name: string }>;
+      .prepare('SELECT DISTINCT e.name, e.norm_name, f.rel_path FROM entities e JOIN files f ON f.id = e.file_id')
+      .all() as Array<{ name: string; norm_name: string; rel_path: string }>;
     for (const e of allEntNames) {
       entityNames.add(e.name.toLowerCase());
       entityNames.add(e.norm_name.toLowerCase());
+      if (inScope(e.rel_path)) {
+        changedEntityNames.add(e.name.toLowerCase());
+        changedEntityNames.add(e.norm_name.toLowerCase());
+      }
     }
     const docSecs = store.db
       .prepare(
@@ -618,10 +629,18 @@ export function runDefaultChecks(
         continue;
       }
 
+      const lowerTarget = pathPart.toLowerCase();
+      const targetStem = normalizeEntityName(pathPart);
       const relevant =
         inScope(de.from_path) ||
         inScope(pathPart) ||
-        (changedFiles !== null && !isCodeToDoc && !pathPart.includes('/') && !pathPart.includes('.'));
+        (changedFiles !== null &&
+          !isCodeToDoc &&
+          !pathPart.includes('/') &&
+          !pathPart.includes('.') &&
+          (changedSymNames.has(lowerTarget) ||
+            changedEntityNames.has(lowerTarget) ||
+            changedEntityNames.has(targetStem)));
       if (!relevant) continue;
 
       if (isCodeToDoc) {
