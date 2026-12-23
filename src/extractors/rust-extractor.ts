@@ -97,32 +97,37 @@ export function resolveRustUsePath(repoRoot: string, absFile: string, useText: s
 }
 
 function collectRustLoopIo(
-  node: SyntaxNode,
+  rootNode: SyntaxNode,
   symbolFqn: string | undefined,
-  inLoop: boolean,
+  initialInLoop: boolean,
   out: ExtractedLoopIo[],
   seenLines: Set<number>,
 ): void {
-  const isLoop =
-    node.type === 'for_expression' ||
-    node.type === 'while_expression' ||
-    node.type === 'loop_expression';
-  if (inLoop && (node.type === 'call_expression' || node.type === 'macro_invocation')) {
-    const text = node.text;
-    const line = node.startPosition.row + 1;
-    if (!seenLines.has(line) && RS_IO_RE.test(text)) {
-      seenLines.add(line);
-      out.push({
-        symbolFqn,
-        line,
-        ioKind: /reqwest|\.get\(|\.post\(|\.send\(/.test(text) ? 'http' : 'db_query',
-        snippet: text.replace(/\s+/g, ' ').slice(0, 120),
-      });
+  const stack: Array<{ node: SyntaxNode; inLoop: boolean }> = [{ node: rootNode, inLoop: initialInLoop }];
+  while (stack.length > 0) {
+    const { node, inLoop } = stack.pop()!;
+    const isLoop =
+      node.type === 'for_expression' ||
+      node.type === 'while_expression' ||
+      node.type === 'loop_expression';
+    if (inLoop && (node.type === 'call_expression' || node.type === 'macro_invocation')) {
+      const text = node.text;
+      const line = node.startPosition.row + 1;
+      if (!seenLines.has(line) && RS_IO_RE.test(text)) {
+        seenLines.add(line);
+        out.push({
+          symbolFqn,
+          line,
+          ioKind: /reqwest|\.get\(|\.post\(|\.send\(/.test(text) ? 'http' : 'db_query',
+          snippet: text.replace(/\s+/g, ' ').slice(0, 120),
+        });
+      }
     }
-  }
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const ch = node.namedChild(i);
-    if (ch) collectRustLoopIo(ch, symbolFqn, inLoop || isLoop, out, seenLines);
+    const nextInLoop = inLoop || isLoop;
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
+      const ch = node.namedChild(i);
+      if (ch) stack.push({ node: ch, inLoop: nextInLoop });
+    }
   }
 }
 
@@ -197,7 +202,9 @@ export async function extractRustFile(
       }
     };
 
-    const walk = (node: SyntaxNode, implType?: string): void => {
+    const stack: Array<{ node: SyntaxNode; implType?: string }> = [{ node: root }];
+    while (stack.length > 0) {
+      const { node, implType } = stack.pop()!;
       if (node.type === 'mod_item') {
         const nameNode = node.childForFieldName('name');
         const bodyNode = node.childForFieldName('body');
@@ -214,7 +221,7 @@ export async function extractRustFile(
               line: node.startPosition.row + 1,
             });
           }
-          return;
+          continue;
         }
       }
 
@@ -228,7 +235,7 @@ export async function extractRustFile(
             line: node.startPosition.row + 1,
           });
         }
-        return;
+        continue;
       }
 
       if (node.type === 'struct_item' || node.type === 'enum_item' || node.type === 'trait_item') {
@@ -279,7 +286,7 @@ export async function extractRustFile(
             }
           }
         }
-        return;
+        continue;
       }
 
       if (node.type === 'impl_item') {
@@ -292,23 +299,21 @@ export async function extractRustFile(
             if (ch?.type === 'function_item') handleFn(ch, owner, false);
           }
         }
-        return;
+        continue;
       }
 
       if (node.type === 'function_item') {
         const prev = node.previousNamedSibling;
         const isRoute = prev?.type === 'attribute_item' && RS_ROUTE_ATTR_RE.test(prev.text);
         handleFn(node, implType, isRoute);
-        return;
+        continue;
       }
 
-      for (let i = 0; i < node.namedChildCount; i++) {
+      for (let i = node.namedChildCount - 1; i >= 0; i--) {
         const ch = node.namedChild(i);
-        if (ch) walk(ch, implType);
+        if (ch) stack.push({ node: ch, implType });
       }
-    };
-
-    walk(root);
+    }
   } finally {
     parsed.dispose();
   }

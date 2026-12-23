@@ -164,29 +164,34 @@ function classifyIoKind(text: string): ExtractedLoopIo['ioKind'] {
 }
 
 function collectLoopIo(
-  node: SyntaxNode,
+  rootNode: SyntaxNode,
   symbolFqn: string | undefined,
-  inLoop: boolean,
+  initialInLoop: boolean,
   out: ExtractedLoopIo[],
   seenLines: Set<number>,
 ): void {
-  const isLoop = node.type === 'for_statement' || node.type === 'while_statement';
-  if (inLoop && node.type === 'call') {
-    const text = node.text;
-    const line = node.startPosition.row + 1;
-    if (!seenLines.has(line) && PY_IO_RE.test(text)) {
-      seenLines.add(line);
-      out.push({
-        symbolFqn,
-        line,
-        ioKind: classifyIoKind(text),
-        snippet: text.replace(/\s+/g, ' ').slice(0, 120),
-      });
+  const stack: Array<{ node: SyntaxNode; inLoop: boolean }> = [{ node: rootNode, inLoop: initialInLoop }];
+  while (stack.length > 0) {
+    const { node, inLoop } = stack.pop()!;
+    const isLoop = node.type === 'for_statement' || node.type === 'while_statement';
+    if (inLoop && node.type === 'call') {
+      const text = node.text;
+      const line = node.startPosition.row + 1;
+      if (!seenLines.has(line) && PY_IO_RE.test(text)) {
+        seenLines.add(line);
+        out.push({
+          symbolFqn,
+          line,
+          ioKind: classifyIoKind(text),
+          snippet: text.replace(/\s+/g, ' ').slice(0, 120),
+        });
+      }
     }
-  }
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
-    if (child) collectLoopIo(child, symbolFqn, inLoop || isLoop, out, seenLines);
+    const nextInLoop = inLoop || isLoop;
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
+      const child = node.namedChild(i);
+      if (child) stack.push({ node: child, inLoop: nextInLoop });
+    }
   }
 }
 
@@ -281,105 +286,109 @@ export async function extractPythonFile(
     };
   };
 
-  const collectPyCallSites = (node: SyntaxNode, ownerClass?: string): void => {
-    let nextClass = ownerClass;
-    if (node.type === 'class_definition') {
-      nextClass = node.childForFieldName('name')?.text ?? ownerClass;
-    }
-    if (node.type === 'call') {
-      const fnNode = node.childForFieldName('function');
-      const argsNode = node.childForFieldName('arguments');
-      let target: { file: string; name: string } | null = null;
-      if (fnNode?.type === 'identifier') {
-        target = importedFns.get(fnNode.text) ?? null;
-      } else if (fnNode?.type === 'attribute') {
-        const obj = fnNode.childForFieldName('object');
-        const attr = fnNode.childForFieldName('attribute');
-        if (obj?.type === 'identifier' && attr?.type === 'identifier') {
-          if (obj.text === 'self' && nextClass) {
-            target = { file: relPath, name: `${relPath}#${nextClass}.${attr.text}` };
-          } else {
-            const modFile = importedMods.get(obj.text);
-            if (modFile) target = { file: modFile, name: attr.text };
-          }
-        }
+  const collectPyCallSites = (rootNode: SyntaxNode): void => {
+    const stack: Array<{ node: SyntaxNode; ownerClass?: string }> = [{ node: rootNode }];
+    while (stack.length > 0) {
+      const { node, ownerClass } = stack.pop()!;
+      let nextClass = ownerClass;
+      if (node.type === 'class_definition') {
+        nextClass = node.childForFieldName('name')?.text ?? ownerClass;
       }
-      // Dynamic importlib.import_module("pkg.mod") detection
-      if (fnNode?.type === 'attribute' && argsNode) {
-        const obj = fnNode.childForFieldName('object');
-        const attr = fnNode.childForFieldName('attribute');
-        if (obj?.text === 'importlib' && attr?.text === 'import_module') {
-          const first = argsNode.namedChild(0);
-          const spec = first?.text.replace(/^["']|["']$/g, '') ?? '';
-          if (spec && !spec.includes('$')) {
-            const dynTarget = resolvePythonImport(repoRoot, absFile, spec, 0);
-            if (dynTarget) {
-              edges.push({ toFqPath: dynTarget, toFqn: spec, kind: 'imports', confidence: 'inferred', line: node.startPosition.row + 1 });
+      if (node.type === 'call') {
+        const fnNode = node.childForFieldName('function');
+        const argsNode = node.childForFieldName('arguments');
+        let target: { file: string; name: string } | null = null;
+        if (fnNode?.type === 'identifier') {
+          target = importedFns.get(fnNode.text) ?? null;
+        } else if (fnNode?.type === 'attribute') {
+          const obj = fnNode.childForFieldName('object');
+          const attr = fnNode.childForFieldName('attribute');
+          if (obj?.type === 'identifier' && attr?.type === 'identifier') {
+            if (obj.text === 'self' && nextClass) {
+              target = { file: relPath, name: `${relPath}#${nextClass}.${attr.text}` };
+            } else {
+              const modFile = importedMods.get(obj.text);
+              if (modFile) target = { file: modFile, name: attr.text };
             }
           }
         }
-      }
-      if (target && argsNode) {
-        let positionalCount = 0;
-        const keywordNames: string[] = [];
-        let hasStarArgs = false;
-        let hasDoubleStar = false;
-        for (let i = 0; i < argsNode.namedChildCount; i++) {
-          const arg = argsNode.namedChild(i);
-          if (!arg) continue;
-          if (arg.type === 'keyword_argument') {
-            const kn = arg.childForFieldName('name');
-            if (kn) keywordNames.push(kn.text);
-          } else if (arg.type === 'list_splat') {
-            hasStarArgs = true;
-          } else if (arg.type === 'dictionary_splat') {
-            hasDoubleStar = true;
-          } else {
-            positionalCount++;
+        // Dynamic importlib.import_module("pkg.mod") detection
+        if (fnNode?.type === 'attribute' && argsNode) {
+          const obj = fnNode.childForFieldName('object');
+          const attr = fnNode.childForFieldName('attribute');
+          if (obj?.text === 'importlib' && attr?.text === 'import_module') {
+            const first = argsNode.namedChild(0);
+            const spec = first?.text.replace(/^["']|["']$/g, '') ?? '';
+            if (spec && !spec.includes('$')) {
+              const dynTarget = resolvePythonImport(repoRoot, absFile, spec, 0);
+              if (dynTarget) {
+                edges.push({ toFqPath: dynTarget, toFqn: spec, kind: 'imports', confidence: 'inferred', line: node.startPosition.row + 1 });
+              }
+            }
           }
         }
-        callSites.push({
-          calleeName: target.name,
-          calleeFilePath: target.file,
-          positionalCount,
-          keywordNames,
-          hasStarArgs,
-          hasDoubleStar,
-          line: node.startPosition.row + 1,
-        });
-        const ck = `${target.file}#${target.name}`;
-        if (!seenCallEdges.has(ck)) {
-          seenCallEdges.add(ck);
-          edges.push({
-            toFqPath: target.file,
-            toFqn: target.name,
-            kind: 'calls',
-            confidence: 'extracted',
+        if (target && argsNode) {
+          let positionalCount = 0;
+          const keywordNames: string[] = [];
+          let hasStarArgs = false;
+          let hasDoubleStar = false;
+          for (let i = 0; i < argsNode.namedChildCount; i++) {
+            const arg = argsNode.namedChild(i);
+            if (!arg) continue;
+            if (arg.type === 'keyword_argument') {
+              const kn = arg.childForFieldName('name');
+              if (kn) keywordNames.push(kn.text);
+            } else if (arg.type === 'list_splat') {
+              hasStarArgs = true;
+            } else if (arg.type === 'dictionary_splat') {
+              hasDoubleStar = true;
+            } else {
+              positionalCount++;
+            }
+          }
+          callSites.push({
+            calleeName: target.name,
+            calleeFilePath: target.file,
+            positionalCount,
+            keywordNames,
+            hasStarArgs,
+            hasDoubleStar,
             line: node.startPosition.row + 1,
           });
+          const ck = `${target.file}#${target.name}`;
+          if (!seenCallEdges.has(ck)) {
+            seenCallEdges.add(ck);
+            edges.push({
+              toFqPath: target.file,
+              toFqn: target.name,
+              kind: 'calls',
+              confidence: 'extracted',
+              line: node.startPosition.row + 1,
+            });
+          }
         }
       }
-    }
-    if (node.type === 'except_clause') {
-      const block = node.namedChildren.find((c) => c.type === 'block');
-      if (block && block.namedChildCount > 0) {
-        const nonTrivia = block.namedChildren.filter((c) => c.type !== 'comment');
-        const onlyPass =
-          nonTrivia.length === 1 &&
-          (nonTrivia[0]!.type === 'pass_statement' ||
-            (nonTrivia[0]!.type === 'expression_statement' && nonTrivia[0]!.text.trim() === '...'));
-        if (onlyPass && !/besra-ignore|allow-swallow/i.test(node.text)) {
-          hygieneIssues.push({
-            kind: 'swallowed_error',
-            line: node.startPosition.row + 1,
-            snippet: node.text.replace(/\s+/g, ' ').slice(0, 100),
-          });
+      if (node.type === 'except_clause') {
+        const block = node.namedChildren.find((c) => c.type === 'block');
+        if (block && block.namedChildCount > 0) {
+          const nonTrivia = block.namedChildren.filter((c) => c.type !== 'comment');
+          const onlyPass =
+            nonTrivia.length === 1 &&
+            (nonTrivia[0]!.type === 'pass_statement' ||
+              (nonTrivia[0]!.type === 'expression_statement' && nonTrivia[0]!.text.trim() === '...'));
+          if (onlyPass && !/besra-ignore|allow-swallow/i.test(node.text)) {
+            hygieneIssues.push({
+              kind: 'swallowed_error',
+              line: node.startPosition.row + 1,
+              snippet: node.text.replace(/\s+/g, ' ').slice(0, 100),
+            });
+          }
         }
       }
-    }
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const ch = node.namedChild(i);
-      if (ch) collectPyCallSites(ch, nextClass);
+      for (let i = node.namedChildCount - 1; i >= 0; i--) {
+        const ch = node.namedChild(i);
+        if (ch) stack.push({ node: ch, ownerClass: nextClass });
+      }
     }
   };
 
@@ -537,13 +546,17 @@ export async function extractPythonFile(
       }
     };
 
-    const walk = (node: SyntaxNode, inTypeChecking: boolean): void => {
+    const stack: Array<{ node: SyntaxNode; inTypeChecking: boolean }> = [
+      { node: root, inTypeChecking: false },
+    ];
+    while (stack.length > 0) {
+      const { node, inTypeChecking } = stack.pop()!;
       if (isTypeCheckingIf(node)) {
-        const body = node.childForFieldName('consequence');
-        if (body) walk(body, true);
         const alt = node.childForFieldName('alternative');
-        if (alt) walk(alt, inTypeChecking);
-        return;
+        if (alt) stack.push({ node: alt, inTypeChecking });
+        const body = node.childForFieldName('consequence');
+        if (body) stack.push({ node: body, inTypeChecking: true });
+        continue;
       }
 
       if (node.type === 'import_statement') {
@@ -565,7 +578,7 @@ export async function extractPythonFile(
             }
           }
         }
-        return;
+        continue;
       }
 
       if (node.type === 'import_from_statement') {
@@ -632,7 +645,7 @@ export async function extractPythonFile(
             }
           }
         }
-        return;
+        continue;
       }
 
       if (node.type === 'decorated_definition') {
@@ -640,22 +653,22 @@ export async function extractPythonFile(
         const inner = node.childForFieldName('definition');
         if (inner?.type === 'function_definition') {
           handleFunction(inner, decs);
-          return;
+          continue;
         }
         if (inner?.type === 'class_definition') {
           handleClass(inner, decs);
-          return;
+          continue;
         }
       }
 
       if (node.type === 'function_definition') {
         handleFunction(node, []);
-        return;
+        continue;
       }
 
       if (node.type === 'class_definition') {
         handleClass(node, []);
-        return;
+        continue;
       }
 
       if (node.type === 'expression_statement' && node.parent?.type === 'module') {
@@ -700,13 +713,11 @@ export async function extractPythonFile(
         }
       }
 
-      for (let i = 0; i < node.namedChildCount; i++) {
+      for (let i = node.namedChildCount - 1; i >= 0; i--) {
         const child = node.namedChild(i);
-        if (child) walk(child, inTypeChecking);
+        if (child) stack.push({ node: child, inTypeChecking });
       }
-    };
-
-    walk(root, false);
+    }
     collectPyCallSites(root);
   } finally {
     parsed.dispose();

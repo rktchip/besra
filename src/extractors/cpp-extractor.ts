@@ -137,67 +137,72 @@ function extractCppCalleeName(fnNode: SyntaxNode | null): string | null {
 }
 
 function collectCppBodySignals(
-  node: SyntaxNode,
+  rootNode: SyntaxNode,
   symbolFqn: string | undefined,
-  inLoop: boolean,
+  initialInLoop: boolean,
   loopIoOut: ExtractedLoopIo[],
   seenIoLines: Set<number>,
   edgesOut: ExtractedEdge[],
   seenCalls: Set<string>,
 ): void {
-  const isLoop =
-    node.type === 'for_statement' ||
-    node.type === 'for_range_loop' ||
-    node.type === 'while_statement' ||
-    node.type === 'do_statement';
-  if (node.type === 'call_expression') {
-    const text = node.text;
-    const line = node.startPosition.row + 1;
-    if (inLoop && !seenIoLines.has(line) && CPP_IO_RE.test(text)) {
-      seenIoLines.add(line);
-      loopIoOut.push({
-        symbolFqn,
-        line,
-        ioKind: /send|recv|connect|curl/i.test(text) ? 'http' : 'db_query',
-        snippet: text.replace(/\s+/g, ' ').slice(0, 120),
-      });
-    }
-    const rawCallee = extractCppCalleeName(node.childForFieldName('function'));
-    const bareCallee = rawCallee?.split('::').pop() ?? rawCallee ?? '';
-    if (rawCallee && bareCallee.length >= 2 && !CPP_SKIP_CALLEES.has(bareCallee)) {
-      const ck = `${symbolFqn ?? ''}->${rawCallee}`;
-      if (!seenCalls.has(ck)) {
-        seenCalls.add(ck);
-        edgesOut.push({
-          fromSymbolFqn: symbolFqn,
-          toFqn: rawCallee,
-          kind: 'calls',
-          confidence: 'extracted',
+  const stack: Array<{ node: SyntaxNode; inLoop: boolean }> = [{ node: rootNode, inLoop: initialInLoop }];
+  while (stack.length > 0) {
+    const { node, inLoop } = stack.pop()!;
+    const isLoop =
+      node.type === 'for_statement' ||
+      node.type === 'for_range_loop' ||
+      node.type === 'while_statement' ||
+      node.type === 'do_statement';
+    if (node.type === 'call_expression') {
+      const text = node.text;
+      const line = node.startPosition.row + 1;
+      if (inLoop && !seenIoLines.has(line) && CPP_IO_RE.test(text)) {
+        seenIoLines.add(line);
+        loopIoOut.push({
+          symbolFqn,
           line,
+          ioKind: /send|recv|connect|curl/i.test(text) ? 'http' : 'db_query',
+          snippet: text.replace(/\s+/g, ' ').slice(0, 120),
         });
       }
-    }
-  }
-  if ((node.type === 'ERROR' || node.type === 'expression_statement') && node.text.includes('<<<')) {
-    const cudaM = /\b([A-Za-z_][A-Za-z0-9_:]*)(?:<[^>]*>)?\s*<<</.exec(node.text);
-    const callee = cudaM?.[1];
-    if (callee && callee.length >= 2) {
-      const ck = `${symbolFqn ?? ''}->${callee}`;
-      if (!seenCalls.has(ck)) {
-        seenCalls.add(ck);
-        edgesOut.push({
-          fromSymbolFqn: symbolFqn,
-          toFqn: callee,
-          kind: 'calls',
-          confidence: 'extracted',
-          line: node.startPosition.row + 1,
-        });
+      const rawCallee = extractCppCalleeName(node.childForFieldName('function'));
+      const bareCallee = rawCallee?.split('::').pop() ?? rawCallee ?? '';
+      if (rawCallee && bareCallee.length >= 2 && !CPP_SKIP_CALLEES.has(bareCallee)) {
+        const ck = `${symbolFqn ?? ''}->${rawCallee}`;
+        if (!seenCalls.has(ck)) {
+          seenCalls.add(ck);
+          edgesOut.push({
+            fromSymbolFqn: symbolFqn,
+            toFqn: rawCallee,
+            kind: 'calls',
+            confidence: 'extracted',
+            line,
+          });
+        }
       }
     }
-  }
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const ch = node.namedChild(i);
-    if (ch) collectCppBodySignals(ch, symbolFqn, inLoop || isLoop, loopIoOut, seenIoLines, edgesOut, seenCalls);
+    if ((node.type === 'ERROR' || node.type === 'expression_statement') && node.text.includes('<<<')) {
+      const cudaM = /\b([A-Za-z_][A-Za-z0-9_:]*)(?:<[^>]*>)?\s*<<</.exec(node.text);
+      const callee = cudaM?.[1];
+      if (callee && callee.length >= 2) {
+        const ck = `${symbolFqn ?? ''}->${callee}`;
+        if (!seenCalls.has(ck)) {
+          seenCalls.add(ck);
+          edgesOut.push({
+            fromSymbolFqn: symbolFqn,
+            toFqn: callee,
+            kind: 'calls',
+            confidence: 'extracted',
+            line: node.startPosition.row + 1,
+          });
+        }
+      }
+    }
+    const nextInLoop = inLoop || isLoop;
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
+      const ch = node.namedChild(i);
+      if (ch) stack.push({ node: ch, inLoop: nextInLoop });
+    }
   }
 }
 
@@ -227,7 +232,11 @@ export async function extractCppFile(
         : `${grammarId.toUpperCase()} syntax error detected by tree-sitter WASM parser.`;
     }
 
-    const walk = (node: SyntaxNode, nsPrefix: string, ownerType?: string): void => {
+    const stack: Array<{ node: SyntaxNode; nsPrefix: string; ownerType?: string }> = [
+      { node: root, nsPrefix: '' },
+    ];
+    while (stack.length > 0) {
+      const { node, nsPrefix, ownerType } = stack.pop()!;
       if (node.type === 'preproc_include') {
         const pathNode = node.childForFieldName('path');
         if (pathNode?.type === 'string_literal') {
@@ -243,7 +252,7 @@ export async function extractCppFile(
             });
           }
         }
-        return;
+        continue;
       }
 
       if (node.type === 'namespace_definition') {
@@ -251,12 +260,12 @@ export async function extractCppFile(
         const bodyNode = node.childForFieldName('body');
         const nextNs = nameNode ? (nsPrefix ? `${nsPrefix}::${nameNode.text}` : nameNode.text) : nsPrefix;
         if (bodyNode) {
-          for (let i = 0; i < bodyNode.namedChildCount; i++) {
+          for (let i = bodyNode.namedChildCount - 1; i >= 0; i--) {
             const ch = bodyNode.namedChild(i);
-            if (ch) walk(ch, nextNs, ownerType);
+            if (ch) stack.push({ node: ch, nsPrefix: nextNs, ownerType });
           }
         }
-        return;
+        continue;
       }
 
       if (
@@ -282,11 +291,11 @@ export async function extractCppFile(
             isExported: true,
             loc: Math.max(1, endLine - startLine + 1),
           });
-          for (let i = 0; i < bodyNode.namedChildCount; i++) {
+          for (let i = bodyNode.namedChildCount - 1; i >= 0; i--) {
             const ch = bodyNode.namedChild(i);
-            if (ch) walk(ch, nsPrefix, nestedType);
+            if (ch) stack.push({ node: ch, nsPrefix, ownerType: nestedType });
           }
-          return;
+          continue;
         }
       }
 
@@ -339,16 +348,14 @@ export async function extractCppFile(
             collectCppBodySignals(bodyNode, fqn, false, loopIoSites, seenIoLines, edges, seenCalls);
           }
         }
-        return;
+        continue;
       }
 
-      for (let i = 0; i < node.namedChildCount; i++) {
+      for (let i = node.namedChildCount - 1; i >= 0; i--) {
         const ch = node.namedChild(i);
-        if (ch) walk(ch, nsPrefix, ownerType);
+        if (ch) stack.push({ node: ch, nsPrefix, ownerType });
       }
-    };
-
-    walk(root, '');
+    }
   } finally {
     parsed.dispose();
   }

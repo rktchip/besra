@@ -146,10 +146,12 @@ export async function extractSqlFile(
 
   try {
     const root = parsed.tree.rootNode;
-    const walk = (node: SyntaxNode): void => {
+    const stack: SyntaxNode[] = [root];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
       if (node.type === 'create_table') {
         const objRef = node.namedChildren.find((c) => c.type === 'object_reference');
-        if (!objRef) return;
+        if (!objRef) continue;
         const tableName = cleanSqlIdent(objRef.text.split('.').pop() ?? objRef.text);
         const tableNorm = normalizeEntityName(tableName);
         const startLine = node.startPosition.row + 1;
@@ -197,16 +199,14 @@ export async function extractSqlFile(
           fields,
           meta: { provider: 'sql-ddl' },
         });
-        return;
+        continue;
       }
 
-      for (let i = 0; i < node.namedChildCount; i++) {
+      for (let i = node.namedChildCount - 1; i >= 0; i--) {
         const c = node.namedChild(i);
-        if (c) walk(c);
+        if (c) stack.push(c);
       }
-    };
-
-    walk(root);
+    }
 
     const alterRe =
       /ALTER\s+TABLE\s+([A-Za-z0-9_."`]+)\s+ADD\s+(?:CONSTRAINT\s+\S+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+([A-Za-z0-9_."`]+)\s*\(([^)]+)\)/gi;

@@ -84,29 +84,34 @@ function isGoExported(name: string): boolean {
 }
 
 function collectGoLoopIo(
-  node: SyntaxNode,
+  rootNode: SyntaxNode,
   symbolFqn: string | undefined,
-  inLoop: boolean,
+  initialInLoop: boolean,
   out: ExtractedLoopIo[],
   seenLines: Set<number>,
 ): void {
-  const isLoop = node.type === 'for_statement';
-  if (inLoop && node.type === 'call_expression') {
-    const text = node.text;
-    const line = node.startPosition.row + 1;
-    if (!seenLines.has(line) && GO_IO_RE.test(text)) {
-      seenLines.add(line);
-      out.push({
-        symbolFqn,
-        line,
-        ioKind: /http\.|client\.Do/.test(text) ? 'http' : 'db_query',
-        snippet: text.replace(/\s+/g, ' ').slice(0, 120),
-      });
+  const stack: Array<{ node: SyntaxNode; inLoop: boolean }> = [{ node: rootNode, inLoop: initialInLoop }];
+  while (stack.length > 0) {
+    const { node, inLoop } = stack.pop()!;
+    const isLoop = node.type === 'for_statement';
+    if (inLoop && node.type === 'call_expression') {
+      const text = node.text;
+      const line = node.startPosition.row + 1;
+      if (!seenLines.has(line) && GO_IO_RE.test(text)) {
+        seenLines.add(line);
+        out.push({
+          symbolFqn,
+          line,
+          ioKind: /http\.|client\.Do/.test(text) ? 'http' : 'db_query',
+          snippet: text.replace(/\s+/g, ' ').slice(0, 120),
+        });
+      }
     }
-  }
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const ch = node.namedChild(i);
-    if (ch) collectGoLoopIo(ch, symbolFqn, inLoop || isLoop, out, seenLines);
+    const nextInLoop = inLoop || isLoop;
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
+      const ch = node.namedChild(i);
+      if (ch) stack.push({ node: ch, inLoop: nextInLoop });
+    }
   }
 }
 
@@ -134,11 +139,13 @@ export async function extractGoFile(
       parseError = 'Go syntax error detected by tree-sitter WASM parser.';
     }
 
-    const walk = (node: SyntaxNode): void => {
+    const stack: SyntaxNode[] = [root];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
       if (node.type === 'package_clause') {
         const id = node.namedChildren.find((c) => c.type === 'package_identifier');
         if (id) pkgName = id.text;
-        return;
+        continue;
       }
 
       if (node.type === 'import_spec') {
@@ -155,7 +162,7 @@ export async function extractGoFile(
             });
           }
         }
-        return;
+        continue;
       }
 
       if (node.type === 'type_spec') {
@@ -215,7 +222,7 @@ export async function extractGoFile(
             }
           }
         }
-        return;
+        continue;
       }
 
       if (node.type === 'function_declaration' || node.type === 'method_declaration') {
@@ -265,7 +272,9 @@ export async function extractGoFile(
           if (bodyNode) {
             collectGoLoopIo(bodyNode, fqn, false, loopIoSites, seenIoLines);
             if (!isTestFile) {
-              const routeWalk = (cur: SyntaxNode): void => {
+              const routeStack: SyntaxNode[] = [bodyNode];
+              while (routeStack.length > 0) {
+                const cur = routeStack.pop()!;
                 if (cur.type === 'call_expression' && GO_ROUTE_CALL_RE.test(cur.text)) {
                   const args = cur.childForFieldName('arguments');
                   const firstStr = args?.namedChildren.find((c) => c.type === 'interpreted_string_literal');
@@ -283,25 +292,22 @@ export async function extractGoFile(
                     });
                   }
                 }
-                for (let i = 0; i < cur.namedChildCount; i++) {
+                for (let i = cur.namedChildCount - 1; i >= 0; i--) {
                   const ch = cur.namedChild(i);
-                  if (ch) routeWalk(ch);
+                  if (ch) routeStack.push(ch);
                 }
-              };
-              routeWalk(bodyNode);
+              }
             }
           }
         }
-        return;
+        continue;
       }
 
-      for (let i = 0; i < node.namedChildCount; i++) {
+      for (let i = node.namedChildCount - 1; i >= 0; i--) {
         const ch = node.namedChild(i);
-        if (ch) walk(ch);
+        if (ch) stack.push(ch);
       }
-    };
-
-    walk(root);
+    }
   } finally {
     parsed.dispose();
   }

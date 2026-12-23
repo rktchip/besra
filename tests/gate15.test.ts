@@ -459,4 +459,33 @@ describe('Gate 15 — Besra Native Rust Kernel Release Asset & Rich C++/Signal P
     assert.match(out, /forced redo/);
     assert.match(out, /Rust kernel v/);
   });
+
+  it('handles deeply nested C++ ASTs (4000+ levels, error-recovery chains) without RangeError stack overflow', async () => {
+    const repo = mkTmp('besra-g15-deep-');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const deepExpr = Array.from({ length: 4000 }, (_, i) => `v${i % 10}`).join(' + ');
+    const deepCpp = [
+      'namespace basalt {',
+      'inline int deep_sum(int v0, int v1, int v2, int v3, int v4, int v5, int v6, int v7, int v8, int v9) {',
+      `  return ${deepExpr};`,
+      '}',
+      // Deeply nested unclosed preprocessor/braces that trigger error recovery depth in tree-sitter-cpp
+      Array.from({ length: 3000 }, () => '(((1 + ').join('') + '0' + Array.from({ length: 3000 }, () => ')').join(''),
+      '}',
+    ].join('\n');
+    const rel = 'src/deep_common.hpp';
+    fs.writeFileSync(path.join(repo, rel), deepCpp, 'utf8');
+
+    const wasmRec = await extractCppFile(repo, rel, deepCpp, { mtimeMs: 1, byteSize: deepCpp.length }, 'cpp');
+    assert.ok(wasmRec.symbols.some((s) => s.name === 'deep_sum'));
+
+    const probe = probeRustKernel(process.env);
+    if (probe.available) {
+      // Also exercise Rust kernel directly (even if parse errors defer to WASM, neither side may overflow).
+      tryExtractWithRustKernel(repo, rel, deepCpp, { mtimeMs: 1, byteSize: deepCpp.length }, 'cpp', {
+        fastKernel: true,
+        env: process.env,
+      });
+    }
+  });
 });

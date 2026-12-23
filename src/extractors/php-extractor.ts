@@ -99,41 +99,43 @@ function unquotePhp(text: string): string {
 function phpNormalizedAstTokens(body: SyntaxNode): string[] {
   const tokens: string[] = [];
   const skip = new Set(['comment', 'text']);
-  const walk = (node: SyntaxNode): void => {
-    if (skip.has(node.type)) return;
+  const stack: SyntaxNode[] = [body];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (skip.has(node.type)) continue;
     if (node.type === 'variable_name') {
       tokens.push('$VAR');
-      return;
+      continue;
     }
     if (node.type === 'name' && node.parent?.type === 'variable_name') {
-      return;
+      continue;
     }
     tokens.push(node.type);
     if (node.namedChildCount === 0 && (node.type === 'integer' || node.type === 'float' || node.type === 'string_content')) {
       tokens.push(node.text);
     }
-    for (let i = 0; i < node.namedChildCount; i++) {
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
       const child = node.namedChild(i);
-      if (child) walk(child);
+      if (child) stack.push(child);
     }
-  };
-  walk(body);
+  }
   return tokens;
 }
 
-function extractStringArrayLiterals(node: SyntaxNode): string[] {
+function extractStringArrayLiterals(rootNode: SyntaxNode): string[] {
   const out: string[] = [];
-  const walk = (n: SyntaxNode): void => {
+  const stack: SyntaxNode[] = [rootNode];
+  while (stack.length > 0) {
+    const n = stack.pop()!;
     if (n.type === 'string') {
       out.push(unquotePhp(n.text));
-      return;
+      continue;
     }
-    for (let i = 0; i < n.namedChildCount; i++) {
+    for (let i = n.namedChildCount - 1; i >= 0; i--) {
       const c = n.namedChild(i);
-      if (c) walk(c);
+      if (c) stack.push(c);
     }
-  };
-  walk(node);
+  }
   return out;
 }
 
@@ -169,11 +171,13 @@ export async function extractPhpFile(
       }
     };
 
-    const walkTop = (node: SyntaxNode): void => {
+    const walkStack: SyntaxNode[] = [root];
+    while (walkStack.length > 0) {
+      const node = walkStack.pop()!;
       if (node.type === 'namespace_definition') {
         const nameNode = node.childForFieldName('name') ?? node.namedChildren.find((c) => c.type === 'namespace_name');
         if (nameNode) namespace = nameNode.text;
-        return;
+        continue;
       }
 
       if (node.type === 'namespace_use_declaration') {
@@ -195,7 +199,7 @@ export async function extractPhpFile(
             recordEntityRef(shortName, line);
           }
         }
-        return;
+        continue;
       }
 
       if (
@@ -480,7 +484,7 @@ export async function extractPhpFile(
             fields: [],
           });
         }
-        return;
+        continue;
       }
 
       if (node.type === 'function_definition') {
@@ -504,16 +508,14 @@ export async function extractPhpFile(
           lshBands: sh?.lshBands,
           loc,
         });
-        return;
+        continue;
       }
 
-      for (let i = 0; i < node.namedChildCount; i++) {
+      for (let i = node.namedChildCount - 1; i >= 0; i--) {
         const c = node.namedChild(i);
-        if (c) walkTop(c);
+        if (c) walkStack.push(c);
       }
-    };
-
-    walkTop(root);
+    }
 
     // Laravel Route::get/post/... detection
     const routeRe = /Route::(get|post|put|patch|delete)\(\s*['"]([^'"]+)['"]/gi;

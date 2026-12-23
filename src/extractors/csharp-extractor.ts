@@ -63,33 +63,38 @@ export function resolveCsUsing(repoRoot: string, absFile: string, ns: string): s
 }
 
 function collectCsLoopIo(
-  node: SyntaxNode,
+  rootNode: SyntaxNode,
   symbolFqn: string | undefined,
-  inLoop: boolean,
+  initialInLoop: boolean,
   out: ExtractedLoopIo[],
   seenLines: Set<number>,
 ): void {
-  const isLoop =
-    node.type === 'for_statement' ||
-    node.type === 'foreach_statement' ||
-    node.type === 'while_statement' ||
-    node.type === 'do_statement';
-  if (inLoop && node.type === 'invocation_expression') {
-    const text = node.text;
-    const line = node.startPosition.row + 1;
-    if (!seenLines.has(line) && CS_IO_RE.test(text)) {
-      seenLines.add(line);
-      out.push({
-        symbolFqn,
-        line,
-        ioKind: /httpClient|_http|GetAsync|PostAsync|SendAsync/i.test(text) ? 'http' : 'db_query',
-        snippet: text.replace(/\s+/g, ' ').slice(0, 120),
-      });
+  const stack: Array<{ node: SyntaxNode; inLoop: boolean }> = [{ node: rootNode, inLoop: initialInLoop }];
+  while (stack.length > 0) {
+    const { node, inLoop } = stack.pop()!;
+    const isLoop =
+      node.type === 'for_statement' ||
+      node.type === 'foreach_statement' ||
+      node.type === 'while_statement' ||
+      node.type === 'do_statement';
+    if (inLoop && node.type === 'invocation_expression') {
+      const text = node.text;
+      const line = node.startPosition.row + 1;
+      if (!seenLines.has(line) && CS_IO_RE.test(text)) {
+        seenLines.add(line);
+        out.push({
+          symbolFqn,
+          line,
+          ioKind: /httpClient|_http|GetAsync|PostAsync|SendAsync/i.test(text) ? 'http' : 'db_query',
+          snippet: text.replace(/\s+/g, ' ').slice(0, 120),
+        });
+      }
     }
-  }
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const ch = node.namedChild(i);
-    if (ch) collectCsLoopIo(ch, symbolFqn, inLoop || isLoop, out, seenLines);
+    const nextInLoop = inLoop || isLoop;
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
+      const ch = node.namedChild(i);
+      if (ch) stack.push({ node: ch, inLoop: nextInLoop });
+    }
   }
 }
 
@@ -116,7 +121,11 @@ export async function extractCSharpFile(
       parseError = 'C# syntax error detected by tree-sitter WASM parser.';
     }
 
-    const walk = (node: SyntaxNode, ownerType?: string): void => {
+    const stack: Array<{ node: SyntaxNode; ns: string; ownerType?: string }> = [
+      { node: root, ns: '' },
+    ];
+    while (stack.length > 0) {
+      const { node, ns: currentNs, ownerType } = stack.pop()!;
       if (node.type === 'using_directive') {
         const nsText = node.text.replace(/^global\s+/, '').replace(/^using\s+/, '').replace(/;$/, '').trim();
         if (nsText && !nsText.includes('=') && !/^(?:System|Microsoft)\b/.test(nsText)) {
@@ -130,19 +139,17 @@ export async function extractCSharpFile(
             });
           }
         }
-        return;
+        continue;
       }
 
       if (node.type === 'namespace_declaration' || node.type === 'file_scoped_namespace_declaration') {
         const nameNode = node.childForFieldName('name');
-        const prevNs = currentNs;
-        if (nameNode) currentNs = nameNode.text;
-        for (let i = 0; i < node.namedChildCount; i++) {
+        const nextNs = nameNode ? nameNode.text : currentNs;
+        for (let i = node.namedChildCount - 1; i >= 0; i--) {
           const ch = node.namedChild(i);
-          if (ch && ch !== nameNode) walk(ch, ownerType);
+          if (ch && ch !== nameNode) stack.push({ node: ch, ns: nextNs, ownerType });
         }
-        currentNs = prevNs;
-        return;
+        continue;
       }
 
       if (
@@ -224,12 +231,12 @@ export async function extractCSharpFile(
             }
           }
           if (bodyNode) {
-            for (let i = 0; i < bodyNode.namedChildCount; i++) {
+            for (let i = bodyNode.namedChildCount - 1; i >= 0; i--) {
               const ch = bodyNode.namedChild(i);
-              if (ch) walk(ch, name);
+              if (ch) stack.push({ node: ch, ns: currentNs, ownerType: name });
             }
           }
-          return;
+          continue;
         }
       }
 
@@ -281,16 +288,14 @@ export async function extractCSharpFile(
             collectCsLoopIo(bodyNode, fqn, false, loopIoSites, seenIoLines);
           }
         }
-        return;
+        continue;
       }
 
-      for (let i = 0; i < node.namedChildCount; i++) {
+      for (let i = node.namedChildCount - 1; i >= 0; i--) {
         const ch = node.namedChild(i);
-        if (ch) walk(ch, ownerType);
+        if (ch) stack.push({ node: ch, ns: currentNs, ownerType });
       }
-    };
-
-    walk(root);
+    }
   } finally {
     parsed.dispose();
   }

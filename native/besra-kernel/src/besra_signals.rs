@@ -584,132 +584,135 @@ struct AstExtrasCtx<'a> {
     seen_env: HashSet<String>,
 }
 
-fn walk_ast_extras(node: Node, in_loop: bool, ctx: &mut AstExtrasCtx<'_>) {
-    let kind = node.kind();
-    if kind == "preproc_include" {
-        if let Some(path_node) = node.child_by_field_name("path") {
-            if path_node.kind() == "string_literal" {
-                let raw = &ctx.src[path_node.byte_range()];
-                let trimmed = raw.trim().trim_matches('"').to_string();
-                if !trimmed.is_empty() {
-                    ctx.includes.push(BesraIncludeOut {
-                        path: trimmed,
-                        line: node.start_position().row as u32 + 1,
-                    });
+fn walk_ast_extras(root_node: Node, initial_in_loop: bool, ctx: &mut AstExtrasCtx<'_>) {
+    let mut stack: Vec<(Node, bool)> = vec![(root_node, initial_in_loop)];
+    while let Some((node, in_loop)) = stack.pop() {
+        let kind = node.kind();
+        if kind == "preproc_include" {
+            if let Some(path_node) = node.child_by_field_name("path") {
+                if path_node.kind() == "string_literal" {
+                    let raw = &ctx.src[path_node.byte_range()];
+                    let trimmed = raw.trim().trim_matches('"').to_string();
+                    if !trimmed.is_empty() {
+                        ctx.includes.push(BesraIncludeOut {
+                            path: trimmed,
+                            line: node.start_position().row as u32 + 1,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        if matches!(kind, "except_clause" | "catch_clause") {
+            let line = node.start_position().row as u32 + 1;
+            if !ctx.seen_swallow.contains(&line) {
+                if let Some(issue) = check_swallowed_except(node, ctx.src) {
+                    ctx.seen_swallow.insert(line);
+                    ctx.hygiene.push(issue);
                 }
             }
         }
-        return;
-    }
 
-    if matches!(kind, "except_clause" | "catch_clause") {
-        let line = node.start_position().row as u32 + 1;
-        if !ctx.seen_swallow.contains(&line) {
-            if let Some(issue) = check_swallowed_except(node, ctx.src) {
-                ctx.seen_swallow.insert(line);
-                ctx.hygiene.push(issue);
+        let now_loop = in_loop || is_loop_kind(kind);
+        let is_call = matches!(
+            kind,
+            "call_expression"
+                | "call"
+                | "invocation_expression"
+                | "method_invocation"
+                | "function_call_expression"
+                | "member_call_expression"
+                | "scoped_call_expression"
+        );
+        if is_call {
+            let line = node.start_position().row as u32 + 1;
+            let text = &ctx.src[node.byte_range()];
+
+            if ctx.lang == "python" && kind == "call" {
+                if let Some(cs) = parse_py_call_site(node, ctx.src) {
+                    ctx.call_sites.push(cs);
+                }
+            } else if matches!(ctx.lang, "typescript" | "tsx" | "javascript" | "jsx") && kind == "call_expression" {
+                if let Some(cs) = parse_ts_call_site(node, ctx.src) {
+                    ctx.call_sites.push(cs);
+                }
             }
-        }
-    }
 
-    let now_loop = in_loop || is_loop_kind(kind);
-    let is_call = matches!(
-        kind,
-        "call_expression"
-            | "call"
-            | "invocation_expression"
-            | "method_invocation"
-            | "function_call_expression"
-            | "member_call_expression"
-            | "scoped_call_expression"
-    );
-    if is_call {
-        let line = node.start_position().row as u32 + 1;
-        let text = &ctx.src[node.byte_range()];
-
-        if ctx.lang == "python" && kind == "call" {
-            if let Some(cs) = parse_py_call_site(node, ctx.src) {
-                ctx.call_sites.push(cs);
+            if now_loop && !ctx.seen_io.contains(&line) && ctx.io_re.is_match(text) {
+                ctx.seen_io.insert(line);
+                let io_kind = if text.contains("send")
+                    || text.contains("recv")
+                    || text.contains("connect")
+                    || text.contains("curl")
+                    || text.contains("http")
+                    || text.contains("requests.")
+                    || text.contains("httpx.")
+                    || text.contains("aiohttp")
+                    || text.contains("axios")
+                    || text.contains("fetch(")
+                    || text.contains("reqwest::")
+                    || text.contains("Http::")
+                {
+                    "http"
+                } else if text.contains("openai") || text.contains("anthropic") {
+                    "llm"
+                } else if text.contains("->customer()")
+                    || text.contains("->activities()")
+                    || text.contains("->deals()")
+                    || text.contains(".objects.")
+                    || text.contains("session.")
+                    || text.contains("findMany")
+                {
+                    "orm_lazy"
+                } else {
+                    "db_query"
+                };
+                let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                ctx.loop_io.push(BesraLoopIoOut {
+                    symbol_fqn: (ctx.enclosing_fqn)(line),
+                    line,
+                    io_kind: io_kind.to_string(),
+                    snippet: collapsed.chars().take(120).collect(),
+                });
             }
-        } else if matches!(ctx.lang, "typescript" | "tsx" | "javascript" | "jsx") && kind == "call_expression" {
-            if let Some(cs) = parse_ts_call_site(node, ctx.src) {
-                ctx.call_sites.push(cs);
-            }
-        }
 
-        if now_loop && !ctx.seen_io.contains(&line) && ctx.io_re.is_match(text) {
-            ctx.seen_io.insert(line);
-            let io_kind = if text.contains("send")
-                || text.contains("recv")
-                || text.contains("connect")
-                || text.contains("curl")
-                || text.contains("http")
-                || text.contains("requests.")
-                || text.contains("httpx.")
-                || text.contains("aiohttp")
-                || text.contains("axios")
-                || text.contains("fetch(")
-                || text.contains("reqwest::")
-                || text.contains("Http::")
-            {
-                "http"
-            } else if text.contains("openai") || text.contains("anthropic") {
-                "llm"
-            } else if text.contains("->customer()")
-                || text.contains("->activities()")
-                || text.contains("->deals()")
-                || text.contains(".objects.")
-                || text.contains("session.")
-                || text.contains("findMany")
-            {
-                "orm_lazy"
-            } else {
-                "db_query"
-            };
-            let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            ctx.loop_io.push(BesraLoopIoOut {
-                symbol_fqn: (ctx.enclosing_fqn)(line),
-                line,
-                io_kind: io_kind.to_string(),
-                snippet: collapsed.chars().take(120).collect(),
-            });
-        }
-
-        let callee_node = node
-            .child_by_field_name("function")
-            .or_else(|| node.child_by_field_name("name"))
-            .or_else(|| node.named_child(0));
-        if let Some(cn) = callee_node {
-            let c_raw = match cn.kind() {
-                "field_expression" | "attribute" | "member_access_expression" => cn
-                    .child_by_field_name("field")
-                    .or_else(|| cn.child_by_field_name("attribute"))
-                    .or_else(|| cn.child_by_field_name("name"))
-                    .map(|f| &ctx.src[f.byte_range()])
-                    .unwrap_or(&ctx.src[cn.byte_range()]),
-                _ => &ctx.src[cn.byte_range()],
-            };
-            let cleaned = c_raw.split('<').next().unwrap_or(c_raw).trim();
-            let bare = cleaned.rsplit("::").next().unwrap_or(cleaned);
-            if bare.len() >= 2 && bare.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':') {
-                let from_fqn = (ctx.enclosing_fqn)(line);
-                let key = format!("{}->{cleaned}", from_fqn.as_deref().unwrap_or(""));
-                if ctx.seen_calls.insert(key) {
-                    ctx.extra_edges.push(BesraEdgeOut {
-                        from_symbol_fqn: from_fqn,
-                        to_fqn: cleaned.to_string(),
-                        kind: "calls".to_string(),
-                        line,
-                    });
+            let callee_node = node
+                .child_by_field_name("function")
+                .or_else(|| node.child_by_field_name("name"))
+                .or_else(|| node.named_child(0));
+            if let Some(cn) = callee_node {
+                let c_raw = match cn.kind() {
+                    "field_expression" | "attribute" | "member_access_expression" => cn
+                        .child_by_field_name("field")
+                        .or_else(|| cn.child_by_field_name("attribute"))
+                        .or_else(|| cn.child_by_field_name("name"))
+                        .map(|f| &ctx.src[f.byte_range()])
+                        .unwrap_or(&ctx.src[cn.byte_range()]),
+                    _ => &ctx.src[cn.byte_range()],
+                };
+                let cleaned = c_raw.split('<').next().unwrap_or(c_raw).trim();
+                let bare = cleaned.rsplit("::").next().unwrap_or(cleaned);
+                if bare.len() >= 2 && bare.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':') {
+                    let from_fqn = (ctx.enclosing_fqn)(line);
+                    let key = format!("{}->{cleaned}", from_fqn.as_deref().unwrap_or(""));
+                    if ctx.seen_calls.insert(key) {
+                        ctx.extra_edges.push(BesraEdgeOut {
+                            from_symbol_fqn: from_fqn,
+                            to_fqn: cleaned.to_string(),
+                            kind: "calls".to_string(),
+                            line,
+                        });
+                    }
                 }
             }
         }
-    }
 
-    let count = node.named_child_count();
-    for i in 0..count {
-        if let Some(ch) = node.named_child(i) {
-            walk_ast_extras(ch, now_loop, ctx);
+        let count = node.named_child_count();
+        for i in (0..count).rev() {
+            if let Some(ch) = node.named_child(i) {
+                stack.push((ch, now_loop));
+            }
         }
     }
 }
