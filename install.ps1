@@ -694,9 +694,9 @@ function Show-KernelMenu([bool]$DefaultUseRust) {
     @{ Val = $true;  Label = "Besra Rust Kernel";   Hint = "(faster 11-lang native engine, GitHub Release asset)" }
   )
   Write-Host ((C 36 "Parser engine") + (C 90 "  (arrows move, enter OK, y/n quick pick, esc cancel)"))
-  $painted = $false
+  $script:kernelPainted = $false
   $renderK = {
-    if ($painted) {
+    if ($script:kernelPainted) {
       $top = [Console]::CursorTop - 2
       if ($top -ge 0) { [Console]::SetCursorPosition(0, $top) }
       else { Write-Host "" }
@@ -707,7 +707,7 @@ function Show-KernelMenu([bool]$DefaultUseRust) {
       $row = "  {0} {1} {2,-22} {3}" -f $mark, $box, $opts[$i].Label, (C 90 $opts[$i].Hint)
       Write-Host ($row + $EOL)
     }
-    $painted = $true
+    $script:kernelPainted = $true
   }
   & $renderK
   while ($true) {
