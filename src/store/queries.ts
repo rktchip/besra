@@ -624,6 +624,22 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     (e) => `- [php model] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 8)}`,
   );
   const seenBackend = new Set<string>(backendModels.map((m) => m.rel_path));
+  // Surface exact-stem model/class symbols (e.g., Yii/Django/custom ActiveRecord models) automatically.
+  const exactStemSyms = store.db
+    .prepare(
+      `SELECT f.rel_path, f.lang, s.name, s.kind, s.start_line, s.end_line
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE s.kind IN ('class', 'struct', 'model') AND REPLACE(LOWER(s.name), '_', '') = REPLACE(?, '_', '')
+         AND f.lang IN ('php', 'python', 'go', 'rust', 'csharp', 'java', 'kotlin')
+       ORDER BY f.lang, f.rel_path
+       LIMIT 6`,
+    )
+    .all(norm) as Array<{ rel_path: string; lang: string; name: string; kind: string; start_line: number; end_line: number }>;
+  for (const sym of exactStemSyms) {
+    if (seenBackend.has(sym.rel_path)) continue;
+    seenBackend.add(sym.rel_path);
+    backendLines.push(`- [${sym.lang} ${sym.kind}] ${sym.name} (${sym.rel_path}:${sym.start_line}-${sym.end_line})`);
+  }
   for (const r of refEdges) {
     if (r.lang === 'php' && !seenBackend.has(`${r.rel_path}:${r.name ?? ''}`)) {
       seenBackend.add(`${r.rel_path}:${r.name ?? ''}`);

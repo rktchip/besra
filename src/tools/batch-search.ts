@@ -36,12 +36,18 @@ export async function runBatchSearchTool(
   const safeQueries = Array.isArray(input.queries)
     ? input.queries.map((q) => {
         if (!q || typeof q !== 'object') return q;
-        const explicitPbData = typeof q.path === 'string' && /(?:^|[\\/])pb_data(?:$|[\\/])/i.test(q.path);
-        if (explicitPbData || q.type === 'git') return q;
-        if (!q.glob) {
-          return { ...q, glob: includeGenerated ? '!{.env,.env.local}' : DEFAULT_RG_EXCLUDE_GLOB };
+        // Accept `glob` as an alias for `pattern` on type:"glob" queries to avoid wasted retry turns.
+        const qRec = q as { type?: string; pattern?: string; glob?: string; path?: string };
+        const normalizedQ =
+          qRec.type === 'glob' && (!qRec.pattern || !qRec.pattern.trim()) && typeof qRec.glob === 'string' && qRec.glob.trim()
+            ? { ...q, pattern: qRec.glob, glob: undefined }
+            : q;
+        const explicitPbData = typeof normalizedQ.path === 'string' && /(?:^|[\\/])pb_data(?:$|[\\/])/i.test(normalizedQ.path);
+        if (explicitPbData || normalizedQ.type === 'git') return normalizedQ;
+        if (!normalizedQ.glob) {
+          return { ...normalizedQ, glob: includeGenerated ? '!{.env,.env.local}' : DEFAULT_RG_EXCLUDE_GLOB };
         }
-        return q;
+        return normalizedQ;
       })
     : input.queries;
 

@@ -257,6 +257,8 @@ function getGitDirtyPaths(repoRoot: string, bypassCache = false): { head: string
   }
 }
 
+const INDEX_SCHEMA_VERSION = '2';
+
 export interface SyncProgressEvent {
   phase: 'scan' | 'parse' | 'link' | 'communities' | 'done';
   current?: number;
@@ -309,8 +311,13 @@ export async function ensureRepoSynced(
   let gitHeadToSave: string | null = null;
   let allWalkedFiles: string[] | null = null;
 
-  if (storedStats.size === 0) {
+  const schemaVerMismatch = store.getMeta('index_schema_version') !== INDEX_SCHEMA_VERSION;
+  if (storedStats.size === 0 || schemaVerMismatch) {
     strategy = 'cold';
+    if (schemaVerMismatch) {
+      storedStats.clear();
+      store.setMeta('active_providers_json', '');
+    }
     opts?.onProgress?.({ phase: 'scan', label: 'Scanning files...' });
     allWalkedFiles = walkRepoSourceFiles(repoRoot, cfg.ignore);
     toReparse.push(...allWalkedFiles);
@@ -357,8 +364,17 @@ export async function ensureRepoSynced(
         }
       }
       for (const existingRel of storedStats.keys()) {
-        // Keep provider-synthesized records (e.g., pb_data/data.db, pb_schema.json, pb_hooks/*.pb.js) managed by provider.extractRepo.
-        if (existingRel.startsWith('pb_data/') || existingRel === 'pb_schema.json' || existingRel.startsWith('pb_migrations/') || existingRel.startsWith('pb_hooks/')) {
+        // Keep provider-synthesized records (e.g., pb_data/data.db, vendor/pb_data/data.db, pb_schema.json, pb_migrations/, pb_hooks/) managed by provider.extractRepo.
+        if (
+          existingRel.startsWith('pb_data/') ||
+          existingRel.startsWith('vendor/pb_data/') ||
+          existingRel === 'pb_schema.json' ||
+          existingRel === 'vendor/pb_schema.json' ||
+          existingRel.startsWith('pb_migrations/') ||
+          existingRel.startsWith('vendor/pb_migrations/') ||
+          existingRel.startsWith('pb_hooks/') ||
+          existingRel.startsWith('vendor/pb_hooks/')
+        ) {
           continue;
         }
         if (!diskSet.has(existingRel)) {
@@ -428,6 +444,7 @@ export async function ensureRepoSynced(
   if (gitHeadToSave) {
     store.setMeta('git_head', gitHeadToSave);
   }
+  store.setMeta('index_schema_version', INDEX_SCHEMA_VERSION);
 
   const finalCount = store.getFileCount();
   lastSyncByDb.set(store.dbPath, { atMs: Date.now(), fileCount: finalCount });

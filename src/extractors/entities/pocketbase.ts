@@ -97,71 +97,90 @@ function effectivePbDataMtime(dbPath: string): number {
   return baseMtime;
 }
 
+const PB_ROOT_PREFIXES = ['', 'vendor'] as const;
+
 function readTier1DataDb(repoRoot: string): { tier: string; collections: PbCollection[]; mtimeMs: number; byteSize: number } | null {
-  const dbPath = path.join(repoRoot, 'pb_data', 'data.db');
-  if (!fs.existsSync(dbPath)) return null;
-  let db: DatabaseSync | null = null;
-  try {
-    const mtimeMs = effectivePbDataMtime(dbPath);
-    const byteSize = fs.statSync(dbPath).size;
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 1000;');
-    const cols = db.prepare('PRAGMA table_info(_collections)').all() as Array<{ name: string }>;
-    if (cols.length === 0) return null;
-    const fieldCol = cols.some((c) => c.name === 'fields')
-      ? 'fields'
-      : cols.some((c) => c.name === 'schema')
-        ? 'schema'
-        : null;
-    if (!fieldCol) return null;
-    const rows = db
-      .prepare(
-        `SELECT id, name, type, system, ${fieldCol} AS fields, listRule, viewRule, createRule, updateRule, deleteRule FROM _collections`,
-      )
-      .all() as Array<Record<string, unknown>>;
-    const collections = rows.map(normalizeCollectionRow).filter((c): c is PbCollection => c !== null);
-    return { tier: 'pb_data/data.db', collections, mtimeMs, byteSize };
-  } catch {
-    return null;
-  } finally {
-    if (db) db.close();
+  for (const prefix of PB_ROOT_PREFIXES) {
+    const base = prefix ? path.join(repoRoot, prefix) : repoRoot;
+    const dbPath = path.join(base, 'pb_data', 'data.db');
+    if (!fs.existsSync(dbPath)) continue;
+    let db: DatabaseSync | null = null;
+    try {
+      const mtimeMs = effectivePbDataMtime(dbPath);
+      const byteSize = fs.statSync(dbPath).size;
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 1000;');
+      const cols = db.prepare('PRAGMA table_info(_collections)').all() as Array<{ name: string }>;
+      if (cols.length === 0) continue;
+      const fieldCol = cols.some((c) => c.name === 'fields')
+        ? 'fields'
+        : cols.some((c) => c.name === 'schema')
+          ? 'schema'
+          : null;
+      if (!fieldCol) continue;
+      const rows = db
+        .prepare(
+          `SELECT id, name, type, system, ${fieldCol} AS fields, listRule, viewRule, createRule, updateRule, deleteRule FROM _collections`,
+        )
+        .all() as Array<Record<string, unknown>>;
+      const collections = rows.map(normalizeCollectionRow).filter((c): c is PbCollection => c !== null);
+      const tier = prefix ? `${prefix}/pb_data/data.db` : 'pb_data/data.db';
+      return { tier, collections, mtimeMs, byteSize };
+    } catch {
+      continue;
+    } finally {
+      if (db) db.close();
+    }
   }
+  return null;
 }
 
 function readTier2SchemaJson(repoRoot: string): { tier: string; collections: PbCollection[]; mtimeMs: number; byteSize: number } | null {
-  const schemaPath = path.join(repoRoot, 'pb_schema.json');
-  if (!fs.existsSync(schemaPath)) return null;
-  try {
-    const stat = fs.statSync(schemaPath);
-    const raw = JSON.parse(fs.readFileSync(schemaPath, 'utf8')) as unknown;
-    const arr = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === 'object' && Array.isArray((raw as { items?: unknown[] }).items)
-        ? (raw as { items: unknown[] }).items
-        : [];
-    const collections = arr
-      .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
-      .map(normalizeCollectionRow)
-      .filter((c): c is PbCollection => c !== null);
-    return {
-      tier: 'pb_schema.json',
-      collections,
-      mtimeMs: Math.trunc(stat.mtimeMs),
-      byteSize: stat.size,
-    };
-  } catch {
-    return null;
+  for (const prefix of PB_ROOT_PREFIXES) {
+    const base = prefix ? path.join(repoRoot, prefix) : repoRoot;
+    const schemaPath = path.join(base, 'pb_schema.json');
+    if (!fs.existsSync(schemaPath)) continue;
+    try {
+      const stat = fs.statSync(schemaPath);
+      const raw = JSON.parse(fs.readFileSync(schemaPath, 'utf8')) as unknown;
+      const arr = Array.isArray(raw)
+        ? raw
+        : raw && typeof raw === 'object' && Array.isArray((raw as { items?: unknown[] }).items)
+          ? (raw as { items: unknown[] }).items
+          : [];
+      const collections = arr
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+        .map(normalizeCollectionRow)
+        .filter((c): c is PbCollection => c !== null);
+      return {
+        tier: prefix ? `${prefix}/pb_schema.json` : 'pb_schema.json',
+        collections,
+        mtimeMs: Math.trunc(stat.mtimeMs),
+        byteSize: stat.size,
+      };
+    } catch {
+      continue;
+    }
   }
+  return null;
 }
 
 function readTier3Migrations(repoRoot: string): { tier: string; collections: PbCollection[]; mtimeMs: number; byteSize: number } | null {
-  const migDir = path.join(repoRoot, 'pb_migrations');
-  if (!fs.existsSync(migDir)) return null;
-  const files = fs
-    .readdirSync(migDir)
-    .filter((f) => f.endsWith('.js'))
-    .sort();
-  if (files.length === 0) return null;
+  let prefixFound = '';
+  let migDir = '';
+  let files: string[] = [];
+  for (const prefix of PB_ROOT_PREFIXES) {
+    const cand = prefix ? path.join(repoRoot, prefix, 'pb_migrations') : path.join(repoRoot, 'pb_migrations');
+    if (!fs.existsSync(cand)) continue;
+    const list = fs.readdirSync(cand).filter((f) => f.endsWith('.js')).sort();
+    if (list.length > 0) {
+      prefixFound = prefix;
+      migDir = cand;
+      files = list;
+      break;
+    }
+  }
+  if (!migDir || files.length === 0) return null;
 
   const collections = new Map<string, PbCollection>();
   let maxMtime = 0;
@@ -226,7 +245,7 @@ function readTier3Migrations(repoRoot: string): { tier: string; collections: PbC
 
   if (collections.size === 0) return null;
   return {
-    tier: 'pb_migrations',
+    tier: prefixFound ? `${prefixFound}/pb_migrations` : 'pb_migrations',
     collections: [...collections.values()],
     mtimeMs: maxMtime,
     byteSize: totalBytes,
@@ -329,7 +348,7 @@ function buildRecordFromCollections(resolved: {
   }
 
   return {
-    relPath: resolved.tier === 'pb_migrations' ? 'pb_migrations/_resolved.js' : resolved.tier,
+    relPath: resolved.tier.endsWith('pb_migrations') ? `${resolved.tier}/_resolved.js` : resolved.tier,
     lang: resolved.tier.endsWith('.db') ? 'sql' : 'js',
     mtimeMs: resolved.mtimeMs,
     byteSize: resolved.byteSize,
@@ -349,20 +368,20 @@ function extractPbHooks(
   repoRoot: string,
   storedStats: ReadonlyMap<string, StoredFileStat>,
 ): ExtractedFileRecord[] {
-  const hooksDir = path.join(repoRoot, 'pb_hooks');
-  if (!fs.existsSync(hooksDir)) return [];
   const records: ExtractedFileRecord[] = [];
-
-  for (const name of fs.readdirSync(hooksDir).sort()) {
-    if (!name.endsWith('.pb.js')) continue;
-    const relPath = `pb_hooks/${name}`;
-    const abs = path.join(hooksDir, name);
-    const stat = fs.statSync(abs);
-    const prev = storedStats.get(relPath);
-    if (prev && prev.mtimeMs === Math.trunc(stat.mtimeMs) && prev.byteSize === stat.size) {
-      continue;
-    }
-    const source = fs.readFileSync(abs, 'utf8');
+  for (const prefix of PB_ROOT_PREFIXES) {
+    const hooksDir = prefix ? path.join(repoRoot, prefix, 'pb_hooks') : path.join(repoRoot, 'pb_hooks');
+    if (!fs.existsSync(hooksDir)) continue;
+    for (const name of fs.readdirSync(hooksDir).sort()) {
+      if (!name.endsWith('.pb.js')) continue;
+      const relPath = prefix ? `${prefix}/pb_hooks/${name}` : `pb_hooks/${name}`;
+      const abs = path.join(hooksDir, name);
+      const stat = fs.statSync(abs);
+      const prev = storedStats.get(relPath);
+      if (prev && prev.mtimeMs === Math.trunc(stat.mtimeMs) && prev.byteSize === stat.size) {
+        continue;
+      }
+      const source = fs.readFileSync(abs, 'utf8');
     const symbols: ExtractedSymbol[] = [];
     const edges: ExtractedEdge[] = [];
     const loopIoSites: ExtractedLoopIo[] = [];
@@ -421,6 +440,7 @@ function extractPbHooks(
       entityRelations: [],
       loopIoSites,
     });
+    }
   }
   return records;
 }
@@ -687,20 +707,26 @@ export const pocketbaseProvider: EntityProvider = {
   id: 'pocketbase',
   label: 'PocketBase',
   detect(repoRoot) {
-    return (
-      fs.existsSync(path.join(repoRoot, 'pb_data', 'data.db')) ||
-      fs.existsSync(path.join(repoRoot, 'pb_schema.json')) ||
-      (fs.existsSync(path.join(repoRoot, 'pb_migrations')) &&
-        fs.readdirSync(path.join(repoRoot, 'pb_migrations')).some((f) => f.endsWith('.js'))) ||
-      (fs.existsSync(path.join(repoRoot, 'pb_hooks')) &&
-        fs.readdirSync(path.join(repoRoot, 'pb_hooks')).some((f) => f.endsWith('.pb.js')))
-    );
+    for (const prefix of PB_ROOT_PREFIXES) {
+      const base = prefix ? path.join(repoRoot, prefix) : repoRoot;
+      if (
+        fs.existsSync(path.join(base, 'pb_data', 'data.db')) ||
+        fs.existsSync(path.join(base, 'pb_schema.json')) ||
+        (fs.existsSync(path.join(base, 'pb_migrations')) &&
+          fs.readdirSync(path.join(base, 'pb_migrations')).some((f) => f.endsWith('.js'))) ||
+        (fs.existsSync(path.join(base, 'pb_hooks')) &&
+          fs.readdirSync(path.join(base, 'pb_hooks')).some((f) => f.endsWith('.pb.js')))
+      ) {
+        return true;
+      }
+    }
+    return false;
   },
   async extractRepo(repoRoot, storedStats) {
     const out: ExtractedFileRecord[] = [];
     const resolved = resolvePocketBaseSchema(repoRoot);
     if (resolved) {
-      const syntheticPath = resolved.tier === 'pb_migrations' ? 'pb_migrations/_resolved.js' : resolved.tier;
+      const syntheticPath = resolved.tier.endsWith('pb_migrations') ? `${resolved.tier}/_resolved.js` : resolved.tier;
       const prev = storedStats.get(syntheticPath);
       if (!prev || prev.mtimeMs !== resolved.mtimeMs || prev.byteSize !== resolved.byteSize) {
         out.push(buildRecordFromCollections(resolved));
