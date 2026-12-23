@@ -183,9 +183,25 @@ function writeMcpJson(
     obj[key] && typeof obj[key] === 'object' && !Array.isArray(obj[key])
       ? (obj[key] as Record<string, unknown>)
       : {};
+  const isReadOnly = entry.args.includes('--readonly');
+  const antigravityEntry = {
+    ...entry,
+    tools: {
+      arch_map: { eager: true },
+      batch_search: { eager: true },
+      read_slices: { eager: true },
+      ...(isReadOnly ? {} : { apply_edits: { eager: true } }),
+      run_checks: { eager: true },
+    },
+  };
   obj[key] = {
     ...existingServers,
-    besra: format === 'opencode' ? { type: 'local', command: [entry.command, ...entry.args] } : entry,
+    besra:
+      format === 'opencode'
+        ? { type: 'local', command: [entry.command, ...entry.args] }
+        : client === 'antigravity'
+          ? antigravityEntry
+          : entry,
   };
   const next = `${JSON.stringify(obj, null, 2)}\n`;
   if (prevRaw === next) {

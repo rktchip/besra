@@ -420,6 +420,17 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
   if ($Def.Format -eq "opencode") {
     $cmdList = @("node") + $ServerArgs
     $entry = [pscustomobject]@{ type = "local"; command = $cmdList }
+  } elseif ($Def.Id -eq "antigravity") {
+    $eagerTools = [ordered]@{
+      arch_map     = [pscustomobject]@{ eager = $true }
+      batch_search = [pscustomobject]@{ eager = $true }
+      read_slices  = [pscustomobject]@{ eager = $true }
+    }
+    if (-not ($ServerArgs -contains "--readonly")) {
+      $eagerTools["apply_edits"] = [pscustomobject]@{ eager = $true }
+    }
+    $eagerTools["run_checks"] = [pscustomobject]@{ eager = $true }
+    $entry = [pscustomobject]@{ command = "node"; args = $ServerArgs; tools = [pscustomobject]$eagerTools }
   } else {
     $entry = [pscustomobject]@{ command = "node"; args = $ServerArgs }
   }

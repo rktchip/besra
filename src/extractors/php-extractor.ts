@@ -224,7 +224,28 @@ export async function extractPhpFile(
         let tableName = '';
         let fillable: string[] = [];
         const props: ExtractedEntityField[] = [];
-        let isModel = relPath.includes('/Models/');
+        const classHeaderText = source.slice(node.startIndex, Math.min(source.length, node.startIndex + 160));
+        let isModel =
+          /\/models\//i.test(relPath) ||
+          /\bextends\s+(?:\\?[A-Za-z0-9_\\]+\\)?(?:Model|CActiveRecord|ActiveRecord)\b/.test(classHeaderText);
+
+        // Parse PHPDoc `@property <type> $<name>` columns (Yii, Doctrine, Cake, Eloquent IDE helpers).
+        if (isModel) {
+          const docWindow = source.slice(Math.max(0, node.startIndex - 4000), node.startIndex);
+          const lastDocStart = docWindow.lastIndexOf('/**');
+          if (lastDocStart >= 0) {
+            const docBlock = docWindow.slice(lastDocStart);
+            const propRe = /@property(?:-(?:read|write))?\s+([^\s$]+)\s+\$([A-Za-z_][A-Za-z0-9_]*)/g;
+            let pm: RegExpExecArray | null;
+            while ((pm = propRe.exec(docBlock)) !== null) {
+              const pType = pm[1]!;
+              const pName = pm[2]!;
+              if (!props.some((p) => p.name === pName)) {
+                props.push({ name: pName, type: pType, required: !/null|\?/i.test(pType) });
+              }
+            }
+          }
+        }
 
         const body = node.childForFieldName('body');
         if (body) {
@@ -263,7 +284,48 @@ export async function extractPhpFile(
               let shingles: string[] | undefined;
               let lshBands: string | undefined;
               if (mBody) {
-                bodyHash = sha1Hex(mBody.text).slice(0, 16);
+                const mText = mBody.text;
+                if (mName === 'tableName') {
+                  const tm = /return\s+['"]([A-Za-z0-9_]+)['"]/.exec(mText);
+                  if (tm?.[1]) {
+                    tableName = tm[1];
+                    isModel = true;
+                  }
+                } else if (mName === 'relations') {
+                  const yiiRelRe = /self::(BELONGS_TO|HAS_MANY|HAS_ONE|MANY_MANY)\s*,\s*['"]([A-Za-z0-9_]+)['"]\s*,\s*['"]([A-Za-z0-9_]+)['"]/g;
+                  let yrm: RegExpExecArray | null;
+                  while ((yrm = yiiRelRe.exec(mText)) !== null) {
+                    const relKind = yrm[1]!;
+                    const targetModel = yrm[2]!;
+                    const fkCol = yrm[3]!;
+                    const thisNorm = normalizeEntityName(tableName || className);
+                    const targetNorm = normalizeEntityName(targetModel);
+                    if (relKind === 'BELONGS_TO') {
+                      entityRelations.push({
+                        fromEntity: tableName || className,
+                        fromNorm: thisNorm,
+                        fromField: fkCol,
+                        toEntity: targetModel,
+                        toNorm: targetNorm,
+                        toField: 'id',
+                        cardinality: 'N:1',
+                        line: mStart,
+                      });
+                    } else if (relKind === 'HAS_MANY' || relKind === 'HAS_ONE') {
+                      entityRelations.push({
+                        fromEntity: targetModel,
+                        fromNorm: targetNorm,
+                        fromField: fkCol,
+                        toEntity: tableName || className,
+                        toNorm: thisNorm,
+                        toField: 'id',
+                        cardinality: relKind === 'HAS_ONE' ? '1:1' : 'N:1',
+                        line: mStart,
+                      });
+                    }
+                  }
+                }
+                bodyHash = sha1Hex(mText).slice(0, 16);
                 if (mLoc >= 15) {
                   const toks = phpNormalizedAstTokens(mBody);
                   normAstHash = computeNormalizedAstHash(toks);

@@ -257,7 +257,8 @@ function getGitDirtyPaths(repoRoot: string, bypassCache = false): { head: string
   }
 }
 
-const INDEX_SCHEMA_VERSION = '2';
+const INDEX_SCHEMA_VERSION = '3';
+const inFlightSyncByKey = new Map<string, Promise<SyncResult>>();
 
 export interface SyncProgressEvent {
   phase: 'scan' | 'parse' | 'link' | 'communities' | 'done';
@@ -277,8 +278,35 @@ export async function ensureRepoSynced(
     onProgress?: (event: SyncProgressEvent) => void;
   },
 ): Promise<SyncResult> {
-  const t0 = performance.now();
   const repoRoot = normalizeRepoRoot(rawRepoRoot);
+  const key = `${repoRoot}|${opts?.env?.BESRA_DATA_DIR ?? ''}`;
+  if (!opts?.force && !opts?.onProgress) {
+    const inFlight = inFlightSyncByKey.get(key);
+    if (inFlight) return inFlight;
+  }
+  const promise = ensureRepoSyncedImpl(repoRoot, opts);
+  inFlightSyncByKey.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (inFlightSyncByKey.get(key) === promise) {
+      inFlightSyncByKey.delete(key);
+    }
+  }
+}
+
+async function ensureRepoSyncedImpl(
+  repoRoot: string,
+  opts?: {
+    force?: boolean;
+    store?: BesraStore;
+    env?: NodeJS.ProcessEnv;
+    fastKernel?: boolean;
+    forceWasm?: boolean;
+    onProgress?: (event: SyncProgressEvent) => void;
+  },
+): Promise<SyncResult> {
+  const t0 = performance.now();
   const cfg = loadBesraConfig(repoRoot);
   const useFastKernel = opts?.fastKernel ?? cfg.fastKernel;
   const store = opts?.store ?? openRepoStore(repoRoot, { env: opts?.env });

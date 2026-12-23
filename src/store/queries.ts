@@ -620,8 +620,62 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     (e) => `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 10)}`,
   );
 
+  // Automatic cross-layer Schema Diff (eliminates manual SQL/PB/PHP/DTO field-by-field hunting).
+  const schemaDiffLines: string[] = [];
+  const LAYER_SORT: Record<string, number> = {
+    pocketbase_collection: 0,
+    sql_table: 1,
+    eloquent_model: 2,
+    orm_model: 2,
+    api_dto: 3,
+    room_entity: 4,
+    ai_schema: 5,
+  };
+  const layeredDefs = entRows
+    .map((e) => ({ e, fields: parseFields(e.fields_json) }))
+    .filter((x) => x.fields.length > 0)
+    .sort((a, b) => (LAYER_SORT[a.e.source_kind] ?? 9) - (LAYER_SORT[b.e.source_kind] ?? 9));
+  if (layeredDefs.length >= 2) {
+    const countsSummary = layeredDefs
+      .slice(0, 5)
+      .map((x) => `${x.e.source_kind}(${x.e.name})=${x.fields.length}f`)
+      .join(' | ');
+    const baseLayer =
+      layeredDefs.find((x) => x.e.source_kind === 'pocketbase_collection') ??
+      layeredDefs.find((x) => x.e.source_kind === 'sql_table') ??
+      layeredDefs[0]!;
+    const baseMap = new Map(baseLayer.fields.map((f) => [f.name.toLowerCase(), f]));
+    const diffs: string[] = [];
+    for (const other of layeredDefs) {
+      if (other === baseLayer) continue;
+      const otherMap = new Map(other.fields.map((f) => [f.name.toLowerCase(), f]));
+      const onlyBase = [...baseMap.entries()]
+        .filter(([k]) => !otherMap.has(k))
+        .map(([, f]) => f.name);
+      const onlyOther = [...otherMap.entries()]
+        .filter(([k]) => !baseMap.has(k))
+        .map(([, f]) => f.name);
+      if (onlyBase.length > 0 || onlyOther.length > 0) {
+        const parts: string[] = [];
+        if (onlyBase.length > 0) {
+          const preview = onlyBase.slice(0, 12).join(', ') + (onlyBase.length > 12 ? `, +${onlyBase.length - 12}` : '');
+          parts.push(`only in ${baseLayer.e.source_kind}(+${onlyBase.length}): ${preview}`);
+        }
+        if (onlyOther.length > 0) {
+          const preview = onlyOther.slice(0, 8).join(', ') + (onlyOther.length > 8 ? `, +${onlyOther.length - 8}` : '');
+          parts.push(`only in ${other.e.source_kind}(+${onlyOther.length}): ${preview}`);
+        }
+        diffs.push(`- ${baseLayer.e.source_kind} vs ${other.e.source_kind}(${other.e.name}): ${parts.join(' ; ')}`);
+      }
+    }
+    if (diffs.length > 0) {
+      schemaDiffLines.push(`- Counts: ${countsSummary}`);
+      schemaDiffLines.push(...diffs.slice(0, 4));
+    }
+  }
+
   const backendLines: string[] = backendModels.map(
-    (e) => `- [php model] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 8)}`,
+    (e) => `- [${e.lang} model] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 8)}`,
   );
   const seenBackend = new Set<string>(backendModels.map((m) => m.rel_path));
   // Surface exact-stem model/class symbols (e.g., Yii/Django/custom ActiveRecord models) automatically.
@@ -645,6 +699,30 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       seenBackend.add(`${r.rel_path}:${r.name ?? ''}`);
       backendLines.push(`- [php ${r.kind ?? 'ref'}] ${r.name ?? r.rel_path} (${r.rel_path}:${r.start_line ?? 1})`);
     }
+  }
+
+  // Language-agnostic feature/route files matching this entity stem (TS/JS/Py/Go/etc.) with LOC sizes.
+  const stemSlug = norm.replaceAll('_', '');
+  const pluralSlug = stemSlug.endsWith('s') ? stemSlug : `${stemSlug}s`;
+  const featureFiles = store.db
+    .prepare(
+      `SELECT rel_path, lang, loc, layer FROM files
+       WHERE (LOWER(rel_path) LIKE ? OR LOWER(rel_path) LIKE ?)
+         AND layer NOT IN ('test', 'doc', 'schema')
+       ORDER BY
+         CASE WHEN LOWER(rel_path) LIKE '%/service%' OR LOWER(rel_path) LIKE '%/actions%' OR LOWER(rel_path) LIKE '%/queries%' OR LOWER(rel_path) LIKE '%/route%' THEN 0
+              WHEN LOWER(rel_path) LIKE 'src/app/%' OR LOWER(rel_path) LIKE 'src/features/%' THEN 1
+              ELSE 2 END,
+         loc DESC
+       LIMIT 10`,
+    )
+    .all(`%/${stemSlug}%`, `%/${pluralSlug}%`) as Array<{ rel_path: string; lang: string; loc: number; layer: string }>;
+  for (const ff of featureFiles) {
+    if (seenBackend.has(ff.rel_path) || dtoAndRoom.some((d) => d.rel_path === ff.rel_path) || aiSchemas.some((a) => a.rel_path === ff.rel_path)) {
+      continue;
+    }
+    seenBackend.add(ff.rel_path);
+    backendLines.push(`- [${ff.lang} ${ff.layer}] ${ff.rel_path} (${ff.loc}L)`);
   }
 
   const dtoLines: string[] = dtoAndRoom.map(
@@ -685,15 +763,16 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       : [];
   const entNames = [...new Set([target.trim(), ...entRows.map((e) => e.name)])];
   const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 2, 72);
-  const linkedTests = queryLinkedTests(store, entFileIds, entPaths, entNames, [norm], 2);
+  const linkedTests = queryLinkedTests(store, entFileIds, entPaths, entNames, [norm], 5);
 
   return packCardSections(
     `# Besra Entity: ${target} (stem: ${norm})`,
     [
       { heading: 'Schema', priority: 1, minLines: 1, lines: schemaLines },
+      { heading: 'Schema Diff', priority: 1, minLines: schemaDiffLines.length > 0 ? 2 : 0, lines: schemaDiffLines },
       { heading: 'Provider Meta', priority: 1, minLines: metaLines.length > 0 ? 1 : 0, lines: metaLines },
       { heading: 'Relations', priority: 1, minLines: 2, lines: relLines },
-      { heading: 'Backend', priority: 2, minLines: 2, lines: backendLines },
+      { heading: 'Backend', priority: 2, minLines: 4, lines: backendLines },
       { heading: 'DTOs & Clients', priority: 2, minLines: 3, lines: dtoLines },
       { heading: 'AI Contracts', priority: 2, minLines: 2, lines: aiLines },
       { heading: 'Why / Docs', priority: 2, minLines: whyDocs.length > 0 ? 1 : 0, lines: whyDocs },

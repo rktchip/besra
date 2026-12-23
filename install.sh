@@ -176,9 +176,18 @@ function installAgent(d, serverArgs) {
   }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) obj = {};
   const bag = obj[d.key] && typeof obj[d.key] === 'object' && !Array.isArray(obj[d.key]) ? { ...obj[d.key] } : {};
+  const eagerTools = {
+    arch_map: { eager: true },
+    batch_search: { eager: true },
+    read_slices: { eager: true },
+    ...(readOnly ? {} : { apply_edits: { eager: true } }),
+    run_checks: { eager: true },
+  };
   bag.besra = d.format === 'opencode'
     ? { type: 'local', command: ['node', ...serverArgs] }
-    : { command: 'node', args: serverArgs };
+    : d.id === 'antigravity'
+      ? { command: 'node', args: serverArgs, tools: eagerTools }
+      : { command: 'node', args: serverArgs };
   obj[d.key] = bag;
   const next = JSON.stringify(obj, null, 2) + '\n';
   if (prev === next) return 'up to date';
