@@ -124,7 +124,7 @@ function renderSingleView(
         card = queryFileSkeleton(store, filePaths[0]!, maxBytes);
       } else {
         const perFileCap = Math.max(320, Math.floor((maxBytes - (filePaths.length - 1) * 7) / filePaths.length));
-        card = filePaths.map((p) => queryFileSkeleton(store, p, perFileCap)).join('\n\n---\n\n');
+        card = filePaths.map((p) => queryFileSkeleton(store, p, perFileCap, { compact: true })).join('\n\n---\n\n');
       }
       break;
     case 'impact':

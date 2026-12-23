@@ -160,9 +160,11 @@ export function extractMarkdownFile(
 ): ExtractedFileRecord {
   const lines = source.split(/\r?\n/);
   const fm = parseFrontmatter(lines);
-  const isDecision =
-    relPath.replaceAll('\\', '/').toLowerCase() === '.besra/decisions.md' ||
-    /(^|\/)adr\//i.test(relPath.replaceAll('\\', '/'));
+  const posixRel = relPath.replaceAll('\\', '/');
+  const fileIsDecision =
+    posixRel.toLowerCase() === '.besra/decisions.md' ||
+    /(?:^|\/)adr\//i.test(posixRel) ||
+    /(?:^|\/)(?:adr|decisions?|architecture[_-]decisions)(?:[_.-]|\.md$)/i.test(posixRel);
 
   const docSections: ExtractedDocSection[] = [];
   const edges: ExtractedEdge[] = [];
@@ -185,6 +187,7 @@ export function extractMarkdownFile(
 
   const flushSection = (endLine: number): void => {
     if (!current) return;
+    const secIsDecision = fileIsDecision || /^ADR[-_ ]?\d+/i.test(current.heading);
     docSections.push({
       heading: current.heading,
       slug: current.slug,
@@ -193,7 +196,7 @@ export function extractMarkdownFile(
       endLine: Math.max(current.startLine, endLine),
       summary: current.summary ?? current.heading,
       status: fm.status,
-      isDecision,
+      isDecision: secIsDecision,
     });
     current = null;
   };
@@ -210,7 +213,7 @@ export function extractMarkdownFile(
     }
     if (inFence) continue;
 
-    const hMatch = /^(#{1,3})\s+(.+?)\s*#*$/.exec(trimmed);
+    const hMatch = /^(#{1,4})\s+(.+?)\s*#*$/.exec(trimmed);
     if (hMatch) {
       flushSection(i);
       const heading = stripInlineMarkdown(hMatch[2]!);
@@ -224,8 +227,8 @@ export function extractMarkdownFile(
       continue;
     }
 
-    if (current && !current.summary && trimmed.length > 0 && !trimmed.startsWith('<!--') && !trimmed.startsWith('|')) {
-      const cleaned = truncateSummary(trimmed);
+    if (current && !current.summary && trimmed.length > 0 && !trimmed.startsWith('<!--') && !/^\|[\s:-]+\|/.test(trimmed)) {
+      const cleaned = truncateSummary(trimmed.startsWith('|') ? trimmed.replace(/^\|+|\|+$/g, '').replace(/\s*\|\s*/g, ' — ') : trimmed);
       if (cleaned.length >= 6) {
         current.summary = cleaned;
       }
@@ -244,14 +247,16 @@ export function extractMarkdownFile(
       }
     }
 
-    // Backticked symbol/entity mentions -> confidence: 'inferred'
+    // Backticked symbol/entity mentions -> confidence: 'inferred' (deduped per section so intro mentions never swallow deep sections)
+    const secKeyPrefix = `${current?.startLine ?? 0}:`;
     backtickRe.lastIndex = 0;
     let bm: RegExpExecArray | null;
     while ((bm = backtickRe.exec(line)) !== null) {
       const token = bm[1]!.trim();
       const lower = token.toLowerCase();
-      if (STOPWORDS.has(lower) || seenExtracted.has(token) || seenInferred.has(token)) continue;
-      seenInferred.add(token);
+      const secTok = `${secKeyPrefix}${lower}`;
+      if (STOPWORDS.has(lower) || seenExtracted.has(token) || seenInferred.has(secTok)) continue;
+      seenInferred.add(secTok);
       edges.push({ toFqn: token, kind: 'documents', confidence: 'inferred', line: i + 1 });
     }
   }
@@ -267,7 +272,7 @@ export function extractMarkdownFile(
       endLine: Math.max(1, lines.length),
       summary: fm.summary ?? baseName,
       status: fm.status,
-      isDecision,
+      isDecision: fileIsDecision,
     });
   }
 

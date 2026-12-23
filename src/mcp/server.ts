@@ -95,11 +95,11 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   const defs: McpToolDefinition[] = [
     {
       name: 'arch_map',
-      description: 'Overview () / auto card (target) / multi-file skeletons (file + paths[]) / impact. <=4.5KB.',
+      description: 'Overview () / auto card (target) / multi-file skeletons (file + paths[]) / impact / docs. <=4.5KB.',
       inputSchema: {
         type: 'object',
         properties: {
-          mode: { type: 'string', enum: ['auto', 'compact', 'file', 'impact'] },
+          mode: { type: 'string', enum: ['auto', 'compact', 'file', 'impact', 'docs'] },
           target: { type: 'string' },
           paths: { type: 'array', items: { type: 'string' } },
           queries: { type: 'array', items: { type: 'object' } },

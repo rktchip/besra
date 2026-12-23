@@ -272,7 +272,7 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     const defs = getBesraToolDefinitions({ readOnly: false });
     const archDef = defs.find((d) => d.name === 'arch_map')!;
     const props = (archDef.inputSchema as { properties: Record<string, { enum?: string[] }> }).properties;
-    assert.deepEqual(props.mode?.enum, ['auto', 'compact', 'file', 'impact']);
+    assert.deepEqual(props.mode?.enum, ['auto', 'compact', 'file', 'impact', 'docs']);
     assert.ok('paths' in props);
 
     const { env } = makeTempEnv();
@@ -285,6 +285,7 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.ok(multi.text.includes('ts/src/dto/deal.ts'));
     assert.ok(multi.text.includes('php/app/Models/Deal.php'));
     assert.ok(multi.text.includes('sql/001_init_crm.sql'));
+    assert.equal(multi.text.includes('## Imports'), false, `multi-file compact skeleton should omit verbose Imports:\n${multi.text}`);
 
     const comma = await runArchMapTool(
       { mode: 'file', target: 'ts/src/dto/deal.ts, php/app/Models/Deal.php', cwd: MINI_CRM },
@@ -407,5 +408,55 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.ok(globRes.text.includes('DealModel.ts'), `Expected case-insensitive glob match:\n${globRes.text}`);
     assert.equal(globRes.text.includes('view_deal.png'), false, `Binary media should be excluded:\n${globRes.text}`);
     assert.equal(globRes.text.includes('OtherFile.ts'), false, `Placeholder "*" glob leaked unrelated files:\n${globRes.text}`);
+  });
+
+  it('fuses multi-signal per-file docs (ADRs + FTS5 + links), surfaces constant owners, and lists docs in SessionStart', async () => {
+    const repo = makeTempDir('besra-g10-docs-');
+    const { env } = makeTempEnv();
+    fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'lib'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'schema.sql'), 'CREATE TABLE deal (id INTEGER PRIMARY KEY, status INTEGER);\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'lib', 'domain.ts'),
+      'export const DEAL_STATUS = { OPEN: 1 };\nexport const DEAL_TYPE = { NEW: 1 };\nexport const SALE_DEAL_STATUS = { CLOSED: 7 };\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'docs', 'ARCHITECTURE_DECISIONS.md'),
+      '# ADRs\n## ADR-001: Deal Integer IDs\nDeals keep integer IDs for bookmarks.\n\n## ADR-002: Deal Sync\nDeal updates sync to tracker.\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'docs', 'LEGACY_BEHAVIOR.md'),
+      '# Legacy Behavior\n## Deal Display Helpers\nLegacy PHP formats deal dates in place.\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'docs', 'DATABASE_SCHEMA.md'),
+      '# DB Schema\nSee [schema](../schema.sql).\n\n## Core Tables\n| Table | Notes |\n|---|---|\n| `deal` | Canonical deal table |\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'docs', 'WORKING_PROCESS.md'),
+      '# Process\n## Migrations\nNever edit `deal` SQLite directly.\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'docs', 'OLD_SPEC.md'),
+      '---\nstatus: deprecated\n---\n# Old Deal Spec\nDeprecated deal notes.\n',
+      'utf8',
+    );
+
+    const card = await runArchMapTool({ target: 'Deal', cwd: repo }, { env });
+    assert.ok(card.text.includes('src/lib/domain.ts'), `Missing constant owner file:\n${card.text}`);
+    assert.ok(card.text.includes('docs/ARCHITECTURE_DECISIONS.md'), `Missing ADRs:\n${card.text}`);
+    assert.ok(card.text.includes('docs/LEGACY_BEHAVIOR.md'), `Missing FTS5-matched behavior doc:\n${card.text}`);
+    assert.ok(card.text.includes('docs/DATABASE_SCHEMA.md'), `Missing schema doc:\n${card.text}`);
+    assert.ok(card.text.includes('docs/WORKING_PROCESS.md'), `Missing workflow doc:\n${card.text}`);
+    assert.equal(card.text.includes('OLD_SPEC.md'), false, `Deprecated doc must not appear:\n${card.text}`);
+
+    const snap = await buildTurnZeroSnapshot(repo, { env });
+    assert.ok(snap.includes('docs:'), `SessionStart should list indexed docs:\n${snap}`);
+    assert.ok(snap.includes('docs/ARCHITECTURE_DECISIONS.md'), snap);
   });
 });

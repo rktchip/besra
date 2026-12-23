@@ -617,7 +617,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
   }
 
   const schemaLines = schemaEnts.map(
-    (e) => `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 10)}`,
+    (e) => `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 6)}`,
   );
 
   // Automatic cross-layer Schema Diff (eliminates manual SQL/PB/DTO field-by-field hunting).
@@ -647,17 +647,20 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     .filter((x) => x.fields.length > 0)
     .sort((a, b) => (LAYER_SORT[a.e.source_kind] ?? 9) - (LAYER_SORT[b.e.source_kind] ?? 9));
   if (layeredDefs.length >= 2) {
-    const countsSummary = layeredDefs
-      .slice(0, 5)
-      .map((x) => `${x.e.source_kind}(${x.e.name})=${x.fields.length}f`)
-      .join(' | ');
     const concreteDefs = layeredDefs.filter((x) => CONCRETE_SCHEMA_KINDS.has(x.e.source_kind));
     const diffPool = concreteDefs.length >= 2 ? concreteDefs : layeredDefs;
     const baseLayer =
       diffPool.find((x) => x.e.source_kind === 'pocketbase_collection') ??
       diffPool.find((x) => x.e.source_kind === 'sql_table') ??
       diffPool[0]!;
+    const baseShort =
+      baseLayer.e.source_kind === 'pocketbase_collection'
+        ? 'PB'
+        : baseLayer.e.source_kind === 'sql_table'
+          ? 'SQL'
+          : baseLayer.e.source_kind;
     const baseMap = new Map(baseLayer.fields.map((f) => [f.name.toLowerCase(), f]));
+    const exactMatchIds = new Set<string>();
     const diffs: string[] = [];
     for (const other of diffPool) {
       if (other === baseLayer) continue;
@@ -669,7 +672,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
         .filter(([k]) => !baseMap.has(k))
         .map(([, f]) => f.name);
       if (onlyBase.length === 0 && onlyOther.length === 0) {
-        diffs.push(`- ${other.e.source_kind}(${other.e.name}): ${baseLayer.fields.length}/${baseLayer.fields.length} exact match`);
+        exactMatchIds.add(`${other.e.source_kind}:${other.e.name}`);
         continue;
       }
       const isStoragePair =
@@ -689,15 +692,24 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       }
       diffs.push(`- ${baseLayer.e.source_kind} vs ${other.e.source_kind}(${other.e.name}): ${parts.join(' ; ')}`);
     }
-    if (diffs.length > 0) {
+    const countsSummary = layeredDefs
+      .slice(0, 5)
+      .map((x) => {
+        const eq = exactMatchIds.has(`${x.e.source_kind}:${x.e.name}`) ? ` (=${baseShort})` : '';
+        return `${x.e.source_kind}(${x.e.name})=${x.fields.length}f${eq}`;
+      })
+      .join(' | ');
+    if (diffs.length > 0 || exactMatchIds.size > 0) {
       schemaDiffLines.push(`- Counts: ${countsSummary}`);
       schemaDiffLines.push(...diffs.slice(0, 3));
     }
   }
 
-  const backendLines: string[] = backendModels.map(
-    (e) => `- [${e.lang} model] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 8)}`,
-  );
+  const dtoPreviewLimit = (n: number): number => (n <= 12 ? 8 : 4);
+  const backendLines: string[] = backendModels.map((e) => {
+    const f = parseFields(e.fields_json);
+    return `- [${e.lang} model] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(f, dtoPreviewLimit(f.length))}`;
+  });
   const seenBackend = new Set<string>(backendModels.map((m) => m.rel_path));
   // Surface exact-stem model/class symbols (e.g., Yii/Django/custom ActiveRecord models) automatically.
   const exactStemSyms = store.db
@@ -722,7 +734,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     }
   }
 
-  // Language-agnostic feature/route files matching this entity stem (TS/JS/Py/Go/etc.) with LOC sizes.
+  // Language-agnostic feature files matching this entity stem (skip route.ts already listed in ## Routes).
   const stemSlug = norm.replaceAll('_', '');
   const pluralSlug = stemSlug.endsWith('s') ? stemSlug : `${stemSlug}s`;
   const featureFiles = store.db
@@ -730,25 +742,66 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       `SELECT rel_path, lang, loc, layer FROM files
        WHERE (LOWER(rel_path) LIKE ? OR LOWER(rel_path) LIKE ?)
          AND layer NOT IN ('test', 'doc', 'schema')
+         AND LOWER(rel_path) NOT LIKE '%/route.%'
        ORDER BY
-         CASE WHEN LOWER(rel_path) LIKE '%/service%' OR LOWER(rel_path) LIKE '%/actions%' OR LOWER(rel_path) LIKE '%/queries%' OR LOWER(rel_path) LIKE '%/route%' THEN 0
-              WHEN LOWER(rel_path) LIKE 'src/app/%' OR LOWER(rel_path) LIKE 'src/features/%' THEN 1
+         CASE WHEN LOWER(rel_path) LIKE '%/service%' OR LOWER(rel_path) LIKE '%/actions%' OR LOWER(rel_path) LIKE '%/queries%' THEN 0
+              WHEN LOWER(rel_path) LIKE 'src/features/%' THEN 1
               ELSE 2 END,
          loc DESC
        LIMIT 10`,
     )
     .all(`%/${stemSlug}%`, `%/${pluralSlug}%`) as Array<{ rel_path: string; lang: string; loc: number; layer: string }>;
+  // Constant/enum owner files (e.g., src/lib/domain.ts exporting DEAL_STATUS, DEAL_TYPE, etc.)
+  const constOwnerLines: string[] = [];
+  if (stemSlug.length >= 3) {
+    const constOwners = store.db
+      .prepare(
+        `SELECT f.rel_path, f.lang, f.loc, f.layer, GROUP_CONCAT(s.name, ',') AS names, COUNT(*) AS cnt
+         FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE s.kind = 'constant' AND s.is_exported = 1 AND f.layer NOT IN ('test', 'doc', 'schema')
+           AND (LOWER(s.name) LIKE ? OR LOWER(s.name) LIKE ?)
+         GROUP BY f.id
+         HAVING COUNT(*) >= 2
+         ORDER BY cnt DESC, f.rel_path
+         LIMIT 2`,
+      )
+      .all(`${stemSlug}_%`, `%_${stemSlug}_%`) as Array<{
+      rel_path: string;
+      lang: string;
+      loc: number;
+      layer: string;
+      names: string;
+      cnt: number;
+    }>;
+    for (const co of constOwners) {
+      if (
+        seenBackend.has(co.rel_path) ||
+        dtoAndRoom.some((d) => d.rel_path === co.rel_path) ||
+        aiSchemas.some((a) => a.rel_path === co.rel_path)
+      ) {
+        continue;
+      }
+      seenBackend.add(co.rel_path);
+      const list = co.names.split(',').filter(Boolean);
+      const preview = list.slice(0, 2).join(', ') + (list.length > 2 ? `, +${list.length - 2}` : '');
+      constOwnerLines.push(`- [${co.lang} ${co.layer}] ${co.rel_path} (${co.loc}L; ${preview})`);
+    }
+  }
+  const coreFeatureLines: string[] = [];
   for (const ff of featureFiles) {
     if (seenBackend.has(ff.rel_path) || dtoAndRoom.some((d) => d.rel_path === ff.rel_path) || aiSchemas.some((a) => a.rel_path === ff.rel_path)) {
       continue;
     }
     seenBackend.add(ff.rel_path);
-    backendLines.push(`- [${ff.lang} ${ff.layer}] ${ff.rel_path} (${ff.loc}L)`);
+    coreFeatureLines.push(`- [${ff.lang} ${ff.layer}] ${ff.rel_path} (${ff.loc}L)`);
   }
+  // Place top 2 core feature files + constant owners right after backend model so domain.ts never hides behind +N.
+  backendLines.push(...coreFeatureLines.slice(0, 2), ...constOwnerLines, ...coreFeatureLines.slice(2));
 
-  const dtoLines: string[] = dtoAndRoom.map(
-    (e) => `- [${e.lang} ${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 8)}`,
-  );
+  const dtoLines: string[] = dtoAndRoom.map((e) => {
+    const f = parseFields(e.fields_json);
+    return `- [${e.lang} ${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(f, dtoPreviewLimit(f.length))}`;
+  });
   const seenClientRef = new Set<string>(dtoAndRoom.map((d) => `${d.rel_path}:${d.name}`));
   for (const r of refEdges) {
     if ((r.lang === 'kotlin' || r.lang === 'java' || r.lang === 'ts') && r.name) {
@@ -761,9 +814,10 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     }
   }
 
-  const aiLines: string[] = aiSchemas.map(
-    (e) => `- [ai_schema] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 8)}`,
-  );
+  const aiLines: string[] = aiSchemas.map((e) => {
+    const f = parseFields(e.fields_json);
+    return `- [ai_schema] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(f, dtoPreviewLimit(f.length))}`;
+  });
   const seenAi = new Set<string>(aiSchemas.map((a) => `${a.rel_path}:${a.name}`));
   for (const t of aiTools) {
     const k = `${t.rel_path}:${t.name}`;
@@ -785,7 +839,13 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     ...apiRouteLines.slice(1),
     ...pageRouteLines.slice(1),
   ];
-  const entPaths = [...new Set([...entRows.map((e) => e.rel_path), ...refEdges.map((r) => r.rel_path)])];
+  const entPaths = [
+    ...new Set([
+      ...entRows.map((e) => e.rel_path),
+      ...refEdges.map((r) => r.rel_path),
+      ...featureFiles.map((f) => f.rel_path),
+    ]),
+  ];
   const entFileIds =
     entPaths.length > 0
       ? (
@@ -795,22 +855,22 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
         ).map((r) => Number(r.id))
       : [];
   const entNames = [...new Set([target.trim(), ...entRows.map((e) => e.name)])];
-  const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 2, 72);
+  const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 5, 68);
   const linkedTests = queryLinkedTests(store, entFileIds, entPaths, entNames, [norm], 5);
 
   return packCardSections(
     `# Besra Entity: ${target} (stem: ${norm})`,
     [
-      { heading: 'Schema', priority: 1, minLines: 1, lines: schemaLines },
+      { heading: 'Schema', priority: 1, minLines: Math.min(schemaLines.length, 2), lines: schemaLines },
       { heading: 'Schema Diff', priority: 1, minLines: schemaDiffLines.length > 0 ? 2 : 0, lines: schemaDiffLines },
       { heading: 'Provider Meta', priority: 1, minLines: metaLines.length > 0 ? 1 : 0, lines: metaLines },
-      { heading: 'Relations', priority: 1, minLines: 5, lines: relLines },
-      { heading: 'Backend', priority: 2, minLines: 5, lines: backendLines },
-      { heading: 'DTOs & Clients', priority: 2, minLines: 3, lines: dtoLines },
-      { heading: 'AI Contracts', priority: 2, minLines: 2, lines: aiLines },
-      { heading: 'Why / Docs', priority: 2, minLines: whyDocs.length > 0 ? 1 : 0, lines: whyDocs },
+      { heading: 'Relations', priority: 1, minLines: 3, lines: relLines },
+      { heading: 'Backend', priority: 2, minLines: 4, lines: backendLines },
+      { heading: 'DTOs & Clients', priority: 2, minLines: 1, lines: dtoLines },
+      { heading: 'AI Contracts', priority: 2, minLines: 1, lines: aiLines },
+      { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 4), lines: whyDocs },
       { heading: 'Linked Tests', priority: 2, minLines: linkedTests.length > 0 ? 1 : 0, lines: linkedTests },
-      { heading: 'Routes', priority: 3, minLines: 2, lines: routeLines },
+      { heading: 'Routes', priority: 2, minLines: Math.min(routeLines.length, 2), lines: routeLines },
     ],
     maxBytes,
   );
@@ -900,34 +960,81 @@ interface WhyDocCandidate {
   isDecision: boolean;
 }
 
+function mergeDocSpans(spans: Array<{ start: number; end: number }>): string {
+  const sorted = [...spans].sort((a, b) => a.start - b.start);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const sp of sorted) {
+    const prev = merged[merged.length - 1];
+    if (prev && sp.start <= prev.end + 2) {
+      prev.end = Math.max(prev.end, sp.end);
+    } else {
+      merged.push({ ...sp });
+    }
+  }
+  return merged
+    .slice(0, 3)
+    .map((m) => `${m.start}-${m.end}`)
+    .join(',');
+}
+
+/**
+ * Multi-signal per-file grouped doc retrieval (zero LLM cost):
+ * fuses (1) explicit extracted links/@doc/applies_to, (2) per-section backtick mentions,
+ * (3) BM25 FTS5 doc_sections_fts matches, and (4) 1-hop community doc links.
+ * Groups by doc file so one long ADR file never crowds out other project docs.
+ */
 function queryWhyDocs(
   store: BesraStore,
   fileIds: readonly number[],
   symbolNames: readonly string[],
   entityNorms: readonly string[],
-  maxLines = 3,
-  maxSummaryLen = 96,
+  maxFiles = 5,
+  maxSummaryLen = 84,
 ): string[] {
   const relSet = new Set<string>();
+  const clusterIds = new Set<number>();
   if (fileIds.length > 0) {
     const rows = store.db
-      .prepare(`SELECT rel_path FROM files WHERE id IN (${fileIds.map(() => '?').join(',')})`)
-      .all(...fileIds) as Array<{ rel_path: string }>;
-    for (const r of rows) relSet.add(r.rel_path.toLowerCase());
+      .prepare(
+        `SELECT f.rel_path, c.cluster_id FROM files f
+         LEFT JOIN communities c ON c.file_id = f.id
+         WHERE f.id IN (${fileIds.map(() => '?').join(',')})`,
+      )
+      .all(...fileIds) as Array<{ rel_path: string; cluster_id: number | null }>;
+    for (const r of rows) {
+      relSet.add(r.rel_path.toLowerCase());
+      if (r.cluster_id !== null) clusterIds.add(Number(r.cluster_id));
+    }
   }
+
+  // Signal 4: high-degree hub sibling files inside the same Leiden community (Graphify-style community-doc bridge)
+  const expandedFileIds = new Set<number>(fileIds);
+  if (clusterIds.size > 0 && clusterIds.size <= 4) {
+    const cIds = [...clusterIds];
+    const sibRows = store.db
+      .prepare(
+        `SELECT c.file_id AS id FROM communities c JOIN files f ON f.id = c.file_id
+         WHERE c.cluster_id IN (${cIds.map(() => '?').join(',')}) AND f.layer NOT IN ('test', 'doc')
+         ORDER BY c.degree DESC LIMIT 24`,
+      )
+      .all(...cIds) as Array<{ id: number }>;
+    for (const r of sibRows) expandedFileIds.add(Number(r.id));
+  }
+
   const nameSet = new Set(symbolNames.map((n) => n.toLowerCase()).filter(Boolean));
   const normSet = new Set(entityNorms.map((n) => n.toLowerCase()).filter(Boolean));
+  const loweredNames = [...new Set([...symbolNames, ...entityNorms].map((n) => n.toLowerCase()).filter(Boolean))];
 
   const conditions: string[] = [];
   const params: Array<string | number> = [];
-  if (fileIds.length > 0) {
-    const ph = fileIds.map(() => '?').join(',');
+  const allFids = [...expandedFileIds];
+  if (allFids.length > 0) {
+    const ph = allFids.map(() => '?').join(',');
     conditions.push(`e.to_file_id IN (${ph})`);
-    params.push(...fileIds);
+    params.push(...allFids);
     conditions.push(`(e.from_file_id IN (${ph}) AND e.to_fqn LIKE 'doc:%')`);
-    params.push(...fileIds);
+    params.push(...allFids);
   }
-  const loweredNames = [...new Set([...symbolNames, ...entityNorms].map((n) => n.toLowerCase()).filter(Boolean))];
   if (loweredNames.length > 0) {
     conditions.push(`lower(e.to_fqn) IN (${loweredNames.map(() => '?').join(',')})`);
     params.push(...loweredNames);
@@ -937,129 +1044,240 @@ function queryWhyDocs(
     conditions.push(`lower(e.to_fqn) IN (${relList.map(() => '?').join(',')})`);
     params.push(...relList);
   }
-  if (conditions.length === 0) return [];
 
-  const docEdges = store.db
-    .prepare(
-      `SELECT e.from_file_id, e.to_file_id, e.to_fqn, e.confidence, e.line,
-              sf.rel_path AS from_path, sf.lang AS from_lang,
-              tf.rel_path AS to_path, tf.lang AS to_lang
-       FROM edges e
-       JOIN files sf ON sf.id = e.from_file_id
-       LEFT JOIN files tf ON tf.id = e.to_file_id
-       WHERE e.kind = 'documents' AND (${conditions.join(' OR ')})`,
-    )
-    .all(...params) as Array<{
-    from_file_id: number;
-    to_file_id: number | null;
-    to_fqn: string;
-    confidence: string;
-    line: number;
-    from_path: string;
-    from_lang: string;
-    to_path: string | null;
-    to_lang: string | null;
-  }>;
-  if (docEdges.length === 0) return [];
+  const docEdges =
+    conditions.length > 0
+      ? (store.db
+          .prepare(
+            `SELECT e.from_file_id, e.to_file_id, e.to_fqn, e.confidence, e.line,
+                    sf.rel_path AS from_path, sf.lang AS from_lang
+             FROM edges e
+             JOIN files sf ON sf.id = e.from_file_id
+             WHERE e.kind = 'documents' AND (${conditions.join(' OR ')})`,
+          )
+          .all(...params) as Array<{
+          from_file_id: number;
+          to_file_id: number | null;
+          to_fqn: string;
+          confidence: string;
+          line: number;
+          from_path: string;
+          from_lang: string;
+        }>)
+      : [];
 
+  interface SectionMatch {
+    heading: string;
+    summary: string;
+    startLine: number;
+    endLine: number;
+    confidence: 'extracted' | 'inferred';
+    isDecision: boolean;
+    directEdge: boolean;
+    rank: number;
+  }
+  interface FileGroup {
+    relPath: string;
+    hasExtracted: boolean;
+    hasDirect: boolean;
+    hasBacktick: boolean;
+    isDecision: boolean;
+    sections: Map<number, SectionMatch>;
+  }
+
+  const byFile = new Map<string, FileGroup>();
+  const addFileSection = (
+    docPath: string,
+    sec: { heading: string; summary: string; start_line: number; end_line: number; status: string; is_decision: number },
+    conf: 'extracted' | 'inferred',
+    directEdge: boolean,
+    backtick: boolean,
+    rank: number,
+  ): void => {
+    // Stale-doc protection: NEVER surface deprecated sections in Why / Docs.
+    if (sec.status === 'deprecated') return;
+    let grp = byFile.get(docPath);
+    if (!grp) {
+      grp = {
+        relPath: docPath,
+        hasExtracted: false,
+        hasDirect: false,
+        hasBacktick: false,
+        isDecision: false,
+        sections: new Map(),
+      };
+      byFile.set(docPath, grp);
+    }
+    if (conf === 'extracted') grp.hasExtracted = true;
+    if (directEdge) grp.hasDirect = true;
+    if (backtick) grp.hasBacktick = true;
+    if (sec.is_decision) grp.isDecision = true;
+    const prev = grp.sections.get(sec.start_line);
+    if (!prev || rank > prev.rank || (conf === 'extracted' && prev.confidence !== 'extracted')) {
+      grp.sections.set(sec.start_line, {
+        heading: sec.heading,
+        summary: sec.summary,
+        startLine: sec.start_line,
+        endLine: sec.end_line,
+        confidence: prev?.confidence === 'extracted' ? 'extracted' : conf,
+        isDecision: Boolean(sec.is_decision),
+        directEdge: Boolean(prev?.directEdge || directEdge),
+        rank: Math.max(prev?.rank ?? 0, rank),
+      });
+    }
+  };
+
+  // Load doc_sections for edge-referenced markdown files
   const docPathsNeeded = new Set<string>();
   for (const e of docEdges) {
     if (e.from_lang === 'markdown') docPathsNeeded.add(e.from_path);
     else if (e.to_fqn.startsWith('doc:')) docPathsNeeded.add(e.to_fqn.slice(4).split('#')[0]!);
   }
-  if (docPathsNeeded.size === 0) return [];
-  const dpList = [...docPathsNeeded];
-  const docSecs = store.db
-    .prepare(
-      `SELECT d.file_id, f.rel_path, d.heading, d.slug, d.start_line, d.end_line, d.summary, d.status, d.is_decision
-       FROM doc_sections d JOIN files f ON f.id = d.file_id
-       WHERE f.rel_path IN (${dpList.map(() => '?').join(',')})`,
-    )
-    .all(...dpList) as Array<{
-    file_id: number;
-    rel_path: string;
-    heading: string;
-    slug: string;
-    start_line: number;
-    end_line: number;
-    summary: string;
-    status: string;
-    is_decision: number;
-  }>;
-  const secsByPath = new Map<string, typeof docSecs>();
-  for (const s of docSecs) {
-    const list = secsByPath.get(s.rel_path) ?? [];
-    list.push(s);
-    secsByPath.set(s.rel_path, list);
+  if (docPathsNeeded.size > 0) {
+    const dpList = [...docPathsNeeded];
+    const docSecs = store.db
+      .prepare(
+        `SELECT f.rel_path, d.heading, d.slug, d.start_line, d.end_line, d.summary, d.status, d.is_decision
+         FROM doc_sections d JOIN files f ON f.id = d.file_id
+         WHERE f.rel_path IN (${dpList.map(() => '?').join(',')})`,
+      )
+      .all(...dpList) as Array<{
+      rel_path: string;
+      heading: string;
+      slug: string;
+      start_line: number;
+      end_line: number;
+      summary: string;
+      status: string;
+      is_decision: number;
+    }>;
+    const secsByPath = new Map<string, typeof docSecs>();
+    for (const s of docSecs) {
+      const list = secsByPath.get(s.rel_path) ?? [];
+      list.push(s);
+      secsByPath.set(s.rel_path, list);
+    }
+
+    const pickSec = (docPath: string, hintLine: number | null, hintSlug: string) => {
+      const list = secsByPath.get(docPath);
+      if (!list || list.length === 0) return undefined;
+      if (hintSlug) {
+        const bySlug = list.find((s) => s.slug === hintSlug.toLowerCase());
+        if (bySlug) return bySlug;
+      }
+      if (hintLine !== null) {
+        const byLine = list.find((s) => hintLine >= s.start_line && hintLine <= s.end_line);
+        if (byLine) return byLine;
+      }
+      return list.find((s) => s.status !== 'deprecated') ?? list[0];
+    };
+
+    for (const e of docEdges) {
+      const conf: 'extracted' | 'inferred' = e.confidence === 'inferred' ? 'inferred' : 'extracted';
+      if (e.from_lang === 'markdown') {
+        const pathPart = e.to_fqn.split('#')[0]!.toLowerCase();
+        const targetStem = normalizeEntityName(pathPart);
+        const directFileHit = e.to_file_id !== null && fileIds.includes(Number(e.to_file_id));
+        const communityFileHit = e.to_file_id !== null && expandedFileIds.has(Number(e.to_file_id));
+        const nameOrNormHit = relSet.has(pathPart) || nameSet.has(pathPart) || normSet.has(targetStem);
+        if (directFileHit || nameOrNormHit || communityFileHit) {
+          const chosen = pickSec(e.from_path, e.line, '');
+          if (chosen) {
+            const rank = directFileHit ? 80 : nameOrNormHit ? (conf === 'extracted' ? 95 : 70) : 30;
+            addFileSection(e.from_path, chosen, conf, directFileHit || conf === 'extracted', conf === 'inferred', rank);
+          }
+        }
+      } else if (e.to_fqn.startsWith('doc:')) {
+        const raw = e.to_fqn.slice(4);
+        const hashIdx = raw.indexOf('#');
+        const docPath = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+        const slug = hashIdx >= 0 ? raw.slice(hashIdx + 1) : '';
+        if (fileIds.includes(Number(e.from_file_id)) || relSet.has(e.from_path.toLowerCase())) {
+          const chosen = pickSec(docPath, null, slug);
+          if (chosen) addFileSection(docPath, chosen, 'extracted', true, false, 110);
+        }
+      }
+    }
   }
 
-  const hits = new Map<string, WhyDocCandidate>();
-  const addCandidate = (
-    docPath: string,
-    hintLine: number | null,
-    hintSlug: string,
-    confidence: 'extracted' | 'inferred',
-  ): void => {
-    const list = secsByPath.get(docPath);
-    if (!list || list.length === 0) return;
-    let chosen = hintSlug ? list.find((s) => s.slug === hintSlug.toLowerCase()) : undefined;
-    if (!chosen && hintLine !== null) {
-      chosen = list.find((s) => hintLine >= s.start_line && hintLine <= s.end_line);
+  // Signal 3: BM25 FTS5 search over doc_sections_fts (catches ADRs, legacy specs, & behavior docs without hyperlinks)
+  const ftsTokens = new Set<string>();
+  for (const n of entityNorms) {
+    const clean = n.replace(/[^a-z0-9_]/gi, '').toLowerCase();
+    if (clean.length >= 3) {
+      ftsTokens.add(clean);
+      if (!clean.endsWith('s')) ftsTokens.add(`${clean}s`);
     }
-    if (!chosen) chosen = list.find((s) => s.status !== 'deprecated') ?? list[0]!;
-    // Stale-doc protection: NEVER surface deprecated sections in Why / Docs.
-    if (chosen.status === 'deprecated') return;
+  }
+  for (const s of symbolNames) {
+    const clean = s.replace(/[^a-z0-9_]/gi, '').toLowerCase();
+    if (clean.length >= 4 && !/^(index|route|service|queries|actions|model|schema|types?)$/.test(clean)) {
+      ftsTokens.add(clean);
+    }
+  }
+  if (ftsTokens.size > 0) {
+    const ftsQuery = [...ftsTokens].slice(0, 6).map((t) => `"${t}"`).join(' OR ');
+    try {
+      const ftsHits = store.db
+        .prepare(
+          `SELECT d.rel_path, ds.heading, ds.start_line, ds.end_line, ds.summary, ds.status, ds.is_decision
+           FROM doc_sections_fts d
+           JOIN doc_sections ds ON ds.id = d.section_id
+           WHERE doc_sections_fts MATCH ? AND ds.status != 'deprecated'
+           ORDER BY ds.is_decision DESC, bm25(doc_sections_fts) ASC
+           LIMIT 24`,
+        )
+        .all(ftsQuery) as Array<{
+        rel_path: string;
+        heading: string;
+        start_line: number;
+        end_line: number;
+        summary: string;
+        status: string;
+        is_decision: number;
+      }>;
+      for (const h of ftsHits) {
+        const headingMatches = [...ftsTokens].some((t) => h.heading.toLowerCase().includes(t));
+        addFileSection(h.rel_path, h, 'inferred', false, false, headingMatches ? 90 : 50);
+      }
+    } catch {
+      // Ignore FTS parse issues cleanly
+    }
+  }
 
-    const key = `${docPath}:${chosen.start_line}`;
-    const prev = hits.get(key);
-    if (prev && (prev.confidence === 'extracted' || confidence === 'inferred')) return;
-    const clipped =
-      chosen.summary.length > maxSummaryLen
-        ? `${chosen.summary.slice(0, maxSummaryLen - 3).trimEnd()}...`
-        : chosen.summary;
-    hits.set(key, {
-      relPath: docPath,
-      startLine: chosen.start_line,
-      endLine: chosen.end_line,
-      summary: clipped,
-      confidence,
-      isDecision: Boolean(chosen.is_decision),
-    });
+  if (byFile.size === 0) return [];
+
+  const hasNonReadme = [...byFile.keys()].some((p) => !/^readme\.md$/i.test(p));
+  const scoreGroup = (g: FileGroup): number => {
+    let score = 0;
+    if (g.hasExtracted) score += 100;
+    if (g.isDecision) score += 45;
+    if (g.hasBacktick) score += 30;
+    score += Math.min(4, g.sections.size) * 15;
+    if (hasNonReadme && /^readme\.md$/i.test(g.relPath)) score -= 80;
+    return score;
   };
 
-  for (const e of docEdges) {
-    const conf: 'extracted' | 'inferred' = e.confidence === 'inferred' ? 'inferred' : 'extracted';
-    if (e.from_lang === 'markdown') {
-      const raw = e.to_fqn;
-      const pathPart = raw.split('#')[0]!.toLowerCase();
-      const targetStem = normalizeEntityName(pathPart);
-      const matches =
-        (e.to_file_id !== null && fileIds.includes(Number(e.to_file_id))) ||
-        relSet.has(pathPart) ||
-        nameSet.has(pathPart) ||
-        normSet.has(targetStem);
-      if (matches) {
-        addCandidate(e.from_path, e.line, '', conf);
+  return [...byFile.values()]
+    .sort((a, b) => scoreGroup(b) - scoreGroup(a) || a.relPath.localeCompare(b.relPath))
+    .slice(0, maxFiles)
+    .map((g) => {
+      const secs = [...g.sections.values()].sort((a, b) => b.rank - a.rank || a.startLine - b.startLine);
+      const topSecs = secs.slice(0, 3);
+      const conf: 'extracted' | 'inferred' = g.hasExtracted ? 'extracted' : 'inferred';
+      const spans = mergeDocSpans(topSecs.map((s) => ({ start: s.startLine, end: s.endLine })));
+      let desc: string;
+      if (topSecs.length === 1) {
+        desc = topSecs[0]!.summary;
+      } else {
+        const heads = [...new Set(topSecs.map((s) => s.heading.replace(/\s*\([^)]*\)\s*/g, ' ').trim()))];
+        desc = heads.join('; ');
       }
-    } else if (e.to_fqn.startsWith('doc:')) {
-      const raw = e.to_fqn.slice(4);
-      const hashIdx = raw.indexOf('#');
-      const docPath = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
-      const slug = hashIdx >= 0 ? raw.slice(hashIdx + 1) : '';
-      if (fileIds.includes(Number(e.from_file_id)) || relSet.has(e.from_path.toLowerCase())) {
-        addCandidate(docPath, null, slug, 'extracted');
+      if (desc.length > maxSummaryLen) {
+        desc = `${desc.slice(0, maxSummaryLen - 3).trimEnd()}...`;
       }
-    }
-  }
-
-  return [...hits.values()]
-    .sort((a, b) => {
-      if (a.confidence !== b.confidence) return a.confidence === 'extracted' ? -1 : 1;
-      if (a.isDecision !== b.isDecision) return a.isDecision ? -1 : 1;
-      return a.relPath.localeCompare(b.relPath) || a.startLine - b.startLine;
-    })
-    .slice(0, maxLines)
-    .map((h) => `- [${h.confidence}] ${h.relPath}:${h.startLine}-${h.endLine} — "${h.summary}"`);
+      return `- [${conf}] ${g.relPath}:${spans} — "${desc}"`;
+    });
 }
 
 export function queryLinkedTests(
@@ -1495,37 +1713,41 @@ export function queryPath(store: BesraStore, target: string, maxBytes: number): 
   );
 }
 
-export function queryFileSkeleton(store: BesraStore, target: string, maxBytes: number): string {
+export function queryFileSkeleton(
+  store: BesraStore,
+  target: string,
+  maxBytes: number,
+  opts?: { compact?: boolean },
+): string {
   const norm = target.trim().replaceAll('\\', '/').replace(/^\.\//, '');
   const lower = norm.toLowerCase();
-  const files = store.db
-    .prepare('SELECT id, rel_path, lang, loc, layer, parse_error FROM files')
-    .all() as Array<{
-    id: number;
-    rel_path: string;
-    lang: string;
-    loc: number;
-    layer: string;
-    parse_error: string | null;
-  }>;
-
-  const matched =
-    files.find((f) => f.rel_path.toLowerCase() === lower) ??
-    files.find((f) => f.rel_path.toLowerCase().endsWith(`/${lower}`)) ??
-    files.find((f) => f.rel_path.toLowerCase().split('/').pop() === lower);
+  const baseName = lower.split('/').pop() ?? lower;
+  const matched = store.db
+    .prepare(
+      `SELECT id, rel_path, lang, loc, layer, parse_error FROM files
+       WHERE lower(rel_path) = ? OR lower(rel_path) LIKE ? OR lower(rel_path) = ?
+       ORDER BY (lower(rel_path) = ?) DESC, (lower(rel_path) LIKE ?) DESC, length(rel_path) ASC
+       LIMIT 1`,
+    )
+    .get(lower, `%/${lower}`, baseName, lower, `%/${lower}`) as
+    | { id: number; rel_path: string; lang: string; loc: number; layer: string; parse_error: string | null }
+    | undefined;
 
   if (!matched) {
     return `# Besra File: ${target}\nNo indexed file matched "${target}".`;
   }
 
-  const imports = store.db
-    .prepare(
-      `SELECT e.line, e.to_fqn, tf.rel_path AS target_path
-       FROM edges e LEFT JOIN files tf ON tf.id = e.to_file_id
-       WHERE e.from_file_id = ? AND e.kind = 'imports'
-       ORDER BY e.line, e.to_fqn LIMIT 20`,
-    )
-    .all(Number(matched.id)) as Array<{ line: number; to_fqn: string; target_path: string | null }>;
+  const compact = Boolean(opts?.compact);
+  const imports = compact
+    ? []
+    : (store.db
+        .prepare(
+          `SELECT e.line, e.to_fqn, tf.rel_path AS target_path
+           FROM edges e LEFT JOIN files tf ON tf.id = e.to_file_id
+           WHERE e.from_file_id = ? AND e.kind = 'imports'
+           ORDER BY e.line, e.to_fqn LIMIT 20`,
+        )
+        .all(Number(matched.id)) as Array<{ line: number; to_fqn: string; target_path: string | null }>);
 
   const symbols = store.db
     .prepare(
@@ -1545,18 +1767,25 @@ export function queryFileSkeleton(store: BesraStore, target: string, maxBytes: n
     .prepare('SELECT line, io_kind, snippet FROM loop_io_sites WHERE file_id = ? ORDER BY line LIMIT 8')
     .all(Number(matched.id)) as Array<{ line: number; io_kind: string; snippet: string }>;
 
+  const sigLimit = compact ? 68 : 90;
   const sections: CardSection[] = [
-    {
-      heading: 'Imports',
-      priority: 2,
-      minLines: imports.length > 0 ? 1 : 0,
-      lines: imports.map((i) => `- L${i.line}: ${i.target_path ?? i.to_fqn}`),
-    },
+    ...(compact
+      ? []
+      : [
+          {
+            heading: 'Imports',
+            priority: 2,
+            minLines: imports.length > 0 ? 1 : 0,
+            lines: imports.map((i) => `- L${i.line}: ${i.target_path ?? i.to_fqn}`),
+          },
+        ]),
     {
       heading: 'Symbols',
       priority: 1,
-      minLines: Math.min(symbols.length, 6),
-      lines: symbols.map((s) => `- [${s.kind}] ${s.name} [${s.start_line}-${s.end_line}] :: ${s.signature.slice(0, 90)}`),
+      minLines: Math.min(symbols.length, compact ? 10 : 6),
+      lines: symbols.map(
+        (s) => `- [${s.kind}] ${s.name} [${s.start_line}-${s.end_line}] :: ${s.signature.replace(/\s+/g, ' ').trim().slice(0, sigLimit)}`,
+      ),
     },
     {
       heading: 'Warnings',
@@ -1620,14 +1849,14 @@ export function queryAuto(
       .stmt('SELECT kind, name, start_line, end_line, signature FROM symbols WHERE file_id = ? ORDER BY start_line LIMIT 12')
       .all(Number(fRow.id)) as Array<{ kind: string; name: string; start_line: number; end_line: number; signature: string }>;
     const callers = queryDirectCallers(store, Number(fRow.id));
-    const whyDocs = queryWhyDocs(store, [Number(fRow.id)], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 3, 88);
+    const whyDocs = queryWhyDocs(store, [Number(fRow.id)], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 4, 80);
     const linkedTests = queryLinkedTests(store, [Number(fRow.id)], [fRow.rel_path], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 3);
     return packCardSections(
       `# Besra Auto: ${fRow.rel_path} (${fRow.lang}, ${fRow.loc}L, ${fRow.layer})`,
       [
         { heading: 'Symbols', priority: 1, minLines: Math.min(syms.length, 6), lines: syms.map((s) => `- [${s.kind}] ${s.name} [${s.start_line}-${s.end_line}] :: ${s.signature.slice(0, 72)}`) },
         { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
-        { heading: 'Why / Docs', priority: 2, minLines: 0, lines: whyDocs },
+        { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
         { heading: 'Linked Tests', priority: 2, minLines: 0, lines: linkedTests },
       ],
       maxBytes,
@@ -1656,14 +1885,14 @@ export function queryAuto(
     | undefined;
   if (symHit) {
     const callers = queryDirectCallers(store, Number(symHit.file_id));
-    const whyDocs = queryWhyDocs(store, [Number(symHit.file_id)], [symHit.name], [], 3, 88);
+    const whyDocs = queryWhyDocs(store, [Number(symHit.file_id)], [symHit.name], [], 4, 80);
     const linkedTests = queryLinkedTests(store, [Number(symHit.file_id)], [symHit.rel_path], [symHit.name], [], 3);
     return packCardSections(
       `# Besra Auto: ${symHit.name} (${symHit.kind} @ ${symHit.rel_path}:${symHit.start_line}-${symHit.end_line})`,
       [
         { heading: 'Definition', priority: 1, minLines: 1, lines: [`- \`${symHit.signature}\``] },
         { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
-        { heading: 'Why / Docs', priority: 2, minLines: 0, lines: whyDocs },
+        { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
         { heading: 'Linked Tests', priority: 2, minLines: 0, lines: linkedTests },
       ],
       maxBytes,
