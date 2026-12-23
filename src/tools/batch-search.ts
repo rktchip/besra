@@ -121,10 +121,14 @@ export async function runBatchSearchTool(
           rawType === 'rg' || rawType === 'grep' || rawType === 'ripgrep'
             ? { ...q, type: 'regex' as const }
             : q;
-        // Accept `glob` as an alias for `pattern` on type:"glob" queries and default globs to case-insensitive.
+        // Accept `glob` as an alias for `pattern` on type:"glob" queries (even when models pass placeholder "*"/"**/*")
+        // and default globs to case-insensitive.
+        const rawPat = typeof qRec.pattern === 'string' ? qRec.pattern.trim() : '';
+        const rawGlob = typeof qRec.glob === 'string' ? qRec.glob.trim() : '';
+        const isPlaceholderPat = !rawPat || rawPat === '*' || rawPat === '**/*';
         const withPattern =
-          nextQ.type === 'glob' && (!qRec.pattern || !qRec.pattern.trim()) && typeof qRec.glob === 'string' && qRec.glob.trim()
-            ? { ...nextQ, pattern: qRec.glob, glob: undefined }
+          nextQ.type === 'glob' && isPlaceholderPat && rawGlob && rawGlob !== '*' && rawGlob !== '**/*'
+            ? { ...nextQ, pattern: rawGlob, glob: undefined }
             : nextQ;
         return withPattern.type === 'glob' && withPattern.caseSensitive === undefined
           ? { ...withPattern, caseSensitive: false }

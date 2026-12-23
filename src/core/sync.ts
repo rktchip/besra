@@ -257,7 +257,7 @@ function getGitDirtyPaths(repoRoot: string, bypassCache = false): { head: string
   }
 }
 
-const INDEX_SCHEMA_VERSION = '4';
+const INDEX_SCHEMA_VERSION = '5';
 const inFlightSyncByKey = new Map<string, Promise<SyncResult>>();
 
 export interface SyncProgressEvent {

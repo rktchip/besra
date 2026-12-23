@@ -367,11 +367,17 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     const repo = makeTempDir('besra-g10-routes-');
     const { env } = makeTempEnv();
     fs.mkdirSync(path.join(repo, 'src', 'app', 'api', 'deal'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'app', '(app)', 'deal', '[id]'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'tests', 'e2e'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'public', 'icons'), { recursive: true });
     fs.writeFileSync(
       path.join(repo, 'src', 'app', 'api', 'deal', 'route.ts'),
       'export async function GET() { return Response.json({}); }\nexport const POST = async () => Response.json({});\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app', '(app)', 'deal', '[id]', 'page.tsx'),
+      'export default function DealPage() { return null; }\n',
       'utf8',
     );
     fs.writeFileSync(
@@ -382,17 +388,24 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     fs.writeFileSync(path.join(repo, 'public', 'icons', 'view_deal.png'), 'PNGDATA', 'utf8');
     fs.writeFileSync(path.join(repo, 'schema.sql'), 'CREATE TABLE deal (id INTEGER PRIMARY KEY);\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'DealModel.ts'), 'export interface DealDto { id: number; }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'OtherFile.ts'), 'export const other = 1;\n', 'utf8');
 
     const card = await runArchMapTool({ target: 'Deal', cwd: repo }, { env });
     assert.ok(card.text.includes('GET /api/deal'), card.text);
     assert.ok(card.text.includes('POST /api/deal'), card.text);
+    assert.ok(card.text.includes('PAGE /deal/[id]'), card.text);
     assert.equal(card.text.includes('/api/deal/999/quick-view'), false, `E2E test call polluted routes:\n${card.text}`);
 
     const globRes = await runBatchSearchTool({
       cwd: repo,
-      queries: [{ type: 'glob', pattern: '*deal*' }],
+      queries: [
+        { type: 'glob', pattern: '*deal*' },
+        // Placeholder pattern:"*" with real glob:"*deal*" must promote glob -> pattern instead of matching everything.
+        { type: 'glob', pattern: '*', glob: '*deal*' },
+      ],
     });
     assert.ok(globRes.text.includes('DealModel.ts'), `Expected case-insensitive glob match:\n${globRes.text}`);
     assert.equal(globRes.text.includes('view_deal.png'), false, `Binary media should be excluded:\n${globRes.text}`);
+    assert.equal(globRes.text.includes('OtherFile.ts'), false, `Placeholder "*" glob leaked unrelated files:\n${globRes.text}`);
   });
 });

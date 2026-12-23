@@ -478,13 +478,13 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     edge_kind: string;
   }>;
 
-  // Routes touching the entity
+  // Routes touching the entity (API routes first, then UI PAGE routes)
   const routeRows = store.db
     .prepare(
       `SELECT DISTINCT f.rel_path, f.lang, s.name, s.signature, s.start_line
        FROM symbols s JOIN files f ON f.id = s.file_id
        WHERE s.kind = 'route' AND (lower(s.name) LIKE ? OR lower(s.signature) LIKE ? OR lower(f.rel_path) LIKE ?)
-       ORDER BY f.lang, f.rel_path, s.start_line LIMIT 12`,
+       ORDER BY CASE WHEN s.signature LIKE 'PAGE %' THEN 1 ELSE 0 END, f.lang, f.rel_path, s.start_line LIMIT 16`,
     )
     .all(`%${norm}%`, `%${norm}%`, `%${norm}%`) as Array<{
     rel_path: string;
@@ -675,7 +675,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       const isStoragePair =
         (baseLayer.e.source_kind === 'pocketbase_collection' || baseLayer.e.source_kind === 'sql_table') &&
         (other.e.source_kind === 'pocketbase_collection' || other.e.source_kind === 'sql_table');
-      const maxBasePreview = isStoragePair ? 16 : 8;
+      const maxBasePreview = isStoragePair ? 24 : 8;
       const parts: string[] = [];
       if (onlyBase.length > 0) {
         const preview =
@@ -772,7 +772,19 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     aiLines.push(`- [ai_tool] ${t.name} (${t.rel_path}:${t.start_line})`);
   }
 
-  const routeLines = routeRows.map((r) => `- [${r.lang}] ${r.signature || r.name} (${r.rel_path}:${r.start_line})`);
+  const apiRouteLines = routeRows
+    .filter((r) => !r.signature.startsWith('PAGE '))
+    .map((r) => `- [${r.lang}] ${r.signature || r.name} (${r.rel_path}:${r.start_line})`);
+  const pageRouteLines = routeRows
+    .filter((r) => r.signature.startsWith('PAGE '))
+    .map((r) => `- [${r.lang}] ${r.signature || r.name} (${r.rel_path}:${r.start_line})`);
+  // Interleave top API + top PAGE route so both API endpoints and App Router route groups appear immediately.
+  const routeLines = [
+    ...apiRouteLines.slice(0, 2),
+    ...pageRouteLines.slice(0, 1),
+    ...apiRouteLines.slice(2),
+    ...pageRouteLines.slice(1),
+  ];
   const entPaths = [...new Set([...entRows.map((e) => e.rel_path), ...refEdges.map((r) => r.rel_path)])];
   const entFileIds =
     entPaths.length > 0

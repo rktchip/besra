@@ -341,6 +341,12 @@ export function extractTsFile(
   const appRoutePath = appRouteMatch?.[1]
     ? `/${appRouteMatch[1].replace(/(?:^|\/)\([^/]+\)/g, '').replace(/^\/+|\/+$/g, '')}`
     : null;
+  const appPageMatch = !isTestFile ? /(?:^|\/)app\/(.+?)\/page\.[cm]?[jt]sx?$/i.exec(relPath) : null;
+  if (appPageMatch?.[1]) {
+    const cleanPage = `/${appPageMatch[1].replace(/(?:^|\/)\([^/]+\)/g, '').replace(/^\/+|\/+$/g, '')}`;
+    const sig = `PAGE ${cleanPage}`;
+    symbols.push({ fqn: `${relPath}#${sig}`, name: sig, kind: 'route', signature: sig, startLine: 1, endLine: 1, isExported: true, loc: 1 });
+  }
   const seenEnvKeys = new Set<string>();
   const seenCallEdges = new Set<string>();
   const classMethodNames = new Set<string>();
