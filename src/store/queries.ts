@@ -780,9 +780,9 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     .map((r) => `- [${r.lang}] ${r.signature || r.name} (${r.rel_path}:${r.start_line})`);
   // Interleave top API + top PAGE route so both API endpoints and App Router route groups appear immediately.
   const routeLines = [
-    ...apiRouteLines.slice(0, 2),
+    ...apiRouteLines.slice(0, 1),
     ...pageRouteLines.slice(0, 1),
-    ...apiRouteLines.slice(2),
+    ...apiRouteLines.slice(1),
     ...pageRouteLines.slice(1),
   ];
   const entPaths = [...new Set([...entRows.map((e) => e.rel_path), ...refEdges.map((r) => r.rel_path)])];
