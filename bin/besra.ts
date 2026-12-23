@@ -466,8 +466,44 @@ async function main(): Promise<void> {
     if (cmd === 'doctor') {
       const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
       const fastKernel = args.includes('--fast-kernel') ? true : undefined;
-      const report = await runBesraDoctor({ cwd, fastKernel });
-      process.stdout.write(`${report.lines.join('\n')}\n`);
+      const forceIndex = args.includes('--index');
+      const isTty = Boolean(process.stdout.isTTY);
+      let lastPct = -1;
+      const clearProgress = (): void => {
+        if (isTty && lastPct >= 0) {
+          process.stdout.write('\r\x1b[K');
+          lastPct = -1;
+        }
+      };
+      const report = await runBesraDoctor({
+        cwd,
+        fastKernel,
+        forceIndex,
+        onLine: (line) => {
+          clearProgress();
+          process.stdout.write(`${line}\n`);
+        },
+        onProgress: (ev) => {
+          if (ev.phase === 'parse' && ev.total && ev.total > 0) {
+            const pct = Math.min(100, Math.floor(((ev.current ?? 0) / ev.total) * 100));
+            if (isTty) {
+              lastPct = pct;
+              process.stdout.write(`\rbenchmarking cold index... ${ev.current}/${ev.total} (${pct}%)\x1b[K`);
+            } else if (pct >= lastPct + 20) {
+              lastPct = pct;
+              process.stdout.write(`benchmarking cold index... ${ev.current}/${ev.total} (${pct}%)\n`);
+            }
+          } else if (ev.phase === 'link' || ev.phase === 'communities') {
+            if (isTty) {
+              lastPct = 100;
+              process.stdout.write(`\rbenchmarking cold index... ${ev.label ?? ev.phase}\x1b[K`);
+            }
+          } else if (ev.phase === 'done') {
+            clearProgress();
+          }
+        },
+      });
+      clearProgress();
       process.exitCode = report.ok ? 0 : 1;
       return;
     }

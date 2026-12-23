@@ -341,6 +341,7 @@ $clineCfg = ""
 if ($env:APPDATA) {
   $clineCfg = Join-Path $env:APPDATA "Code\User\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json"
 }
+$hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } elseif ($env:LOCALAPPDATA -and (Test-Path "$env:LOCALAPPDATA\hermes")) { "$env:LOCALAPPDATA\hermes" } else { "$userHome\.hermes" }
 $agentDefs = @(
   [pscustomobject]@{ Id = "antigravity"; Name = "Antigravity";     Format = "json";     Key = "mcpServers"; Config = "$userHome\.gemini\config\mcp_config.json"; Detect = @("$userHome\.gemini\config", "$userHome\.gemini\antigravity", "$env:LOCALAPPDATA\agy\bin\agy.exe"); Cmd = "agy" }
   [pscustomobject]@{ Id = "claude";      Name = "Claude Code";     Format = "json";     Key = "mcpServers"; Config = "$userHome\.claude.json";                   Detect = @("$userHome\.claude", "$userHome\.claude.json"); Cmd = "claude" }
@@ -352,7 +353,7 @@ $agentDefs = @(
   [pscustomobject]@{ Id = "continue";    Name = "Continue";        Format = "json";     Key = "mcpServers"; Config = "$userHome\.continue\config.json";          Detect = @("$userHome\.continue"); Cmd = "" }
   [pscustomobject]@{ Id = "kiro";        Name = "Kiro";            Format = "json";     Key = "mcpServers"; Config = "$userHome\.kiro\settings\mcp.json";        Detect = @("$userHome\.kiro"); Cmd = "kiro" }
   [pscustomobject]@{ Id = "cline";       Name = "Cline (VS Code)"; Format = "json";     Key = "mcpServers"; Config = $clineCfg;                                Detect = @(if ($env:APPDATA) { "$env:APPDATA\Code\User\globalStorage\saoudrizwan.claude-dev" } else { "" }); Cmd = "" }
-  [pscustomobject]@{ Id = "hermes";      Name = "Hermes Agent";    Format = "yaml";     Key = "mcp_servers"; Config = "$userHome\.hermes\config.yaml";          Detect = @("$userHome\.hermes"); Cmd = "hermes" }
+  [pscustomobject]@{ Id = "hermes";      Name = "Hermes Agent";    Format = "yaml";     Key = "mcp_servers"; Config = (Join-Path $hermesHome "config.yaml"); Detect = @($hermesHome, "$userHome\.hermes"); Cmd = "hermes" }
 )
 
 function Test-AgentDetected($Def) {

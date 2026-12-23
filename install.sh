@@ -121,7 +121,7 @@ const defs = [
   { id: 'opencode', format: 'opencode', key: 'mcp', cfg: path.join(home, '.config', 'opencode', 'opencode.json'), detect: [path.join(home, '.config', 'opencode'), path.join(home, '.opencode')] },
   { id: 'continue', format: 'json', key: 'mcpServers', cfg: path.join(home, '.continue', 'config.json'), detect: [path.join(home, '.continue')] },
   { id: 'kiro', format: 'json', key: 'mcpServers', cfg: path.join(home, '.kiro', 'settings', 'mcp.json'), detect: [path.join(home, '.kiro')] },
-  { id: 'hermes', format: 'yaml', key: 'mcp_servers', cfg: path.join(home, '.hermes', 'config.yaml'), detect: [path.join(home, '.hermes')] },
+  { id: 'hermes', format: 'yaml', key: 'mcp_servers', cfg: path.join(process.env.HERMES_HOME || path.join(home, '.hermes'), 'config.yaml'), detect: [process.env.HERMES_HOME || path.join(home, '.hermes'), path.join(home, '.hermes')] },
 ];
 
 const validIds = new Set(defs.map((d) => d.id));

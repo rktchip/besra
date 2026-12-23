@@ -304,6 +304,16 @@ function writeHermesYaml(
   return { client: 'hermes', path: filePath, action: existed ? 'updated' : 'created' };
 }
 
+function resolveHermesConfigPath(homeDir: string, env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env.HERMES_HOME?.trim();
+  if (fromEnv) return path.join(fromEnv, 'config.yaml');
+  if (process.platform === 'win32' && env.LOCALAPPDATA) {
+    const localHermes = path.join(env.LOCALAPPDATA, 'hermes');
+    if (fs.existsSync(localHermes)) return path.join(localHermes, 'config.yaml');
+  }
+  return path.join(homeDir, '.hermes', 'config.yaml');
+}
+
 export function syncGlobalAgentConfigs(
   entryScript: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -325,7 +335,7 @@ export function syncGlobalAgentConfigs(
   for (const client of new Set(chosen)) {
     const spec = CLIENT_SPECS[client];
     if (spec.mcpScope !== 'home' || !spec.mcpPath) continue;
-    const targetCfg = path.join(homeDir, spec.mcpPath);
+    const targetCfg = client === 'hermes' ? resolveHermesConfigPath(homeDir, env) : path.join(homeDir, spec.mcpPath);
     // Preserve existing user server flags (--readonly, --fast-kernel, --local-llm).
     let readOnly = false;
     let fastKernel = false;
@@ -454,7 +464,7 @@ export async function runBesraInit(
     files.push(writeFencedMarkdown(path.join(repoRoot, spec.rulePath), clientTpl, client, spec.rulePrefix ?? ''));
     if (clientMode === 'mcp' && spec.mcpPath) {
       const baseDir = spec.mcpScope === 'home' ? homeDir : repoRoot;
-      const cfgPath = path.join(baseDir, spec.mcpPath);
+      const cfgPath = client === 'hermes' ? resolveHermesConfigPath(homeDir, env) : path.join(baseDir, spec.mcpPath);
       if (spec.mcpFormat === 'toml') {
         files.push(writeCodexToml(cfgPath, mcpEntry));
       } else if (spec.mcpFormat === 'yaml') {

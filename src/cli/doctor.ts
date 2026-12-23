@@ -7,7 +7,7 @@ import { probeRustKernel } from '../adapters/rust-kernel.js';
 import { closeStore } from '../adapters/sqlite-store.js';
 import { loadBesraConfig } from '../core/config.js';
 import { getBesraDataDir, normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
-import { ensureRepoSynced, invalidateSyncCache } from '../core/sync.js';
+import { ensureRepoSynced, invalidateSyncCache, type SyncProgressEvent } from '../core/sync.js';
 import { detectActiveProviders } from '../extractors/entities/registry.js';
 import { verifyAllWasmGrammars } from '../extractors/wasm-loader.js';
 
@@ -18,6 +18,24 @@ export interface DoctorReport {
   lazySyncMs: number;
   fastKernelEnabled: boolean;
   fastKernelAvailable: boolean;
+}
+
+const REPO_MARKERS = [
+  '.git',
+  'package.json',
+  'pyproject.toml',
+  'setup.py',
+  'Cargo.toml',
+  'go.mod',
+  'composer.json',
+  'pom.xml',
+  'build.gradle',
+  'build.gradle.kts',
+  '.besra.json',
+];
+
+function looksLikeSingleRepo(repoRoot: string): boolean {
+  return REPO_MARKERS.some((m) => fs.existsSync(path.join(repoRoot, m)));
 }
 
 function compareSemver(actual: string, required: string): boolean {
@@ -34,19 +52,26 @@ export async function runBesraDoctor(opts?: {
   cwd?: string;
   fastKernel?: boolean;
   env?: NodeJS.ProcessEnv;
+  forceIndex?: boolean;
+  onLine?: (line: string) => void;
+  onProgress?: (event: SyncProgressEvent) => void;
 }): Promise<DoctorReport> {
   const env = opts?.env ?? process.env;
   const repoRoot = normalizeRepoRoot(opts?.cwd ?? process.cwd());
   const cfg = loadBesraConfig(repoRoot);
   const fastKernelEnabled = Boolean(opts?.fastKernel ?? cfg.fastKernel);
   const lines: string[] = [];
+  const emit = (line: string): void => {
+    lines.push(line);
+    opts?.onLine?.(line);
+  };
   let ok = true;
 
   // 1. Node version >= 22.18.0
   const nodeVer = process.versions.node;
   const nodeOk = compareSemver(nodeVer, '22.18.0');
   if (!nodeOk) ok = false;
-  lines.push(`node: v${nodeVer} ${nodeOk ? 'OK' : '(FAIL: requires >= 22.18.0)'}`);
+  emit(`node: v${nodeVer} ${nodeOk ? 'OK' : '(FAIL: requires >= 22.18.0)'}`);
 
   // 2. node:sqlite WAL + FTS5
   let sqliteTmp = '';
@@ -57,10 +82,10 @@ export async function runBesraDoctor(opts?: {
     const sqliteVer = (db.prepare('SELECT sqlite_version() AS v').get() as { v: string }).v;
     db.exec('CREATE VIRTUAL TABLE t USING fts5(x);');
     db.close();
-    lines.push(`node:sqlite: ${sqliteVer} (WAL + FTS5 OK)`);
+    emit(`node:sqlite: ${sqliteVer} (WAL + FTS5 OK)`);
   } catch (err) {
     ok = false;
-    lines.push(`node:sqlite: FAIL (${err instanceof Error ? err.message : String(err)})`);
+    emit(`node:sqlite: FAIL (${err instanceof Error ? err.message : String(err)})`);
   } finally {
     if (sqliteTmp) fs.rmSync(sqliteTmp, { recursive: true, force: true });
   }
@@ -69,26 +94,26 @@ export async function runBesraDoctor(opts?: {
   try {
     const grammars = await verifyAllWasmGrammars();
     for (const g of grammars) {
-      lines.push(`wasm[${g.id}]: ABI ${g.abiVersion} (${Math.round(g.byteLength / 1024)} KB) OK`);
+      emit(`wasm[${g.id}]: ABI ${g.abiVersion} (${Math.round(g.byteLength / 1024)} KB) OK`);
     }
   } catch (err) {
     ok = false;
-    lines.push(`wasm: FAIL (${err instanceof Error ? err.message : String(err)})`);
+    emit(`wasm: FAIL (${err instanceof Error ? err.message : String(err)})`);
   }
 
   // 4. git & optional ripgrep
   try {
     const gv = execFileSync('git', ['--version'], { encoding: 'utf8', windowsHide: true }).trim();
-    lines.push(`git: ${gv} OK`);
+    emit(`git: ${gv} OK`);
   } catch {
     ok = false;
-    lines.push('git: MISSING');
+    emit('git: MISSING');
   }
   try {
     const rv = execFileSync('rg', ['--version'], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/)[0] ?? '';
-    lines.push(`rg: ${rv} OK`);
+    emit(`rg: ${rv} OK`);
   } catch {
-    lines.push('rg: not found (optional — Node fallback available)');
+    emit('rg: not found (optional — Node fallback available)');
   }
 
   // 5. Data dir writability (unique per-process filename avoids concurrent doctor races)
@@ -100,10 +125,10 @@ export async function runBesraDoctor(opts?: {
   try {
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(probe, 'ok', 'utf8');
-    lines.push(`data_dir: ${dataDir} (writable OK)`);
+    emit(`data_dir: ${dataDir} (writable OK)`);
   } catch (err) {
     ok = false;
-    lines.push(`data_dir: ${dataDir} FAIL (${err instanceof Error ? err.message : String(err)})`);
+    emit(`data_dir: ${dataDir} FAIL (${err instanceof Error ? err.message : String(err)})`);
   } finally {
     try {
       fs.rmSync(probe, { force: true });
@@ -121,25 +146,41 @@ export async function runBesraDoctor(opts?: {
     : kernel.available
       ? `off (default; optional prebuilt ready: ${kernel.path})`
       : `off (unavailable; using WASM)`;
-  lines.push(`rust_kernel: ${kernelState}`);
+  emit(`rust_kernel: ${kernelState}`);
 
   // 7. Active EntityProviders & real cold-index / lazy-sync timings on target repo
+  const isRepo = looksLikeSingleRepo(repoRoot);
+  if (!isRepo && !opts?.forceIndex) {
+    emit(`repo: ${repoRoot} (not a single repo — skipped scan; cd into a repo or pass --index)`);
+    emit('timings: skipped (not a single repo)');
+    return { ok, lines, coldIndexMs: 0, lazySyncMs: 0, fastKernelEnabled, fastKernelAvailable: kernel.available };
+  }
+
   const relFiles = walkRepoSourceFiles(repoRoot, cfg.ignore);
   const providers = detectActiveProviders(repoRoot, relFiles).map((p) => p.id);
-  lines.push(`repo: ${repoRoot} (${relFiles.length} src files | providers: ${providers.join(', ') || 'none'})`);
+  emit(`repo: ${repoRoot} (${relFiles.length} src files | providers: ${providers.join(', ') || 'none'})`);
 
   let coldIndexMs = 0;
   let lazySyncMs = 0;
+  if (relFiles.length > 5000 && !opts?.forceIndex) {
+    emit(`timings: skipped (${relFiles.length} files > 5000 limit; pass --index to benchmark cold index)`);
+    return { ok, lines, coldIndexMs, lazySyncMs, fastKernelEnabled, fastKernelAvailable: kernel.available };
+  }
+
   const benchDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'besra-doc-bench-'));
   const benchEnv = { ...env, BESRA_DATA_DIR: benchDataDir };
   try {
-    const cold = await ensureRepoSynced(repoRoot, { env: benchEnv, fastKernel: fastKernelEnabled });
+    const cold = await ensureRepoSynced(repoRoot, {
+      env: benchEnv,
+      fastKernel: fastKernelEnabled,
+      onProgress: opts?.onProgress,
+    });
     coldIndexMs = cold.durationMs;
     const warm = await ensureRepoSynced(repoRoot, { env: benchEnv, fastKernel: fastKernelEnabled });
     lazySyncMs = warm.durationMs;
-    lines.push(`timings: cold_index=${coldIndexMs} ms (${cold.indexed} files) | lazy_sync=${lazySyncMs} ms`);
+    emit(`timings: cold_index=${coldIndexMs} ms (${cold.indexed} files) | lazy_sync=${lazySyncMs} ms`);
   } catch (err) {
-    lines.push(`timings: skipped (${err instanceof Error ? err.message : String(err)})`);
+    emit(`timings: skipped (${err instanceof Error ? err.message : String(err)})`);
   } finally {
     closeStore(repoRoot, benchEnv);
     invalidateSyncCache();
