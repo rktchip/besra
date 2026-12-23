@@ -26,6 +26,7 @@ export type BesraClient =
   | 'continue'
   | 'amazonq'
   | 'junie'
+  | 'hermes'
   | 'local';
 export type ConcreteBesraClient = Exclude<BesraClient, 'auto' | 'all'>;
 export type BesraInitMode = 'mcp' | 'cli';
@@ -82,7 +83,7 @@ interface ClientSpec {
   rulePrefix?: string;
   mcpScope?: 'repo' | 'home';
   mcpPath?: string;
-  mcpFormat?: 'json' | 'toml' | 'vscode' | 'opencode';
+  mcpFormat?: 'json' | 'toml' | 'yaml' | 'vscode' | 'opencode';
   detectHome?: string[];
   detectRepo?: string[];
   defaultMode?: BesraInitMode;
@@ -104,6 +105,7 @@ export const CLIENT_SPECS: Readonly<Record<ConcreteBesraClient, ClientSpec>> = {
   continue: { rulePath: '.continue/rules/besra.md', mcpScope: 'repo', mcpPath: '.continue/config.json', mcpFormat: 'json', detectRepo: ['.continue'] },
   amazonq: { rulePath: '.amazonq/rules/besra.md', mcpScope: 'repo', mcpPath: '.amazonq/mcp.json', mcpFormat: 'json', detectRepo: ['.amazonq'] },
   junie: { rulePath: '.junie/guidelines.md', mcpScope: 'repo', mcpPath: '.junie/mcp.json', mcpFormat: 'json', detectRepo: ['.junie'] },
+  hermes: { rulePath: 'AGENTS.md', mcpScope: 'home', mcpPath: '.hermes/config.yaml', mcpFormat: 'yaml', detectHome: ['.hermes'] },
   local: { rulePath: 'AGENTS.md', mcpScope: 'repo', mcpPath: '.besra/local-mcp.json', mcpFormat: 'json' },
 };
 
@@ -274,6 +276,34 @@ function writeCodexToml(
   return { client: 'codex', path: cfgPath, action: existed ? 'updated' : 'created' };
 }
 
+function writeHermesYaml(
+  filePath: string,
+  entry: { command: string; args: string[] },
+): InitFileAction {
+  const escArgs = entry.args.map((s) => JSON.stringify(s.replaceAll('\\', '/'))).join(', ');
+  const block = `  # besra:start\n  besra:\n    command: ${JSON.stringify(entry.command)}\n    args: [${escArgs}]\n  # besra:end`;
+  const existed = fs.existsSync(filePath);
+  const prev = existed ? fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n') : '';
+  const si = prev.indexOf('  # besra:start');
+  const ei = prev.indexOf('  # besra:end');
+  let next: string;
+  if (si >= 0 && ei > si) {
+    next = prev.slice(0, si) + block + prev.slice(ei + '  # besra:end'.length);
+  } else if (/^mcp_servers:\s*\{\s*\}\s*$/m.test(prev)) {
+    next = prev.replace(/^mcp_servers:\s*\{\s*\}\s*$/m, `mcp_servers:\n${block}`);
+  } else if (/^mcp_servers:\s*$/m.test(prev)) {
+    next = prev.replace(/^mcp_servers:\s*$/m, `mcp_servers:\n${block}`);
+  } else if (prev.length === 0) {
+    next = `mcp_servers:\n${block}\n`;
+  } else {
+    next = prev + (prev.endsWith('\n') ? '\n' : '\n\n') + `mcp_servers:\n${block}\n`;
+  }
+  if (existed && prev === next) return { client: 'hermes', path: filePath, action: 'kept' };
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, next, 'utf8');
+  return { client: 'hermes', path: filePath, action: existed ? 'updated' : 'created' };
+}
+
 export function syncGlobalAgentConfigs(
   entryScript: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -313,6 +343,8 @@ export function syncGlobalAgentConfigs(
     const mcpEntry = buildBesraMcpEntry(entryScript, { readOnly, fastKernel, localLlm });
     if (spec.mcpFormat === 'toml') {
       actions.push(writeCodexToml(targetCfg, mcpEntry));
+    } else if (spec.mcpFormat === 'yaml') {
+      actions.push(writeHermesYaml(targetCfg, mcpEntry));
     } else {
       actions.push(writeMcpJson(targetCfg, mcpEntry, client, spec.mcpFormat ?? 'json'));
       if (client === 'antigravity') {
@@ -425,6 +457,8 @@ export async function runBesraInit(
       const cfgPath = path.join(baseDir, spec.mcpPath);
       if (spec.mcpFormat === 'toml') {
         files.push(writeCodexToml(cfgPath, mcpEntry));
+      } else if (spec.mcpFormat === 'yaml') {
+        files.push(writeHermesYaml(cfgPath, mcpEntry));
       } else {
         files.push(writeMcpJson(cfgPath, mcpEntry, client, spec.mcpFormat ?? 'json'));
         if (client === 'antigravity') {

@@ -121,6 +121,7 @@ const defs = [
   { id: 'opencode', format: 'opencode', key: 'mcp', cfg: path.join(home, '.config', 'opencode', 'opencode.json'), detect: [path.join(home, '.config', 'opencode'), path.join(home, '.opencode')] },
   { id: 'continue', format: 'json', key: 'mcpServers', cfg: path.join(home, '.continue', 'config.json'), detect: [path.join(home, '.continue')] },
   { id: 'kiro', format: 'json', key: 'mcpServers', cfg: path.join(home, '.kiro', 'settings', 'mcp.json'), detect: [path.join(home, '.kiro')] },
+  { id: 'hermes', format: 'yaml', key: 'mcp_servers', cfg: path.join(home, '.hermes', 'config.yaml'), detect: [path.join(home, '.hermes')] },
 ];
 
 const validIds = new Set(defs.map((d) => d.id));
@@ -153,6 +154,27 @@ function resolveSelected() {
 function installAgent(d, serverArgs) {
   fs.mkdirSync(path.dirname(d.cfg), { recursive: true });
   const prev = fs.existsSync(d.cfg) ? fs.readFileSync(d.cfg, 'utf8') : '';
+  if (d.format === 'yaml') {
+    const escArgs = serverArgs.map((s) => JSON.stringify(s.replaceAll('\\', '/'))).join(', ');
+    const block = `  # besra:start\n  besra:\n    command: "node"\n    args: [${escArgs}]\n  # besra:end`;
+    const si = prev.indexOf('  # besra:start');
+    const ei = prev.indexOf('  # besra:end');
+    let next;
+    if (si >= 0 && ei > si) {
+      next = prev.slice(0, si) + block + prev.slice(ei + '  # besra:end'.length);
+    } else if (/^mcp_servers:\s*\{\s*\}\s*$/m.test(prev)) {
+      next = prev.replace(/^mcp_servers:\s*\{\s*\}\s*$/m, `mcp_servers:\n${block}`);
+    } else if (/^mcp_servers:\s*$/m.test(prev)) {
+      next = prev.replace(/^mcp_servers:\s*$/m, `mcp_servers:\n${block}`);
+    } else if (prev.length === 0) {
+      next = `mcp_servers:\n${block}\n`;
+    } else {
+      next = prev + (prev.endsWith('\n') ? '\n' : '\n\n') + `mcp_servers:\n${block}\n`;
+    }
+    if (prev === next) return 'up to date';
+    fs.writeFileSync(d.cfg, next, 'utf8');
+    return 'installed';
+  }
   if (d.format === 'toml') {
     const block = [
       '# besra:start',
@@ -215,6 +237,17 @@ function uninstallAgent(d) {
   if (!fs.existsSync(d.cfg)) return 'skipped';
   try {
     const prev = fs.readFileSync(d.cfg, 'utf8');
+    if (d.format === 'yaml') {
+      const si = prev.indexOf('  # besra:start');
+      const ei = prev.indexOf('  # besra:end');
+      if (si >= 0 && ei > si) {
+        let end = ei + '  # besra:end'.length;
+        if (prev[end] === '\n') end++;
+        fs.writeFileSync(d.cfg, prev.slice(0, si) + prev.slice(end), 'utf8');
+        return 'removed';
+      }
+      return 'skipped';
+    }
     if (d.format === 'toml') {
       const si = prev.indexOf('# besra:start');
       const ei = prev.indexOf('# besra:end');

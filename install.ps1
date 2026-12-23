@@ -352,6 +352,7 @@ $agentDefs = @(
   [pscustomobject]@{ Id = "continue";    Name = "Continue";        Format = "json";     Key = "mcpServers"; Config = "$userHome\.continue\config.json";          Detect = @("$userHome\.continue"); Cmd = "" }
   [pscustomobject]@{ Id = "kiro";        Name = "Kiro";            Format = "json";     Key = "mcpServers"; Config = "$userHome\.kiro\settings\mcp.json";        Detect = @("$userHome\.kiro"); Cmd = "kiro" }
   [pscustomobject]@{ Id = "cline";       Name = "Cline (VS Code)"; Format = "json";     Key = "mcpServers"; Config = $clineCfg;                                Detect = @(if ($env:APPDATA) { "$env:APPDATA\Code\User\globalStorage\saoudrizwan.claude-dev" } else { "" }); Cmd = "" }
+  [pscustomobject]@{ Id = "hermes";      Name = "Hermes Agent";    Format = "yaml";     Key = "mcp_servers"; Config = "$userHome\.hermes\config.yaml";          Detect = @("$userHome\.hermes"); Cmd = "hermes" }
 )
 
 function Test-AgentDetected($Def) {
@@ -368,6 +369,9 @@ function Test-AgentInstalled($Def) {
     $raw = [System.IO.File]::ReadAllText($Def.Config, [System.Text.Encoding]::UTF8)
     if ($Def.Format -eq "toml") {
       return ($raw -match "(?m)^\[mcp_servers\.besra\]") -or ($raw -match "# besra:start")
+    }
+    if ($Def.Format -eq "yaml") {
+      return ($raw -match "(?m)^  besra:") -or ($raw -match "# besra:start")
     }
     $obj = $raw | ConvertFrom-Json
     $prop = $obj.PSObject.Properties[$Def.Key]
@@ -389,6 +393,28 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
     try { $prev = [System.IO.File]::ReadAllText($Def.Config, [System.Text.Encoding]::UTF8) } catch { $prev = "" }
   }
   $prevNorm = $prev.Replace("`r`n", "`n")
+
+  if ($Def.Format -eq "yaml") {
+    $escArgs = ($ServerArgs | ForEach-Object { '"' + ($_.Replace('\', '/')) + '"' }) -join ', '
+    $entryBlock = "  # besra:start`n  besra:`n    command: `"node`"`n    args: [$escArgs]`n  # besra:end"
+    $si = $prevNorm.IndexOf("  # besra:start")
+    $ei = $prevNorm.IndexOf("  # besra:end")
+    if ($si -ge 0 -and $ei -gt $si) {
+      $next = $prevNorm.Substring(0, $si) + $entryBlock + $prevNorm.Substring($ei + "  # besra:end".Length)
+    } elseif ($prevNorm -match "(?m)^mcp_servers:\s*\{\s*\}\s*$") {
+      $next = [regex]::Replace($prevNorm, "(?m)^mcp_servers:\s*\{\s*\}\s*$", "mcp_servers:`n$entryBlock")
+    } elseif ($prevNorm -match "(?m)^mcp_servers:\s*$") {
+      $next = [regex]::Replace($prevNorm, "(?m)^mcp_servers:\s*$", "mcp_servers:`n$entryBlock", 1)
+    } elseif ($prevNorm.Length -eq 0) {
+      $next = "mcp_servers:`n$entryBlock`n"
+    } else {
+      $sep = if ($prevNorm.EndsWith("`n")) { "`n" } else { "`n`n" }
+      $next = $prevNorm + $sep + "mcp_servers:`n$entryBlock`n"
+    }
+    if ($prevNorm -eq $next) { return "up to date" }
+    [System.IO.File]::WriteAllText($Def.Config, $next, $utf8NoBom)
+    return "installed"
+  }
 
   if ($Def.Format -eq "toml") {
     $escArgs = ($ServerArgs | ForEach-Object { '"' + ($_.Replace('\', '/')) + '"' }) -join ', '
@@ -481,6 +507,18 @@ function Uninstall-AgentMcp($Def) {
   try {
     $raw = [System.IO.File]::ReadAllText($Def.Config, [System.Text.Encoding]::UTF8)
     $norm = $raw.Replace("`r`n", "`n")
+    if ($Def.Format -eq "yaml") {
+      $si = $norm.IndexOf("  # besra:start")
+      $ei = $norm.IndexOf("  # besra:end")
+      if ($si -ge 0 -and $ei -gt $si) {
+        $endPos = $ei + "  # besra:end".Length
+        if ($endPos -lt $norm.Length -and $norm[$endPos] -eq "`n") { $endPos++ }
+        $next = $norm.Substring(0, $si) + $norm.Substring($endPos)
+        [System.IO.File]::WriteAllText($Def.Config, $next, $utf8NoBom)
+        return "removed"
+      }
+      return "skipped"
+    }
     if ($Def.Format -eq "toml") {
       $si = $norm.IndexOf("# besra:start")
       $ei = $norm.IndexOf("# besra:end")
