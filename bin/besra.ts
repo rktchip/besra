@@ -87,17 +87,27 @@ async function main(): Promise<void> {
       const isTty = Boolean(process.stdout.isTTY);
       const barW = 24;
       let parseLineActive = false;
+      let printedHeader = false;
+      let clustered = false;
+      const ensureHeader = (): void => {
+        if (!printedHeader) {
+          process.stdout.write(`T  Building codebase knowledge\n|\n`);
+          printedHeader = true;
+        }
+      };
       const writeProgress = (ev: { phase: string; current?: number; total?: number; label?: string }): void => {
         if (!isTty) return;
         if (ev.phase === 'scan') {
+          ensureHeader();
           if (typeof ev.current === 'number') {
             process.stdout.write(`\r|  * Scanning files - ${ev.current.toLocaleString()} found${' '.repeat(12)}\n`);
           } else {
-            process.stdout.write(`T  Building codebase knowledge\n|\n|  . Scanning files...`);
+            process.stdout.write(`|  . Scanning files...`);
           }
           return;
         }
         if (ev.phase === 'parse' && typeof ev.current === 'number' && typeof ev.total === 'number' && ev.total > 0) {
+          ensureHeader();
           parseLineActive = true;
           const pct = Math.min(100, Math.round((ev.current * 100) / ev.total));
           const fill = Math.round((barW * pct) / 100);
@@ -112,6 +122,7 @@ async function main(): Promise<void> {
           return;
         }
         if (ev.phase === 'link') {
+          ensureHeader();
           if (parseLineActive) {
             process.stdout.write('\n');
             parseLineActive = false;
@@ -120,11 +131,17 @@ async function main(): Promise<void> {
           return;
         }
         if (ev.phase === 'communities') {
+          ensureHeader();
+          clustered = true;
           process.stdout.write(`\r|  * Connecting symbol references - done${' '.repeat(12)}\n|  . Clustering subsystems...`);
           return;
         }
         if (ev.phase === 'done') {
-          process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(20)}\n|\n`);
+          if (clustered) {
+            process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(20)}\n|\n`);
+          } else if (printedHeader) {
+            process.stdout.write(`|\n`);
+          }
         }
       };
 
@@ -141,6 +158,12 @@ async function main(): Promise<void> {
         fastKernel,
         onProgress: writeProgress,
       });
+      const statsLine =
+        res.strategy === 'cold'
+          ? `Indexed ${res.indexedFiles.toLocaleString()} files`
+          : res.reparsed === 0 && res.deleted === 0
+            ? `Up to date (${res.indexedFiles.toLocaleString()} files already indexed, 0 changed, 0 deleted)`
+            : `Updated (${res.reparsed.toLocaleString()} reparsed, ${res.deleted.toLocaleString()} deleted; ${res.indexedFiles.toLocaleString()} total)`;
       process.stdout.write(
         [
           `*  Initialized Besra for ${res.repoRoot}`,
@@ -149,7 +172,7 @@ async function main(): Promise<void> {
           `|  mode: ${res.mode} | profile: ${res.profile} | clients: ${res.clients.join(', ')}`,
           ...res.files.map((f) => `|    [${f.client}] ${f.action}: ${f.path}`),
           `|`,
-          `•  Indexed ${res.indexedFiles.toLocaleString()} files — ${res.symbols.toLocaleString()} symbols, ${res.edges.toLocaleString()} relationships, ${res.entities.toLocaleString()} entities in ${res.indexMs} ms`,
+          `•  ${statsLine} — ${res.symbols.toLocaleString()} symbols, ${res.edges.toLocaleString()} relationships, ${res.entities.toLocaleString()} entities in ${res.indexMs} ms`,
           `—  Done`,
           '',
         ].join('\n'),

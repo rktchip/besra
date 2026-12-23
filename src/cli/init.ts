@@ -61,6 +61,9 @@ export interface InitResult {
   files: InitFileAction[];
   agentsAction: 'created' | 'overwritten' | 'kept';
   indexedFiles: number;
+  reparsed: number;
+  deleted: number;
+  strategy: string;
   symbols: number;
   edges: number;
   entities: number;
@@ -377,6 +380,9 @@ export async function runBesraInit(
       : agentsEntry.action;
 
   let indexedFiles = 0;
+  let reparsed = 0;
+  let deleted = 0;
+  let strategy = 'skipped';
   let symbols = 0;
   let edges = 0;
   let entities = 0;
@@ -394,6 +400,9 @@ export async function runBesraInit(
     entities = (store.db.prepare('SELECT COUNT(DISTINCT norm_name) AS n FROM entities').get() as { n: number }).n;
     closeStore(repoRoot, env);
     indexedFiles = syncRes.indexed;
+    reparsed = syncRes.reparsed;
+    deleted = syncRes.deleted;
+    strategy = syncRes.strategy;
     indexMs = syncRes.durationMs;
   }
 
@@ -407,6 +416,9 @@ export async function runBesraInit(
     files,
     agentsAction,
     indexedFiles,
+    reparsed,
+    deleted,
+    strategy,
     symbols,
     edges,
     entities,
