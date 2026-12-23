@@ -192,7 +192,7 @@ async function readExistingIndexSummary(
            GROUP BY e.to_file_id
            HAVING fan_in >= 2
            ORDER BY fan_in DESC, f.rel_path ASC
-           LIMIT 4`,
+           LIMIT 5`,
         )
         .all() as Array<{ rel_path: string; fan_in: number }>;
       const allDocs = docRows.map((r) => r.rel_path);
