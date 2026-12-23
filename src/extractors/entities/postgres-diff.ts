@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { openRepoStore } from '../../adapters/sqlite-store.js';
 import { normalizeRepoRoot } from '../../core/paths.js';
-import { ensureRepoSynced } from '../../core/sync.js';
 import { normalizeEntityName, type ExtractedEntityField } from '../protocol.js';
 import type { EntityProvider, SchemaDiffEntry, SchemaDiffResult } from './protocol.js';
 
@@ -57,6 +56,7 @@ export const postgresDiffProvider: EntityProvider = {
     const repoRoot = normalizeRepoRoot(repoRootRaw);
     const remote = loadRemotePgTables(opts);
     const store = openRepoStore(repoRoot);
+    const { ensureRepoSynced } = await import('../../core/sync.js');
     await ensureRepoSynced(repoRoot, { store });
 
     const localRows = store.db

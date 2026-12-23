@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -11,8 +12,11 @@ import {
   runTsJsPrePassWithRustKernel,
   tryExtractWithRustKernel,
 } from '../src/adapters/rust-kernel.js';
-import { closeAllStores } from '../src/adapters/sqlite-store.js';
+import { closeAllStores, openRepoStore } from '../src/adapters/sqlite-store.js';
+import { resolveEffectiveFastKernel } from '../src/core/config.js';
 import { ensureRepoSynced } from '../src/core/sync.js';
+import { runBesraDoctor } from '../src/cli/doctor.js';
+import { runBesraInit } from '../src/cli/init.js';
 import { extractCppFile } from '../src/extractors/cpp-extractor.js';
 import { runBatchSearchTool } from '../src/tools/batch-search.js';
 import { getBesraToolDefinitions } from '../src/mcp/server.js';
@@ -396,5 +400,63 @@ describe('Gate 15 — Besra Native Rust Kernel Release Asset & Rich C++/Signal P
     assert.match(fCheck.text, /broken_call/);
     assert.match(fCheck.text, /loop_io/);
     assert.match(fCheck.text, /swallowed_error/);
+  });
+
+  it('inherits global fastKernel from installer config.json, forces full redo on init --force & sync --force, and runs besra sync CLI', async () => {
+    resetRustKernelCache();
+    const probe = probeRustKernel(process.env);
+    if (!probe.available) return;
+
+    const repo = mkTmp('besra-g15-sync-');
+    const dataDir = mkTmp('besra-g15-sync-db-');
+    const homeDir = mkTmp('besra-g15-sync-home-');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.cpp'), 'int add_one(int x) { return x + 1; }\n', 'utf8');
+
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir, BESRA_HOME_OVERRIDE: homeDir };
+    const firstInit = await runBesraInit(repo, { client: 'claude', env });
+    assert.equal(firstInit.fastKernel, false);
+    assert.equal(firstInit.engine, 'pure WASM');
+    const mcpBefore = fs.readFileSync(path.join(repo, '.mcp.json'), 'utf8');
+    assert.equal(mcpBefore.includes('--fast-kernel'), false);
+
+    // Installer saved fastKernel:true in config.json -> inherited everywhere automatically without --fast-kernel
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ clients: ['claude'], fastKernel: true }), 'utf8');
+    assert.equal(resolveEffectiveFastKernel(undefined, repo, env), true);
+    assert.equal(resolveEffectiveFastKernel(undefined, repo, { ...env, ALLOW_NATIVE_BINARY: 'false' }), false);
+
+    const doc = await runBesraDoctor({ cwd: repo, env });
+    assert.equal(doc.fastKernelEnabled, true);
+
+    const redoInit = await runBesraInit(repo, { force: true, client: 'claude', env });
+    assert.equal(redoInit.fastKernel, true);
+    assert.equal(redoInit.strategy, 'cold');
+    assert.equal(redoInit.reparsed, 1);
+    assert.match(redoInit.engine, /^Rust kernel v/);
+    const mcpAfter = fs.readFileSync(path.join(repo, '.mcp.json'), 'utf8');
+    assert.ok(mcpAfter.includes('--fast-kernel'));
+
+    fs.writeFileSync(path.join(repo, 'src', 'b.cpp'), 'int add_two(int x) { return x + 2; }\n', 'utf8');
+    const incSync = await ensureRepoSynced(repo, { env });
+    assert.equal(incSync.reparsed, 1);
+    assert.equal(incSync.indexed, 2);
+
+    const store = openRepoStore(repo, { env });
+    store.setMeta('kernel_signature', 'besra-kernel@0.1.0');
+    closeAllStores();
+    const upgradeSync = await ensureRepoSynced(repo, { env });
+    assert.equal(upgradeSync.strategy, 'cold');
+    assert.equal(upgradeSync.reparsed, 2);
+
+    fs.rmSync(path.join(repo, 'src', 'b.cpp'));
+    const besraBin = path.resolve(REPO_ROOT, 'dist', 'bin', 'besra.js');
+    const out = execFileSync(process.execPath, ['--no-warnings=ExperimentalWarning', besraBin, 'sync', '--force', '--cwd', repo], {
+      encoding: 'utf8',
+      env,
+      windowsHide: true,
+    });
+    assert.match(out, /Synced Besra index/);
+    assert.match(out, /forced redo/);
+    assert.match(out, /Rust kernel v/);
   });
 });

@@ -3,8 +3,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { openRepoStore, type BesraStore } from '../adapters/sqlite-store.js';
-import { runTsJsPrePassWithRustKernel, tryExtractWithRustKernel } from '../adapters/rust-kernel.js';
-import { loadBesraConfig } from './config.js';
+import { probeRustKernel, runTsJsPrePassWithRustKernel, tryExtractWithRustKernel } from '../adapters/rust-kernel.js';
+import { loadBesraConfig, resolveEffectiveFastKernel } from './config.js';
 import {
   detectFileLang,
   inferLayer,
@@ -169,6 +169,7 @@ export interface SyncResult {
   deleted: number;
   skipped: boolean;
   strategy: 'debounced' | 'cold' | 'git' | 'mtime' | 'touched';
+  engine: string;
   durationMs: number;
 }
 
@@ -324,7 +325,12 @@ async function ensureRepoSyncedImpl(
 ): Promise<SyncResult> {
   const t0 = performance.now();
   const cfg = loadBesraConfig(repoRoot);
-  const useFastKernel = opts?.fastKernel ?? cfg.fastKernel;
+  const useFastKernel = opts?.forceWasm ? false : resolveEffectiveFastKernel(opts?.fastKernel, repoRoot, opts?.env);
+  const probe = useFastKernel ? probeRustKernel(opts?.env) : null;
+  const kernelAvailable = Boolean(probe?.available);
+  const engineLabel = kernelAvailable ? `Rust kernel v${probe!.kernelVersion ?? '0.2.0'}` : 'pure WASM';
+  const curKernelSig = kernelAvailable ? `besra-kernel@${probe!.kernelVersion ?? '0.2.0'}` : 'wasm';
+
   const store = opts?.store ?? openRepoStore(repoRoot, { env: opts?.env });
   const prevSync = lastSyncByDb.get(store.dbPath);
   const indexedCount = store.getFileCount();
@@ -344,6 +350,7 @@ async function ensureRepoSyncedImpl(
       deleted: 0,
       skipped: true,
       strategy: 'debounced',
+      engine: engineLabel,
       durationMs: Math.round((performance.now() - t0) * 10) / 10,
     };
   }
@@ -355,16 +362,43 @@ async function ensureRepoSyncedImpl(
   let gitHeadToSave: string | null = null;
   let allWalkedFiles: string[] | null = null;
 
+  const prevKernelSig = store.getMeta('kernel_signature');
+  const kernelUpgraded =
+    Boolean(prevKernelSig) &&
+    prevKernelSig !== curKernelSig &&
+    curKernelSig.startsWith('besra-kernel@') &&
+    prevKernelSig!.startsWith('besra-kernel@');
   const schemaVerMismatch = store.getMeta('index_schema_version') !== INDEX_SCHEMA_VERSION;
-  if (storedStats.size === 0 || schemaVerMismatch) {
+  const forceFullRebuild = Boolean(opts?.force || schemaVerMismatch || kernelUpgraded);
+
+  if (storedStats.size === 0 || forceFullRebuild) {
     strategy = 'cold';
-    if (schemaVerMismatch) {
+    const prevKeys = [...storedStats.keys()];
+    if (forceFullRebuild) {
       storedStats.clear();
       store.setMeta('active_providers_json', '');
     }
     opts?.onProgress?.({ phase: 'scan', label: 'Scanning files...' });
     allWalkedFiles = walkRepoSourceFiles(repoRoot, cfg.ignore);
+    const diskSet = new Set(allWalkedFiles);
     toReparse.push(...allWalkedFiles);
+    for (const existingRel of prevKeys) {
+      if (
+        existingRel.startsWith('pb_data/') ||
+        existingRel.startsWith('vendor/pb_data/') ||
+        existingRel === 'pb_schema.json' ||
+        existingRel === 'vendor/pb_schema.json' ||
+        existingRel.startsWith('pb_migrations/') ||
+        existingRel.startsWith('vendor/pb_migrations/') ||
+        existingRel.startsWith('pb_hooks/') ||
+        existingRel.startsWith('vendor/pb_hooks/')
+      ) {
+        continue;
+      }
+      if (!diskSet.has(existingRel)) {
+        toDelete.push(existingRel);
+      }
+    }
     opts?.onProgress?.({ phase: 'scan', current: allWalkedFiles.length, total: allWalkedFiles.length });
   } else {
     const gitState = getGitDirtyPaths(repoRoot, Boolean(opts?.force));
@@ -447,9 +481,11 @@ async function ensureRepoSyncedImpl(
       }
     }
     if (rec) {
-      const prev = storedStats.get(rel);
-      if (prev && prev.contentHash === rec.contentHash && prev.mtimeMs === rec.mtimeMs && prev.byteSize === rec.byteSize) {
-        continue;
+      if (!forceFullRebuild) {
+        const prev = storedStats.get(rel);
+        if (prev && prev.contentHash === rec.contentHash && prev.mtimeMs === rec.mtimeMs && prev.byteSize === rec.byteSize) {
+          continue;
+        }
       }
       records.push(rec);
     }
@@ -489,6 +525,7 @@ async function ensureRepoSyncedImpl(
     store.setMeta('git_head', gitHeadToSave);
   }
   store.setMeta('index_schema_version', INDEX_SCHEMA_VERSION);
+  store.setMeta('kernel_signature', curKernelSig);
 
   const finalCount = store.getFileCount();
   lastSyncByDb.set(store.dbPath, { atMs: Date.now(), fileCount: finalCount });
@@ -501,6 +538,7 @@ async function ensureRepoSyncedImpl(
     deleted: toDelete.length,
     skipped: false,
     strategy,
+    engine: engineLabel,
     durationMs: Math.round((performance.now() - t0) * 10) / 10,
   };
 }
@@ -556,6 +594,7 @@ export async function syncTouchedFiles(
     deleted: toDelete.length,
     skipped: false,
     strategy: 'touched',
+    engine: 'pure WASM',
     durationMs: Math.round((performance.now() - t0) * 10) / 10,
   };
 }

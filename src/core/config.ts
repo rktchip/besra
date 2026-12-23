@@ -6,7 +6,7 @@ import {
   ARCH_MAP_HARD_MAX_BYTES,
   TOOL_HARD_MAX_BYTES,
 } from './budget.js';
-import { normalizeRepoRoot } from './paths.js';
+import { getBesraDataDir, normalizeRepoRoot } from './paths.js';
 
 export type BesraProfile = 'solo' | 'strict';
 
@@ -144,4 +144,44 @@ export function resolveAllowNativeBinary(
   const raw = env.ALLOW_NATIVE_BINARY?.trim().toLowerCase();
   if (raw === '0' || raw === 'false' || raw === 'no' || raw === 'off') return false;
   return true;
+}
+
+export function loadGlobalUserConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): { clients?: string[]; fastKernel?: boolean } {
+  try {
+    const cfgPath = path.join(getBesraDataDir(env), 'config.json');
+    if (!fs.existsSync(cfgPath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+      clients?: unknown;
+      fastKernel?: unknown;
+    };
+    return {
+      clients: Array.isArray(parsed?.clients)
+        ? parsed.clients.filter((c): c is string => typeof c === 'string')
+        : undefined,
+      fastKernel: typeof parsed?.fastKernel === 'boolean' ? parsed.fastKernel : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function resolveEffectiveFastKernel(
+  explicitFlag: boolean | undefined,
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!resolveAllowNativeBinary(undefined, env)) return false;
+  if (typeof explicitFlag === 'boolean') return explicitFlag;
+  const cfgPath = path.join(normalizeRepoRoot(repoRoot), '.besra.json');
+  if (fs.existsSync(cfgPath)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { fastKernel?: unknown };
+      if (typeof raw?.fastKernel === 'boolean') return raw.fastKernel;
+    } catch {
+      // ignore malformed repo config
+    }
+  }
+  return Boolean(loadGlobalUserConfig(env).fastKernel);
 }

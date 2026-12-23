@@ -2,7 +2,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { closeStore, openRepoStore } from '../adapters/sqlite-store.js';
-import { detectRepoStacks, resolveAllowNativeBinary, type BesraProfile } from '../core/config.js';
+import {
+  detectRepoStacks,
+  loadGlobalUserConfig,
+  resolveAllowNativeBinary,
+  resolveEffectiveFastKernel,
+  type BesraProfile,
+} from '../core/config.js';
 import { getBesraDataDir, normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
 import { ensureRepoSynced, type SyncProgressEvent } from '../core/sync.js';
 import { detectActiveProviders } from '../extractors/entities/registry.js';
@@ -65,6 +71,8 @@ export interface InitResult {
   reparsed: number;
   deleted: number;
   strategy: string;
+  engine: string;
+  fastKernel: boolean;
   symbols: number;
   edges: number;
   entities: number;
@@ -382,18 +390,10 @@ export function resolveTargetClients(
   if (mode !== 'auto') return [mode];
 
   // Respect explicit global client selection saved by the installer (dataDir/config.json).
-  try {
-    const cfgPath = path.join(getBesraDataDir(env), 'config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { clients?: unknown };
-      if (Array.isArray(parsed.clients)) {
-        const chosen = parsed.clients
-          .filter((c): c is ConcreteBesraClient => typeof c === 'string' && c in CLIENT_SPECS);
-        if (chosen.length > 0) return [...new Set(chosen)];
-      }
-    }
-  } catch {
-    // ignore malformed global config and fall back to disk detection
+  const globalClients = loadGlobalUserConfig(env).clients;
+  if (Array.isArray(globalClients)) {
+    const chosen = globalClients.filter((c): c is ConcreteBesraClient => c in CLIENT_SPECS);
+    if (chosen.length > 0) return [...new Set(chosen)];
   }
 
   const detected: ConcreteBesraClient[] = [];
@@ -438,10 +438,13 @@ export async function runBesraInit(
 
   // Entry script path resolves cleanly from compiled dist/src/cli/init.js -> dist/bin/besra.js.
   const effectiveAllowNative = resolveAllowNativeBinary(opts?.allowNativeBinary, env);
+  const effectiveFastKernel = effectiveAllowNative
+    ? resolveEffectiveFastKernel(opts?.fastKernel, repoRoot, env)
+    : false;
   const entryScript = path.resolve(import.meta.dirname, '..', '..', 'bin', 'besra.js');
   const mcpEntry = buildBesraMcpEntry(entryScript, {
     readOnly: opts?.readOnly,
-    fastKernel: effectiveAllowNative ? opts?.fastKernel : false,
+    fastKernel: effectiveFastKernel,
     localLlm: isLocalLlm,
     allowNativeBinary: effectiveAllowNative,
   });
@@ -548,6 +551,7 @@ export async function runBesraInit(
   let reparsed = 0;
   let deleted = 0;
   let strategy = 'skipped';
+  let engine = effectiveFastKernel ? 'Rust kernel' : 'pure WASM';
   let symbols = 0;
   let edges = 0;
   let entities = 0;
@@ -555,9 +559,11 @@ export async function runBesraInit(
   if (!opts?.skipIndex) {
     const store = openRepoStore(repoRoot, { env });
     const syncRes = await ensureRepoSynced(repoRoot, {
+      force: Boolean(opts?.force),
       store,
       env,
-      fastKernel: opts?.fastKernel,
+      fastKernel: effectiveFastKernel,
+      forceWasm: !effectiveAllowNative,
       onProgress: opts?.onProgress,
     });
     symbols = (store.db.prepare('SELECT COUNT(*) AS n FROM symbols').get() as { n: number }).n;
@@ -568,6 +574,7 @@ export async function runBesraInit(
     reparsed = syncRes.reparsed;
     deleted = syncRes.deleted;
     strategy = syncRes.strategy;
+    engine = syncRes.engine;
     indexMs = syncRes.durationMs;
   }
 
@@ -584,6 +591,8 @@ export async function runBesraInit(
     reparsed,
     deleted,
     strategy,
+    engine,
+    fastKernel: effectiveFastKernel,
     symbols,
     edges,
     entities,

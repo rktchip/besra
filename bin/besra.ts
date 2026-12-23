@@ -29,6 +29,7 @@ function printHelp(version: string): void {
       'Usage:',
       '  besra serve [--readonly] [--local-llm] [--fast-kernel] [--no-native-binary] [--profile solo|strict] [--cwd <dir>]',
       '  besra init [--cwd <dir>] [--client auto|all|<16 clients>] [--mode mcp|cli] [--local-llm] [--profile solo|strict] [--hooks] [--hooks-strict] [--git-hook] [--readonly] [--fast-kernel] [--no-native-binary] [--force]',
+      '  besra sync [--force] [--fast-kernel] [--no-native-binary] [--cwd <dir>]',
       '  besra map [auto|compact|area|flow|entity|reuse|docs|path|file|impact|handoff] [target] [--cwd <dir>]',
       '  besra check [--scope changed|all] [--profile solo|strict] [--fast-kernel] [--cwd <dir>]',
       '  besra decide "<summary>" [--applies A,B] [--title "..."] [--cwd <dir>]',
@@ -69,6 +70,7 @@ async function main(): Promise<void> {
     { runBesraInit, syncGlobalAgentConfigs, ALL_CLIENT_NAMES },
     { runBesraReport },
     { runBesraSchemaDiff },
+    { resolveEffectiveFastKernel },
     { ensureRepoSynced },
     { BESRA_VERSION, startBesraStdioServer },
     { queryCommunitiesAndGodNodes },
@@ -85,6 +87,7 @@ async function main(): Promise<void> {
     import('../src/cli/init.js'),
     import('../src/cli/report.js'),
     import('../src/cli/schema-diff.js'),
+    import('../src/core/config.js'),
     import('../src/core/sync.js'),
     import('../src/mcp/server.js'),
     import('../src/store/communities.js'),
@@ -100,12 +103,75 @@ async function main(): Promise<void> {
     return;
   }
 
+  const createTtyProgressWriter = () => {
+    const isTty = Boolean(process.stdout.isTTY);
+    const barW = 24;
+    let parseLineActive = false;
+    let printedHeader = false;
+    let clustered = false;
+    const ensureHeader = (): void => {
+      if (!printedHeader) {
+        process.stdout.write(`T  Building codebase knowledge\n|\n`);
+        printedHeader = true;
+      }
+    };
+    return (ev: { phase: string; current?: number; total?: number; label?: string }): void => {
+      if (!isTty) return;
+      if (ev.phase === 'scan') {
+        ensureHeader();
+        if (typeof ev.current === 'number') {
+          process.stdout.write(`\r|  * Scanning files - ${ev.current.toLocaleString()} found${' '.repeat(12)}\n`);
+        } else {
+          process.stdout.write(`|  . Scanning files...`);
+        }
+        return;
+      }
+      if (ev.phase === 'parse' && typeof ev.current === 'number' && typeof ev.total === 'number' && ev.total > 0) {
+        ensureHeader();
+        parseLineActive = true;
+        const pct = Math.min(100, Math.round((ev.current * 100) / ev.total));
+        const fill = Math.round((barW * pct) / 100);
+        const bar = '#'.repeat(fill) + '-'.repeat(barW - fill);
+        const icon = pct >= 100 ? '*' : '+';
+        const short = ev.label ? ` ${ev.label.slice(-26)}` : '';
+        process.stdout.write(`\r|  ${icon} Parsing code  [${bar}] ${String(pct).padStart(3)}% (${ev.current}/${ev.total})${short}   `);
+        if (ev.current >= ev.total) {
+          process.stdout.write(`\r|  * Parsing code - ${ev.total.toLocaleString()} files done${' '.repeat(36)}\n`);
+          parseLineActive = false;
+        }
+        return;
+      }
+      if (ev.phase === 'link') {
+        ensureHeader();
+        if (parseLineActive) {
+          process.stdout.write('\n');
+          parseLineActive = false;
+        }
+        process.stdout.write(`|  . Connecting symbol references...`);
+        return;
+      }
+      if (ev.phase === 'communities') {
+        ensureHeader();
+        clustered = true;
+        process.stdout.write(`\r|  * Connecting symbol references - done${' '.repeat(12)}\n|  . Clustering subsystems...`);
+        return;
+      }
+      if (ev.phase === 'done') {
+        if (clustered) {
+          process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(20)}\n|\n`);
+        } else if (printedHeader) {
+          process.stdout.write(`|\n`);
+        }
+      }
+    };
+  };
+
   try {
     if (cmd === 'serve') {
       const readOnly = args.includes('--readonly');
       const localLlm = args.includes('--local-llm');
       const noNativeBinary = args.includes('--no-native-binary');
-      const fastKernel = !noNativeBinary && args.includes('--fast-kernel');
+      const fastKernel = noNativeBinary ? false : args.includes('--fast-kernel') ? true : undefined;
       const allowNativeBinary = noNativeBinary ? false : undefined;
       const rawProfile = getFlagValue(args, '--profile');
       const profile: BesraProfile | undefined = rawProfile === 'strict' ? 'strict' : rawProfile === 'solo' ? 'solo' : undefined;
@@ -119,7 +185,7 @@ async function main(): Promise<void> {
       const force = args.includes('--force');
       const readOnly = args.includes('--readonly');
       const noNativeBinary = args.includes('--no-native-binary');
-      const fastKernel = !noNativeBinary && args.includes('--fast-kernel');
+      const fastKernel = noNativeBinary ? false : args.includes('--fast-kernel') ? true : undefined;
       const allowNativeBinary = noNativeBinary ? false : undefined;
       const rawMode = getFlagValue(args, '--mode') as BesraInitMode | undefined;
       const mode: BesraInitMode = rawMode === 'cli' ? 'cli' : 'mcp';
@@ -131,66 +197,6 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      const isTty = Boolean(process.stdout.isTTY);
-      const barW = 24;
-      let parseLineActive = false;
-      let printedHeader = false;
-      let clustered = false;
-      const ensureHeader = (): void => {
-        if (!printedHeader) {
-          process.stdout.write(`T  Building codebase knowledge\n|\n`);
-          printedHeader = true;
-        }
-      };
-      const writeProgress = (ev: { phase: string; current?: number; total?: number; label?: string }): void => {
-        if (!isTty) return;
-        if (ev.phase === 'scan') {
-          ensureHeader();
-          if (typeof ev.current === 'number') {
-            process.stdout.write(`\r|  * Scanning files - ${ev.current.toLocaleString()} found${' '.repeat(12)}\n`);
-          } else {
-            process.stdout.write(`|  . Scanning files...`);
-          }
-          return;
-        }
-        if (ev.phase === 'parse' && typeof ev.current === 'number' && typeof ev.total === 'number' && ev.total > 0) {
-          ensureHeader();
-          parseLineActive = true;
-          const pct = Math.min(100, Math.round((ev.current * 100) / ev.total));
-          const fill = Math.round((barW * pct) / 100);
-          const bar = '#'.repeat(fill) + '-'.repeat(barW - fill);
-          const icon = pct >= 100 ? '*' : '+';
-          const short = ev.label ? ` ${ev.label.slice(-26)}` : '';
-          process.stdout.write(`\r|  ${icon} Parsing code  [${bar}] ${String(pct).padStart(3)}% (${ev.current}/${ev.total})${short}   `);
-          if (ev.current >= ev.total) {
-            process.stdout.write(`\r|  * Parsing code - ${ev.total.toLocaleString()} files done${' '.repeat(36)}\n`);
-            parseLineActive = false;
-          }
-          return;
-        }
-        if (ev.phase === 'link') {
-          ensureHeader();
-          if (parseLineActive) {
-            process.stdout.write('\n');
-            parseLineActive = false;
-          }
-          process.stdout.write(`|  . Connecting symbol references...`);
-          return;
-        }
-        if (ev.phase === 'communities') {
-          ensureHeader();
-          clustered = true;
-          process.stdout.write(`\r|  * Connecting symbol references - done${' '.repeat(12)}\n|  . Clustering subsystems...`);
-          return;
-        }
-        if (ev.phase === 'done') {
-          if (clustered) {
-            process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(20)}\n|\n`);
-          } else if (printedHeader) {
-            process.stdout.write(`|\n`);
-          }
-        }
-      };
 
       const res = await runBesraInit(cwd, {
         force,
@@ -204,11 +210,11 @@ async function main(): Promise<void> {
         readOnly,
         fastKernel,
         allowNativeBinary,
-        onProgress: writeProgress,
+        onProgress: createTtyProgressWriter(),
       });
       const statsLine =
         res.strategy === 'cold'
-          ? `Indexed ${res.indexedFiles.toLocaleString()} files`
+          ? `Indexed ${res.indexedFiles.toLocaleString()} files${force ? ' (forced redo)' : ''}`
           : res.reparsed === 0 && res.deleted === 0
             ? `Up to date (${res.indexedFiles.toLocaleString()} files already indexed, 0 changed, 0 deleted)`
             : `Updated (${res.reparsed.toLocaleString()} reparsed, ${res.deleted.toLocaleString()} deleted; ${res.indexedFiles.toLocaleString()} total)`;
@@ -217,10 +223,45 @@ async function main(): Promise<void> {
           `*  Initialized Besra for ${res.repoRoot}`,
           `|  stacks: ${res.stacks.join(', ') || 'auto'}`,
           `|  providers: ${res.providers.join(', ') || 'none'}`,
-          `|  mode: ${res.mode} | profile: ${res.profile} | clients: ${res.clients.join(', ')}`,
+          `|  mode: ${res.mode} | profile: ${res.profile} | engine: ${res.engine} | clients: ${res.clients.join(', ')}`,
           ...res.files.map((f) => `|    [${f.client}] ${f.action}: ${f.path}`),
           `|`,
           `•  ${statsLine} — ${res.symbols.toLocaleString()} symbols, ${res.edges.toLocaleString()} relationships, ${res.entities.toLocaleString()} entities in ${res.indexMs} ms`,
+          `—  Done`,
+          '',
+        ].join('\n'),
+      );
+      return;
+    }
+
+    if (cmd === 'sync') {
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const force = args.includes('--force');
+      const noNativeBinary = args.includes('--no-native-binary');
+      const explicitFast = noNativeBinary ? false : args.includes('--fast-kernel') ? true : undefined;
+      const fastKernel = resolveEffectiveFastKernel(explicitFast, cwd, process.env);
+      const store = openRepoStore(cwd);
+      const res = await ensureRepoSynced(cwd, {
+        force,
+        store,
+        fastKernel,
+        forceWasm: noNativeBinary,
+        onProgress: createTtyProgressWriter(),
+      });
+      const symbols = (store.db.prepare('SELECT COUNT(*) AS n FROM symbols').get() as { n: number }).n;
+      const edges = (store.db.prepare('SELECT COUNT(*) AS n FROM edges').get() as { n: number }).n;
+      const entities = (store.db.prepare('SELECT COUNT(DISTINCT norm_name) AS n FROM entities').get() as { n: number }).n;
+      const statsLine =
+        res.strategy === 'cold'
+          ? `Indexed ${res.indexed.toLocaleString()} files${force ? ' (forced redo)' : ''}`
+          : res.reparsed === 0 && res.deleted === 0
+            ? `Up to date (${res.indexed.toLocaleString()} files already indexed, 0 changed, 0 deleted)`
+            : `Updated (${res.reparsed.toLocaleString()} reparsed, ${res.deleted.toLocaleString()} deleted; ${res.indexed.toLocaleString()} total)`;
+      process.stdout.write(
+        [
+          `*  Synced Besra index for ${res.repoRoot}`,
+          `|  engine: ${res.engine} | strategy: ${res.strategy}`,
+          `•  ${statsLine} — ${symbols.toLocaleString()} symbols, ${edges.toLocaleString()} relationships, ${entities.toLocaleString()} entities in ${res.durationMs} ms`,
           `—  Done`,
           '',
         ].join('\n'),
@@ -232,8 +273,10 @@ async function main(): Promise<void> {
       const mode = (args[1] && !args[1].startsWith('-') ? args[1] : 'compact') as ArchMapMode;
       const target = args[2] && !args[2].startsWith('-') ? args[2] : undefined;
       const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
-      const fastKernel = args.includes('--fast-kernel');
-      const res = await runArchMapTool({ mode, target, cwd }, { fastKernel });
+      const noNativeBinary = args.includes('--no-native-binary');
+      const fastKernel = noNativeBinary ? false : args.includes('--fast-kernel') ? true : undefined;
+      const resolvedFast = resolveEffectiveFastKernel(fastKernel, cwd, process.env);
+      const res = await runArchMapTool({ mode, target, cwd }, { fastKernel: resolvedFast });
       process.stdout.write(`${res.text}\n`);
       if (res.isError) process.exitCode = 1;
       return;
@@ -245,8 +288,10 @@ async function main(): Promise<void> {
       const rawProfile = getFlagValue(args, '--profile');
       const profile: BesraProfile | undefined = rawProfile === 'strict' ? 'strict' : rawProfile === 'solo' ? 'solo' : undefined;
       const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
-      const fastKernel = args.includes('--fast-kernel');
-      const res = await runBasicArchCheck(cwd, scope, undefined, fastKernel, profile);
+      const noNativeBinary = args.includes('--no-native-binary');
+      const fastKernel = noNativeBinary ? false : args.includes('--fast-kernel') ? true : undefined;
+      const resolvedFast = resolveEffectiveFastKernel(fastKernel, cwd, process.env);
+      const res = await runBasicArchCheck(cwd, scope, undefined, resolvedFast, profile);
       process.stdout.write(`${res.text}\n`);
       if (!res.ok) process.exitCode = 1;
       return;

@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { probeRustKernel } from '../adapters/rust-kernel.js';
 import { closeStore } from '../adapters/sqlite-store.js';
-import { loadBesraConfig } from '../core/config.js';
+import { loadBesraConfig, resolveEffectiveFastKernel } from '../core/config.js';
 import { getBesraDataDir, normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
 import { ensureRepoSynced, invalidateSyncCache, type SyncProgressEvent } from '../core/sync.js';
 import { detectActiveProviders } from '../extractors/entities/registry.js';
@@ -59,7 +59,7 @@ export async function runBesraDoctor(opts?: {
   const env = opts?.env ?? process.env;
   const repoRoot = normalizeRepoRoot(opts?.cwd ?? process.cwd());
   const cfg = loadBesraConfig(repoRoot);
-  const fastKernelEnabled = Boolean(opts?.fastKernel ?? cfg.fastKernel);
+  const fastKernelEnabled = resolveEffectiveFastKernel(opts?.fastKernel, repoRoot, env);
   const lines: string[] = [];
   const emit = (line: string): void => {
     lines.push(line);

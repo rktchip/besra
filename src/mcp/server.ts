@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { McpStdioServer, type McpToolDefinition } from '../adapters/agy-fast.js';
 import { closeAllStores } from '../adapters/sqlite-store.js';
 import { readHandoffSnapshotLine } from '../cli/decide.js';
-import { detectRepoStacks, resolveAllowNativeBinary, type BesraProfile } from '../core/config.js';
+import { detectRepoStacks, resolveAllowNativeBinary, resolveEffectiveFastKernel, type BesraProfile } from '../core/config.js';
 import { normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
 import { extractRuntimeManifest, formatSessionManifestLine } from '../extractors/manifest-extractor.js';
 import { runApplyEditsTool } from '../tools/apply-edits.js';
@@ -249,7 +249,9 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
   };
 
   const allowNativeBinary = resolveAllowNativeBinary(opts.allowNativeBinary, opts.env);
-  const effectiveFastKernel = allowNativeBinary ? opts.fastKernel : false;
+  const effectiveFastKernel = allowNativeBinary
+    ? resolveEffectiveFastKernel(opts.fastKernel, defaultCwd, opts.env)
+    : false;
 
   server.registerTool(findDef('arch_map'), async (args) => {
     const cwdErr = missingCwdError(args);

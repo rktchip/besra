@@ -335,6 +335,7 @@ describe('Gate 5C — Cross-OS Paths, Rust Kernel Fallback, Multi-Host Init & In
     resetRustKernelCache();
     const missingEnv = {
       ...process.env,
+      BESRA_DATA_DIR: makeTempDir('besra-g5-doc-'),
       BESRA_KERNEL_PATH: path.join(os.tmpdir(), 'does-not-exist-besra-kernel.node'),
     };
     const probe = probeRustKernel(missingEnv);
