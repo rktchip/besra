@@ -25,7 +25,25 @@ function extractLinePath(line: string, cwd: string): string | null {
 }
 
 const DEFAULT_RG_EXCLUDE_GLOB =
-  '!{pb_data/**,.env,.env.local,.env.production,.env.development,*.min.js,*.min.css,*.bundle.js,package-lock.json,yarn.lock,pnpm-lock.yaml,composer.lock,Cargo.lock,poetry.lock,uv.lock,go.sum,Podfile.lock}';
+  '!{pb_data/**,.env,.env.local,.env.production,.env.development,*.min.js,*.min.css,*.bundle.js,package-lock.json,yarn.lock,pnpm-lock.yaml,composer.lock,Cargo.lock,poetry.lock,uv.lock,go.sum,Podfile.lock,*.png,*.jpg,*.jpeg,*.gif,*.ico,*.webp,*.woff,*.woff2,*.ttf,*.eot,*.pdf,*.zip,*.mp4,*.mp3}';
+
+const BINARY_MEDIA_RE = /\.(?:png|jpe?g|gif|ico|webp|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
+
+function toCaseInsensitiveGlob(pattern: string): string {
+  let out = '';
+  let inBracket = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === '[') inBracket = true;
+    else if (ch === ']') inBracket = false;
+    if (!inBracket && /[a-zA-Z]/.test(ch)) {
+      out += `[${ch.toLowerCase()}${ch.toUpperCase()}]`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
 function searchSingleFileDirect(
   absPath: string,
@@ -57,7 +75,7 @@ function searchSingleFileDirect(
   return hits;
 }
 
-function globPathSegments(baseDir: string, cwd: string, pattern: string, maxFiles = 40): string[] {
+function globPathSegments(baseDir: string, cwd: string, pattern: string, includeGenerated = false, maxFiles = 40): string[] {
   const clean = pattern.replace(/^\*\*\/|\/\*\*$/g, '').trim();
   const re = new RegExp(
     clean.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.'),
@@ -79,6 +97,7 @@ function globPathSegments(baseDir: string, cwd: string, pattern: string, maxFile
         const full = path.join(dir, ent.name);
         const rel = path.relative(cwd, full).replaceAll('\\', '/');
         if (isSecretEnvFile(rel)) continue;
+        if (!includeGenerated && BINARY_MEDIA_RE.test(rel)) continue;
         if (re.test(rel)) out.push(rel);
       }
     }
@@ -102,10 +121,14 @@ export async function runBatchSearchTool(
           rawType === 'rg' || rawType === 'grep' || rawType === 'ripgrep'
             ? { ...q, type: 'regex' as const }
             : q;
-        // Accept `glob` as an alias for `pattern` on type:"glob" queries to avoid wasted retry turns.
-        return nextQ.type === 'glob' && (!qRec.pattern || !qRec.pattern.trim()) && typeof qRec.glob === 'string' && qRec.glob.trim()
-          ? { ...nextQ, pattern: qRec.glob, glob: undefined }
-          : nextQ;
+        // Accept `glob` as an alias for `pattern` on type:"glob" queries and default globs to case-insensitive.
+        const withPattern =
+          nextQ.type === 'glob' && (!qRec.pattern || !qRec.pattern.trim()) && typeof qRec.glob === 'string' && qRec.glob.trim()
+            ? { ...nextQ, pattern: qRec.glob, glob: undefined }
+            : nextQ;
+        return withPattern.type === 'glob' && withPattern.caseSensitive === undefined
+          ? { ...withPattern, caseSensitive: false }
+          : withPattern;
       })
     : input.queries;
 
@@ -114,10 +137,14 @@ export async function runBatchSearchTool(
         if (!normalizedQ || typeof normalizedQ !== 'object') return normalizedQ;
         const explicitPbData = typeof normalizedQ.path === 'string' && /(?:^|[\\/])pb_data(?:$|[\\/])/i.test(normalizedQ.path);
         if (explicitPbData || normalizedQ.type === 'git') return normalizedQ;
-        if (!normalizedQ.glob) {
-          return { ...normalizedQ, glob: includeGenerated ? '!{.env,.env.local}' : DEFAULT_RG_EXCLUDE_GLOB };
+        const withCiPattern =
+          normalizedQ.type === 'glob' && normalizedQ.caseSensitive !== true && typeof normalizedQ.pattern === 'string'
+            ? { ...normalizedQ, pattern: toCaseInsensitiveGlob(normalizedQ.pattern) }
+            : normalizedQ;
+        if (!withCiPattern.glob) {
+          return { ...withCiPattern, glob: includeGenerated ? '!{.env,.env.local}' : DEFAULT_RG_EXCLUDE_GLOB };
         }
-        return normalizedQ;
+        return withCiPattern;
       })
     : normalizedList;
 
@@ -150,7 +177,7 @@ export async function runBatchSearchTool(
       if (q.type === 'glob' && !q.pattern.includes('/') && sec.includes('(no files matched)')) {
         const targetDir = q.path ? (path.isAbsolute(q.path) ? q.path : path.resolve(cwd, q.path)) : cwd;
         if (fs.existsSync(targetDir) && fs.statSync(targetDir).isDirectory()) {
-          const matched = globPathSegments(targetDir, cwd, q.pattern);
+          const matched = globPathSegments(targetDir, cwd, q.pattern, includeGenerated);
           if (matched.length > 0) {
             const header = sec.split('\n')[0]!;
             return `${header}\n${matched.join('\n')}\n\n`;
@@ -197,7 +224,7 @@ export async function runBatchSearchTool(
       const candidate = extractLinePath(trimmed, cwd);
       if (candidate) {
         const check = isGeneratedOrMinifiedFile(path.join(cwd, candidate), candidate);
-        if (check.skip) {
+        if (check.skip || BINARY_MEDIA_RE.test(candidate)) {
           skippedGeneratedFiles.add(candidate);
           // For `content` mode blocks (file header followed by indented lines), suppress block too.
           if (!trimmed.includes(':') || /^\S+:\d+$/.test(trimmed)) {

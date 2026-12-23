@@ -362,4 +362,37 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.equal((await runSessionStartFromPayload({ cwd: os.homedir() }, { env })).trim(), '{}');
     assert.equal((await runSessionStartFromPayload({ cwd: path.parse(repo).root }, { env })).trim(), '{}');
   });
+
+  it('extracts Next.js App Router routes, ignores E2E test HTTP calls, and skips media binaries in case-insensitive globs', async () => {
+    const repo = makeTempDir('besra-g10-routes-');
+    const { env } = makeTempEnv();
+    fs.mkdirSync(path.join(repo, 'src', 'app', 'api', 'deal'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'public', 'icons'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app', 'api', 'deal', 'route.ts'),
+      'export async function GET() { return Response.json({}); }\nexport const POST = async () => Response.json({});\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'e2e', 'deal.spec.ts'),
+      'export async function run(req: { get: (u: string) => void }) { req.get("/api/deal/999/quick-view"); }\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(repo, 'public', 'icons', 'view_deal.png'), 'PNGDATA', 'utf8');
+    fs.writeFileSync(path.join(repo, 'schema.sql'), 'CREATE TABLE deal (id INTEGER PRIMARY KEY);\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'DealModel.ts'), 'export interface DealDto { id: number; }\n', 'utf8');
+
+    const card = await runArchMapTool({ target: 'Deal', cwd: repo }, { env });
+    assert.ok(card.text.includes('GET /api/deal'), card.text);
+    assert.ok(card.text.includes('POST /api/deal'), card.text);
+    assert.equal(card.text.includes('/api/deal/999/quick-view'), false, `E2E test call polluted routes:\n${card.text}`);
+
+    const globRes = await runBatchSearchTool({
+      cwd: repo,
+      queries: [{ type: 'glob', pattern: '*deal*' }],
+    });
+    assert.ok(globRes.text.includes('DealModel.ts'), `Expected case-insensitive glob match:\n${globRes.text}`);
+    assert.equal(globRes.text.includes('view_deal.png'), false, `Binary media should be excluded:\n${globRes.text}`);
+  });
 });

@@ -26,9 +26,16 @@ interface ClaudeBenchMetrics {
 
 interface AdoptionMetrics {
   besraCalls: number;
+  eagerBesraCalls: number;
+  lazyBesraCalls: number;
   rawFallbackCalls: number;
   blindLargeReads: number;
   adoptionPct: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  peakContextTokens: number;
+  toolCounts: Record<string, number>;
 }
 
 const BESRA_TOOL_RE = /^(?:mcp__besra__)?(?:arch_map|batch_search|read_slices|apply_edits|run_checks)$/i;
@@ -154,8 +161,16 @@ function isBlindFullRead(name: string, input: Record<string, unknown> | undefine
 
 function scanAntigravityAdoption(paths: readonly string[]): AdoptionMetrics {
   let besraCalls = 0;
+  let eagerBesraCalls = 0;
+  let lazyBesraCalls = 0;
   let rawFallbackCalls = 0;
   let blindLargeReads = 0;
+  let uncachedInputTokens = 0;
+  let cacheReadTokens = 0;
+  let outputTokens = 0;
+  let peakContextTokens = 0;
+  const toolCounts: Record<string, number> = {};
+
   for (const p of paths) {
     const file = resolveTranscriptFile(p);
     if (!file) continue;
@@ -164,6 +179,15 @@ function scanAntigravityAdoption(paths: readonly string[]): AdoptionMetrics {
       if (!line.trim()) continue;
       let obj: Record<string, unknown>;
       try { obj = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+      if (obj.type === 'PLANNER_RESPONSE') {
+        const inp = Number(obj.input_tokens ?? 0);
+        const cr = Number(obj.cache_read_tokens ?? 0);
+        const out = Number(obj.output_tokens ?? 0);
+        uncachedInputTokens += inp;
+        cacheReadTokens += cr;
+        outputTokens += out;
+        peakContextTokens = Math.max(peakContextTokens, inp + cr);
+      }
       const calls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
       for (const c of calls) {
         if (!c || typeof c !== 'object') continue;
@@ -171,14 +195,64 @@ function scanAntigravityAdoption(paths: readonly string[]): AdoptionMetrics {
         const name = rec.name ?? '';
         const inp = rec.args ?? rec.input;
         const kind = classifyToolCall(name, inp);
-        if (kind === 'besra') besraCalls++;
-        else if (kind === 'fallback') rawFallbackCalls++;
+        if (kind === 'besra') {
+          besraCalls++;
+          if (name === 'call_mcp_tool') {
+            lazyBesraCalls++;
+            const tn = unquoteArg(inp?.ToolName ?? inp?.tool_name) || 'mcp';
+            toolCounts[tn] = (toolCounts[tn] ?? 0) + 1;
+          } else {
+            eagerBesraCalls++;
+            const tn = name.replace(/^mcp_besra_/i, '');
+            toolCounts[tn] = (toolCounts[tn] ?? 0) + 1;
+          }
+        } else if (kind === 'fallback') {
+          rawFallbackCalls++;
+        }
         if (isBlindFullRead(name, inp)) blindLargeReads++;
       }
     }
   }
   const denom = besraCalls + rawFallbackCalls;
-  return { besraCalls, rawFallbackCalls, blindLargeReads, adoptionPct: denom > 0 ? Math.round((besraCalls / denom) * 100) : 0 };
+  return {
+    besraCalls,
+    eagerBesraCalls,
+    lazyBesraCalls,
+    rawFallbackCalls,
+    blindLargeReads,
+    adoptionPct: denom > 0 ? Math.round((besraCalls / denom) * 100) : 0,
+    uncachedInputTokens,
+    cacheReadTokens,
+    outputTokens,
+    peakContextTokens,
+    toolCounts,
+  };
+}
+
+function formatPctDelta(a: number, b: number): string {
+  if (a === 0) return b === 0 ? '0.0%' : 'n/a';
+  const pct = ((b - a) / a) * 100;
+  return `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`;
+}
+
+function formatBesraCompareSummary(base: AdoptionMetrics, trial: AdoptionMetrics): string {
+  const breakdown = Object.entries(trial.toolCounts)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `${k}:${v}`)
+    .join(', ');
+  return [
+    '',
+    '## Besra Token & Adoption Delta',
+    '',
+    '| Metric | baseline | besra | Change |',
+    '| :--- | ---: | ---: | ---: |',
+    `| Uncached input tokens | ${base.uncachedInputTokens.toLocaleString('en-US')} | ${trial.uncachedInputTokens.toLocaleString('en-US')} | ${formatPctDelta(base.uncachedInputTokens, trial.uncachedInputTokens)} |`,
+    `| Cache read tokens | ${base.cacheReadTokens.toLocaleString('en-US')} | ${trial.cacheReadTokens.toLocaleString('en-US')} | ${formatPctDelta(base.cacheReadTokens, trial.cacheReadTokens)} |`,
+    `| Output tokens | ${base.outputTokens.toLocaleString('en-US')} | ${trial.outputTokens.toLocaleString('en-US')} | ${formatPctDelta(base.outputTokens, trial.outputTokens)} |`,
+    `| Peak context (tokens) | ${base.peakContextTokens.toLocaleString('en-US')} | ${trial.peakContextTokens.toLocaleString('en-US')} | ${formatPctDelta(base.peakContextTokens, trial.peakContextTokens)} |`,
+    `| Besra tool calls (eager / lazy) | ${base.besraCalls} (${base.eagerBesraCalls}/${base.lazyBesraCalls}) | ${trial.besraCalls} (${trial.eagerBesraCalls}/${trial.lazyBesraCalls}) | ${breakdown || '-'} |`,
+    `| Adoption % / Blind full reads | ${base.adoptionPct}% / ${base.blindLargeReads} | ${trial.adoptionPct}% / ${trial.blindLargeReads} | - |`,
+  ].join('\n');
 }
 
 type DetectedTranscriptFormat = 'claude-code' | 'antigravity' | 'unsupported';
@@ -380,11 +454,13 @@ export async function runBesraBench(args: string[]): Promise<{ text: string; exi
     }
     const base = await analyzePaths([basePath], opts);
     const trial = await analyzePaths([trialPath], opts);
+    const baseAdopt = scanAntigravityAdoption([basePath]);
+    const trialAdopt = scanAntigravityAdoption([trialPath]);
     if (jsonMode) {
-      return { text: `${JSON.stringify({ baseline: base, trial }, null, 2)}\n`, exitCode: 0 };
+      return { text: `${JSON.stringify({ baseline: { ...base, besra: baseAdopt }, trial: { ...trial, besra: trialAdopt } }, null, 2)}\n`, exitCode: 0 };
     }
     return {
-      text: `${formatCompareMarkdown(base, trial, { title: '# Besra A/B Comparison', before: 'baseline', after: 'besra' })}\n`,
+      text: `${formatCompareMarkdown(base, trial, { title: '# Besra A/B Comparison', before: 'baseline', after: 'besra' })}${formatBesraCompareSummary(baseAdopt, trialAdopt)}\n`,
       exitCode: 0,
     };
   }
@@ -441,6 +517,8 @@ export async function runBesraBench(args: string[]): Promise<{ text: string; exi
   if (jsonMode) {
     return { text: `${JSON.stringify({ ...metrics, adoption }, null, 2)}\n`, exitCode: 0 };
   }
-  const adoptLine = `\n- Adoption: ${adoption.adoptionPct}% (besra=${adoption.besraCalls}, raw_fallback=${adoption.rawFallbackCalls}, blind_full_reads=${adoption.blindLargeReads})`;
+  const adoptLine =
+    `\n- Besra Adoption: ${adoption.adoptionPct}% (besra=${adoption.besraCalls} [eager=${adoption.eagerBesraCalls}, lazy=${adoption.lazyBesraCalls}], raw_fallback=${adoption.rawFallbackCalls}, blind_full_reads=${adoption.blindLargeReads})` +
+    `\n- Tokens: uncached_in=${adoption.uncachedInputTokens.toLocaleString('en-US')}, cache_read=${adoption.cacheReadTokens.toLocaleString('en-US')}, output=${adoption.outputTokens.toLocaleString('en-US')}, peak_ctx=${adoption.peakContextTokens.toLocaleString('en-US')}`;
   return { text: `${formatMetricsMarkdown(metrics)}${adoptLine}\n`, exitCode: 0 };
 }

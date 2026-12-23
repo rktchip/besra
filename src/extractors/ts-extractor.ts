@@ -334,6 +334,13 @@ export function extractTsFile(
   const tsImportedFns = new Map<string, { file: string; name: string }>();
   const tsImportedNs = new Map<string, string>();
   const isClientFile = hasLeadingDirective(source, 'use client');
+  const isTestFile =
+    /(?:^|\/)(?:__tests__|tests?|e2e|spec)\//i.test(relPath) ||
+    /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(relPath);
+  const appRouteMatch = !isTestFile ? /(?:^|\/)app\/(.+?)\/route\.[cm]?[jt]sx?$/i.exec(relPath) : null;
+  const appRoutePath = appRouteMatch?.[1]
+    ? `/${appRouteMatch[1].replace(/(?:^|\/)\([^/]+\)/g, '').replace(/^\/+|\/+$/g, '')}`
+    : null;
   const seenEnvKeys = new Set<string>();
   const seenCallEdges = new Set<string>();
   const classMethodNames = new Set<string>();
@@ -527,6 +534,7 @@ export function extractTsFile(
         loc: Math.max(1, endLine - startLine + 1),
       });
     } else if (ts.isFunctionDeclaration(st) && st.name) {
+      const exported = hasExportModifier(st);
       addFnSymbol(
         st.name.text,
         undefined,
@@ -535,8 +543,14 @@ export function extractTsFile(
         st.body,
         st.getStart(sf),
         st.getEnd(),
-        hasExportModifier(st),
+        exported,
       );
+      if (appRoutePath && exported && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(st.name.text)) {
+        const sig = `${st.name.text} ${appRoutePath}`;
+        const sLine = getLine(sf, st.getStart(sf));
+        const eLine = getLine(sf, st.getEnd());
+        symbols.push({ fqn: sig, name: sig, kind: 'route', signature: sig, startLine: sLine, endLine: eLine, isExported: true, loc: Math.max(1, eLine - sLine + 1) });
+      }
     } else if (ts.isVariableStatement(st)) {
       const exported = hasExportModifier(st);
       for (const decl of st.declarationList.declarations) {
@@ -545,6 +559,12 @@ export function extractTsFile(
         const init = decl.initializer;
         if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
           addFnSymbol(name, undefined, init.parameters, init.type, init.body, decl.getStart(sf), decl.getEnd(), exported);
+          if (appRoutePath && exported && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(name)) {
+            const sig = `${name} ${appRoutePath}`;
+            const sLine = getLine(sf, decl.getStart(sf));
+            const eLine = getLine(sf, decl.getEnd());
+            symbols.push({ fqn: sig, name: sig, kind: 'route', signature: sig, startLine: sLine, endLine: eLine, isExported: true, loc: Math.max(1, eLine - sLine + 1) });
+          }
         } else {
           const line = getLine(sf, decl.getStart(sf));
           const endLine = getLine(sf, decl.getEnd());
@@ -593,8 +613,8 @@ export function extractTsFile(
       }
     }
 
-    // Route object literal pattern
-    if (ts.isObjectLiteralExpression(node)) {
+    // Route object literal pattern (skip test files to avoid E2E HTTP fixtures polluting ## Routes)
+    if (!isTestFile && ts.isObjectLiteralExpression(node)) {
       let method = '';
       let routePath = '';
       let handler = '';
@@ -682,8 +702,9 @@ export function extractTsFile(
     if (ts.isCallExpression(node)) {
       const line = getLine(sf, node.getStart(sf));
 
-      // app.get('/api/...', ...) route pattern
+      // app.get('/api/...', ...) route pattern (skip test files like page.request.get('/api/...'))
       if (
+        !isTestFile &&
         ts.isPropertyAccessExpression(node.expression) &&
         /^(get|post|put|patch|delete)$/.test(node.expression.name.text.toLowerCase()) &&
         node.arguments.length >= 1 &&

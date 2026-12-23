@@ -230,20 +230,46 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
     };
   };
 
+  const serverEntryPath = path.resolve(import.meta.dirname, '..', '..', 'bin', 'besra.js');
+  const bootMtimeMs = fs.existsSync(serverEntryPath) ? fs.statSync(serverEntryPath).mtimeMs : 0;
+  const staleBuildNotice = (): string => {
+    if (bootMtimeMs <= 0) return '';
+    try {
+      const nowMtime = fs.statSync(serverEntryPath).mtimeMs;
+      if (nowMtime > bootMtimeMs + 500) {
+        return '\n\n[besra notice: dist rebuilt after MCP startup — reconnect Besra MCP or restart IDE to load updated tools/schemas]';
+      }
+    } catch {
+      // ignore stat errors
+    }
+    return '';
+  };
+
   server.registerTool(findDef('arch_map'), async (args) => {
     const cwdErr = missingCwdError(args);
     if (cwdErr) return cwdErr;
     const input = args as ArchMapInput;
-    if (opts.localLlm) {
-      const allowed = input.mode === 'file' || input.mode === 'compact' || input.mode === 'auto'
-        ? input.mode
-        : input.paths?.length ? 'file' : input.target ? 'auto' : 'compact';
-      return runArchMapTool(
-        { mode: allowed, target: input.target, paths: input.paths, cwd: input.cwd, maxBytes: 1536 },
-        { defaultCwd, env: opts.env, fastKernel: opts.fastKernel },
-      );
-    }
-    return runArchMapTool(input, { defaultCwd, env: opts.env, fastKernel: opts.fastKernel });
+    const res = opts.localLlm
+      ? await runArchMapTool(
+          {
+            mode:
+              input.mode === 'file' || input.mode === 'compact' || input.mode === 'auto'
+                ? input.mode
+                : input.paths?.length
+                  ? 'file'
+                  : input.target
+                    ? 'auto'
+                    : 'compact',
+            target: input.target,
+            paths: input.paths,
+            cwd: input.cwd,
+            maxBytes: 1536,
+          },
+          { defaultCwd, env: opts.env, fastKernel: opts.fastKernel },
+        )
+      : await runArchMapTool(input, { defaultCwd, env: opts.env, fastKernel: opts.fastKernel });
+    const notice = staleBuildNotice();
+    return notice ? { ...res, text: `${res.text}${notice}` } : res;
   });
 
   server.registerTool(findDef('batch_search'), async (args) => {

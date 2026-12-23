@@ -448,7 +448,10 @@ async function main(): Promise<void> {
         windowsHide: true,
         shell: process.platform === 'win32',
       });
-      process.stdout.write(`Upgraded Besra (${beforeSha} -> ${afterSha}).\n`);
+      process.stdout.write(
+        `Upgraded Besra (${beforeSha} -> ${afterSha}).\n` +
+          `IMPORTANT: Restart your AI IDE or reconnect Besra MCP to load the updated server.\n`,
+      );
       return;
     }
 

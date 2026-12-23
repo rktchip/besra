@@ -620,17 +620,28 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     (e) => `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 10)}`,
   );
 
-  // Automatic cross-layer Schema Diff (eliminates manual SQL/PB/PHP/DTO field-by-field hunting).
+  // Automatic cross-layer Schema Diff (eliminates manual SQL/PB/DTO field-by-field hunting).
   const schemaDiffLines: string[] = [];
   const LAYER_SORT: Record<string, number> = {
     pocketbase_collection: 0,
     sql_table: 1,
+    prisma_model: 1,
+    drizzle_table: 1,
     eloquent_model: 2,
     orm_model: 2,
     api_dto: 3,
     room_entity: 4,
     ai_schema: 5,
   };
+  const CONCRETE_SCHEMA_KINDS = new Set([
+    'pocketbase_collection',
+    'sql_table',
+    'prisma_model',
+    'drizzle_table',
+    'api_dto',
+    'room_entity',
+    'ai_schema',
+  ]);
   const layeredDefs = entRows
     .map((e) => ({ e, fields: parseFields(e.fields_json) }))
     .filter((x) => x.fields.length > 0)
@@ -640,13 +651,15 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       .slice(0, 5)
       .map((x) => `${x.e.source_kind}(${x.e.name})=${x.fields.length}f`)
       .join(' | ');
+    const concreteDefs = layeredDefs.filter((x) => CONCRETE_SCHEMA_KINDS.has(x.e.source_kind));
+    const diffPool = concreteDefs.length >= 2 ? concreteDefs : layeredDefs;
     const baseLayer =
-      layeredDefs.find((x) => x.e.source_kind === 'pocketbase_collection') ??
-      layeredDefs.find((x) => x.e.source_kind === 'sql_table') ??
-      layeredDefs[0]!;
+      diffPool.find((x) => x.e.source_kind === 'pocketbase_collection') ??
+      diffPool.find((x) => x.e.source_kind === 'sql_table') ??
+      diffPool[0]!;
     const baseMap = new Map(baseLayer.fields.map((f) => [f.name.toLowerCase(), f]));
     const diffs: string[] = [];
-    for (const other of layeredDefs) {
+    for (const other of diffPool) {
       if (other === baseLayer) continue;
       const otherMap = new Map(other.fields.map((f) => [f.name.toLowerCase(), f]));
       const onlyBase = [...baseMap.entries()]
@@ -655,22 +668,30 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       const onlyOther = [...otherMap.entries()]
         .filter(([k]) => !baseMap.has(k))
         .map(([, f]) => f.name);
-      if (onlyBase.length > 0 || onlyOther.length > 0) {
-        const parts: string[] = [];
-        if (onlyBase.length > 0) {
-          const preview = onlyBase.slice(0, 12).join(', ') + (onlyBase.length > 12 ? `, +${onlyBase.length - 12}` : '');
-          parts.push(`only in ${baseLayer.e.source_kind}(+${onlyBase.length}): ${preview}`);
-        }
-        if (onlyOther.length > 0) {
-          const preview = onlyOther.slice(0, 8).join(', ') + (onlyOther.length > 8 ? `, +${onlyOther.length - 8}` : '');
-          parts.push(`only in ${other.e.source_kind}(+${onlyOther.length}): ${preview}`);
-        }
-        diffs.push(`- ${baseLayer.e.source_kind} vs ${other.e.source_kind}(${other.e.name}): ${parts.join(' ; ')}`);
+      if (onlyBase.length === 0 && onlyOther.length === 0) {
+        diffs.push(`- ${other.e.source_kind}(${other.e.name}): ${baseLayer.fields.length}/${baseLayer.fields.length} exact match`);
+        continue;
       }
+      const isStoragePair =
+        (baseLayer.e.source_kind === 'pocketbase_collection' || baseLayer.e.source_kind === 'sql_table') &&
+        (other.e.source_kind === 'pocketbase_collection' || other.e.source_kind === 'sql_table');
+      const maxBasePreview = isStoragePair ? 16 : 8;
+      const parts: string[] = [];
+      if (onlyBase.length > 0) {
+        const preview =
+          onlyBase.slice(0, maxBasePreview).join(', ') +
+          (onlyBase.length > maxBasePreview ? `, +${onlyBase.length - maxBasePreview}` : '');
+        parts.push(`only in ${baseLayer.e.source_kind}(+${onlyBase.length}): ${preview}`);
+      }
+      if (onlyOther.length > 0) {
+        const preview = onlyOther.slice(0, 6).join(', ') + (onlyOther.length > 6 ? `, +${onlyOther.length - 6}` : '');
+        parts.push(`only in ${other.e.source_kind}(+${onlyOther.length}): ${preview}`);
+      }
+      diffs.push(`- ${baseLayer.e.source_kind} vs ${other.e.source_kind}(${other.e.name}): ${parts.join(' ; ')}`);
     }
     if (diffs.length > 0) {
       schemaDiffLines.push(`- Counts: ${countsSummary}`);
-      schemaDiffLines.push(...diffs.slice(0, 4));
+      schemaDiffLines.push(...diffs.slice(0, 3));
     }
   }
 
@@ -771,8 +792,8 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       { heading: 'Schema', priority: 1, minLines: 1, lines: schemaLines },
       { heading: 'Schema Diff', priority: 1, minLines: schemaDiffLines.length > 0 ? 2 : 0, lines: schemaDiffLines },
       { heading: 'Provider Meta', priority: 1, minLines: metaLines.length > 0 ? 1 : 0, lines: metaLines },
-      { heading: 'Relations', priority: 1, minLines: 2, lines: relLines },
-      { heading: 'Backend', priority: 2, minLines: 4, lines: backendLines },
+      { heading: 'Relations', priority: 1, minLines: 5, lines: relLines },
+      { heading: 'Backend', priority: 2, minLines: 5, lines: backendLines },
       { heading: 'DTOs & Clients', priority: 2, minLines: 3, lines: dtoLines },
       { heading: 'AI Contracts', priority: 2, minLines: 2, lines: aiLines },
       { heading: 'Why / Docs', priority: 2, minLines: whyDocs.length > 0 ? 1 : 0, lines: whyDocs },
