@@ -1,4 +1,6 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {
   analyzePaths,
   formatCompareMarkdown,
@@ -32,10 +34,112 @@ interface AdoptionMetrics {
 const BESRA_TOOL_RE = /^(?:mcp__besra__)?(?:arch_map|batch_search|read_slices|apply_edits|run_checks)$/i;
 const RAW_FALLBACK_RE = /^(?:read|read_file|view_file|grep|grep_search|glob|bash|run_command)$/i;
 
+function unquoteArg(val: unknown): string {
+  if (typeof val !== 'string') return '';
+  let s = val.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(s) as unknown;
+      if (typeof parsed === 'string') s = parsed;
+    } catch {
+      s = s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+function resolveTranscriptFile(targetPath: string): string | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(targetPath);
+  } catch {
+    return null;
+  }
+  if (stat.isFile()) return targetPath;
+  if (stat.isDirectory()) {
+    const candidates = [
+      path.join(targetPath, '.system_generated', 'logs', 'transcript.jsonl'),
+      path.join(targetPath, 'transcript.jsonl'),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+  }
+  return null;
+}
+
+function findLatestAppTranscript(appRaw: string): string | null {
+  const app = appRaw.trim().toLowerCase();
+  const home = os.homedir();
+  if (app === 'antigravity' || app === 'ag') {
+    const brainDir = path.join(home, '.gemini', 'antigravity', 'brain');
+    if (!fs.existsSync(brainDir)) return null;
+    let best: { dir: string; mtime: number } | null = null;
+    for (const ent of fs.readdirSync(brainDir, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const dir = path.join(brainDir, ent.name);
+      const tx = path.join(dir, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!fs.existsSync(tx)) continue;
+      try {
+        const mtime = fs.statSync(tx).mtimeMs;
+        if (!best || mtime > best.mtime) best = { dir, mtime };
+      } catch {
+        // skip unreadable
+      }
+    }
+    return best?.dir ?? null;
+  }
+  if (app === 'claude' || app === 'claude-code') {
+    const projDir = path.join(home, '.claude', 'projects');
+    if (!fs.existsSync(projDir)) return null;
+    let bestFile: string | null = null;
+    let bestMtime = -1;
+    const walk = (dir: string, depth: number): void => {
+      if (depth > 3) return;
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) walk(full, depth + 1);
+        else if (ent.isFile() && ent.name.endsWith('.jsonl')) {
+          try {
+            const mtime = fs.statSync(full).mtimeMs;
+            if (mtime > bestMtime) {
+              bestMtime = mtime;
+              bestFile = full;
+            }
+          } catch {
+            // skip
+          }
+        }
+      }
+    };
+    walk(projDir, 0);
+    return bestFile;
+  }
+  return null;
+}
+
+function cleanCliPath(raw: string): string {
+  // Windows CMD turns "...\folder\" into "...\folder"" (escaped closing quote).
+  return raw.trim().replace(/^"+|"+$/g, '').trim();
+}
+
 function classifyToolCall(name: string, input: Record<string, unknown> | undefined): 'besra' | 'fallback' | 'other' {
   if (BESRA_TOOL_RE.test(name) || name.includes('besra')) return 'besra';
+  if (name === 'call_mcp_tool') {
+    const srv = unquoteArg(input?.ServerName ?? input?.server_name).toLowerCase();
+    const tool = unquoteArg(input?.ToolName ?? input?.tool_name).toLowerCase();
+    if (srv === 'besra' || BESRA_TOOL_RE.test(tool)) return 'besra';
+    return 'other';
+  }
+  if (name === 'read_file' || name === 'Read' || name === 'view_file') {
+    const target = unquoteArg(input?.Path ?? input?.path ?? input?.file_path).replaceAll('\\', '/').toLowerCase();
+    if (target.includes('/mcp/besra/') || target.includes('/mcp/')) return 'other';
+  }
   if ((name === 'Bash' || name === 'run_command') && typeof input?.command === 'string' && /\bbesra\s+/.test(input.command)) return 'besra';
-  if ((name === 'run_command') && typeof input?.CommandLine === 'string' && /\bbesra\s+/.test(input.CommandLine)) return 'besra';
+  if (name === 'run_command') {
+    const cmdLine = unquoteArg(input?.CommandLine);
+    if (/\bbesra(?:\.cmd)?\s+/.test(cmdLine)) return 'besra';
+  }
   if (RAW_FALLBACK_RE.test(name)) return 'fallback';
   return 'other';
 }
@@ -43,6 +147,8 @@ function classifyToolCall(name: string, input: Record<string, unknown> | undefin
 function isBlindFullRead(name: string, input: Record<string, unknown> | undefined): boolean {
   if (name !== 'Read' && name !== 'read_file' && name !== 'view_file') return false;
   if (!input) return true;
+  const target = unquoteArg(input.Path ?? input.path ?? input.file_path).replaceAll('\\', '/').toLowerCase();
+  if (target.includes('/mcp/')) return false;
   return input.offset === undefined && input.limit === undefined && input.StartLine === undefined && input.EndLine === undefined;
 }
 
@@ -51,10 +157,9 @@ function scanAntigravityAdoption(paths: readonly string[]): AdoptionMetrics {
   let rawFallbackCalls = 0;
   let blindLargeReads = 0;
   for (const p of paths) {
-    let stat: fs.Stats;
-    try { stat = fs.statSync(p); } catch { continue; }
-    if (!stat.isFile()) continue;
-    const raw = fs.readFileSync(p, 'utf8');
+    const file = resolveTranscriptFile(p);
+    if (!file) continue;
+    const raw = fs.readFileSync(file, 'utf8');
     for (const line of raw.split(/\r?\n/)) {
       if (!line.trim()) continue;
       let obj: Record<string, unknown>;
@@ -249,8 +354,8 @@ export async function runBesraBench(args: string[]): Promise<{ text: string; exi
   }
 
   if (compareIdx >= 0) {
-    const basePath = args[compareIdx + 1];
-    const trialPath = args[compareIdx + 2];
+    const basePath = args[compareIdx + 1] ? cleanCliPath(args[compareIdx + 1]!) : undefined;
+    const trialPath = args[compareIdx + 2] ? cleanCliPath(args[compareIdx + 2]!) : undefined;
     if (!basePath || !trialPath) {
       return {
         text: 'Usage: besra bench --compare <baseline-path> <trial-path> [--json]\n',
@@ -292,11 +397,24 @@ export async function runBesraBench(args: string[]): Promise<{ text: string; exi
       continue;
     }
     if (a.startsWith('-')) continue;
-    paths.push(a);
+    const cleaned = cleanCliPath(a);
+    const lower = cleaned.toLowerCase();
+    if (lower === 'antigravity' || lower === 'ag' || lower === 'claude' || lower === 'claude-code') {
+      const latest = findLatestAppTranscript(lower);
+      if (!latest) {
+        return {
+          text: `No recent transcript found for "${cleaned}".\n`,
+          exitCode: 1,
+        };
+      }
+      paths.push(latest);
+      continue;
+    }
+    paths.push(cleaned);
   }
   if (paths.length === 0) {
     return {
-      text: 'Usage: besra bench <transcript-path...> [--recent N] [--json]\n       besra bench --compare <baseline> <trial> [--json]\n',
+      text: 'Usage: besra bench <antigravity|ag|claude|transcript-path...> [--recent N] [--json]\n       besra bench --compare <baseline> <trial> [--json]\n',
       exitCode: 1,
     };
   }
