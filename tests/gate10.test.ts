@@ -401,13 +401,15 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
       cwd: repo,
       queries: [
         { type: 'glob', pattern: '*deal*' },
-        // Placeholder pattern:"*" with real glob:"*deal*" must promote glob -> pattern instead of matching everything.
+        // Placeholder pattern:"*" or bare word "Deal" with real glob:"*deal*" must promote glob -> pattern.
         { type: 'glob', pattern: '*', glob: '*deal*' },
+        { type: 'glob', pattern: 'Deal', glob: '*deal*' },
       ],
     });
     assert.ok(globRes.text.includes('DealModel.ts'), `Expected case-insensitive glob match:\n${globRes.text}`);
     assert.equal(globRes.text.includes('view_deal.png'), false, `Binary media should be excluded:\n${globRes.text}`);
     assert.equal(globRes.text.includes('OtherFile.ts'), false, `Placeholder "*" glob leaked unrelated files:\n${globRes.text}`);
+    assert.equal(globRes.text.includes('schema.sql'), false, `Bare word glob leaked unrelated files:\n${globRes.text}`);
   });
 
   it('fuses multi-signal per-file docs (ADRs + FTS5 + links), surfaces constant owners, and lists docs in SessionStart', async () => {

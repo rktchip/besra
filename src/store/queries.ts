@@ -783,7 +783,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       }
       seenBackend.add(co.rel_path);
       const list = co.names.split(',').filter(Boolean);
-      const preview = list.slice(0, 2).join(', ') + (list.length > 2 ? `, +${list.length - 2}` : '');
+      const preview = list.slice(0, 5).join(', ') + (list.length > 5 ? `, +${list.length - 5}` : '');
       constOwnerLines.push(`- [${co.lang} ${co.layer}] ${co.rel_path} (${co.loc}L; ${preview})`);
     }
   }
@@ -855,7 +855,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
         ).map((r) => Number(r.id))
       : [];
   const entNames = [...new Set([target.trim(), ...entRows.map((e) => e.name)])];
-  const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 5, 68);
+  const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 5, 80);
   const linkedTests = queryLinkedTests(store, entFileIds, entPaths, entNames, [norm], 5);
 
   return packCardSections(
@@ -1265,7 +1265,6 @@ function queryWhyDocs(
       const secs = [...g.sections.values()].sort((a, b) => b.rank - a.rank || a.startLine - b.startLine);
       const topSecs = secs.slice(0, 3);
       const conf: 'extracted' | 'inferred' = g.hasExtracted ? 'extracted' : 'inferred';
-      const spans = mergeDocSpans(topSecs.map((s) => ({ start: s.startLine, end: s.endLine })));
       let desc: string;
       if (topSecs.length === 1) {
         desc = topSecs[0]!.summary;
@@ -1273,10 +1272,28 @@ function queryWhyDocs(
         const heads = [...new Set(topSecs.map((s) => s.heading.replace(/\s*\([^)]*\)\s*/g, ' ').trim()))];
         desc = heads.join('; ');
       }
+      // If the top match is a container heading (no body prose of its own), widen its end span
+      // to cover the next child section(s) so readers see the whole topic range (e.g. Lifecycle/_filterByTeam).
+      const spanList = topSecs.map((s) => ({ start: s.startLine, end: s.endLine }));
+      const expandedSpans = spanList.map((sp, idx) => {
+        if (idx === 0 && topSecs[0]!.summary === topSecs[0]!.heading && g.sections.size >= 1) {
+          const next = store.db
+            .prepare(
+              `SELECT MAX(end_line) AS max_end FROM doc_sections d JOIN files f ON f.id = d.file_id
+               WHERE f.rel_path = ? AND d.start_line > ? AND d.start_line <= ?`,
+            )
+            .get(g.relPath, sp.start, sp.end + 35) as { max_end: number | null } | undefined;
+          if (next?.max_end && next.max_end > sp.end) {
+            return { start: sp.start, end: Math.min(next.max_end, sp.start + 40) };
+          }
+        }
+        return sp;
+      });
+      const finalSpans = mergeDocSpans(expandedSpans);
       if (desc.length > maxSummaryLen) {
         desc = `${desc.slice(0, maxSummaryLen - 3).trimEnd()}...`;
       }
-      return `- [${conf}] ${g.relPath}:${spans} — "${desc}"`;
+      return `- [${conf}] ${g.relPath}:${finalSpans} — "${desc}"`;
     });
 }
 

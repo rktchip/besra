@@ -121,11 +121,15 @@ export async function runBatchSearchTool(
           rawType === 'rg' || rawType === 'grep' || rawType === 'ripgrep'
             ? { ...q, type: 'regex' as const }
             : q;
-        // Accept `glob` as an alias for `pattern` on type:"glob" queries (even when models pass placeholder "*"/"**/*")
-        // and default globs to case-insensitive.
+        // Accept `glob` as an alias for `pattern` on type:"glob" queries (even when models pass placeholder "*"/"**/*"
+        // or a bare non-wildcard word while putting the real glob in `glob`), and default globs to case-insensitive.
         const rawPat = typeof qRec.pattern === 'string' ? qRec.pattern.trim() : '';
         const rawGlob = typeof qRec.glob === 'string' ? qRec.glob.trim() : '';
-        const isPlaceholderPat = !rawPat || rawPat === '*' || rawPat === '**/*';
+        const isPlaceholderPat =
+          !rawPat ||
+          rawPat === '*' ||
+          rawPat === '**/*' ||
+          (!rawPat.includes('*') && !rawPat.includes('?') && rawGlob.includes('*') && rawGlob.toLowerCase().includes(rawPat.toLowerCase()));
         const withPattern =
           nextQ.type === 'glob' && isPlaceholderPat && rawGlob && rawGlob !== '*' && rawGlob !== '**/*'
             ? { ...nextQ, pattern: rawGlob, glob: undefined }
@@ -136,6 +140,9 @@ export async function runBatchSearchTool(
       })
     : input.queries;
 
+  const batchLen = Array.isArray(normalizedList) ? normalizedList.length : 1;
+  const defaultBatchMaxResults = batchLen >= 2 ? Math.max(12, Math.floor(48 / batchLen)) : undefined;
+
   const safeQueries = Array.isArray(normalizedList)
     ? normalizedList.map((normalizedQ) => {
         if (!normalizedQ || typeof normalizedQ !== 'object') return normalizedQ;
@@ -145,10 +152,17 @@ export async function runBatchSearchTool(
           normalizedQ.type === 'glob' && normalizedQ.caseSensitive !== true && typeof normalizedQ.pattern === 'string'
             ? { ...normalizedQ, pattern: toCaseInsensitiveGlob(normalizedQ.pattern) }
             : normalizedQ;
-        if (!withCiPattern.glob) {
-          return { ...withCiPattern, glob: includeGenerated ? '!{.env,.env.local}' : DEFAULT_RG_EXCLUDE_GLOB };
+        const withCap =
+          defaultBatchMaxResults !== undefined &&
+          withCiPattern.maxResults === undefined &&
+          withCiPattern.outputMode !== 'count' &&
+          withCiPattern.outputMode !== 'files_with_matches'
+            ? { ...withCiPattern, maxResults: defaultBatchMaxResults }
+            : withCiPattern;
+        if (!withCap.glob) {
+          return { ...withCap, glob: includeGenerated ? '!{.env,.env.local}' : DEFAULT_RG_EXCLUDE_GLOB };
         }
-        return withCiPattern;
+        return withCap;
       })
     : normalizedList;
 
