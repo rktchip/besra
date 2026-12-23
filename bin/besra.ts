@@ -27,8 +27,8 @@ function printHelp(version: string): void {
       `besra v${version} — Unified local MCP & architecture engine`,
       '',
       'Usage:',
-      '  besra serve [--readonly] [--local-llm] [--fast-kernel] [--profile solo|strict] [--cwd <dir>]',
-      '  besra init [--cwd <dir>] [--client auto|all|<16 clients>] [--mode mcp|cli] [--local-llm] [--profile solo|strict] [--hooks] [--hooks-strict] [--git-hook] [--readonly] [--fast-kernel] [--force]',
+      '  besra serve [--readonly] [--local-llm] [--fast-kernel] [--no-native-binary] [--profile solo|strict] [--cwd <dir>]',
+      '  besra init [--cwd <dir>] [--client auto|all|<16 clients>] [--mode mcp|cli] [--local-llm] [--profile solo|strict] [--hooks] [--hooks-strict] [--git-hook] [--readonly] [--fast-kernel] [--no-native-binary] [--force]',
       '  besra map [auto|compact|area|flow|entity|reuse|docs|path|file|impact|handoff] [target] [--cwd <dir>]',
       '  besra check [--scope changed|all] [--profile solo|strict] [--fast-kernel] [--cwd <dir>]',
       '  besra decide "<summary>" [--applies A,B] [--title "..."] [--cwd <dir>]',
@@ -104,11 +104,13 @@ async function main(): Promise<void> {
     if (cmd === 'serve') {
       const readOnly = args.includes('--readonly');
       const localLlm = args.includes('--local-llm');
-      const fastKernel = args.includes('--fast-kernel');
+      const noNativeBinary = args.includes('--no-native-binary');
+      const fastKernel = !noNativeBinary && args.includes('--fast-kernel');
+      const allowNativeBinary = noNativeBinary ? false : undefined;
       const rawProfile = getFlagValue(args, '--profile');
       const profile: BesraProfile | undefined = rawProfile === 'strict' ? 'strict' : rawProfile === 'solo' ? 'solo' : undefined;
       const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
-      startBesraStdioServer({ readOnly, localLlm, fastKernel, profile, defaultCwd: cwd });
+      startBesraStdioServer({ readOnly, localLlm, fastKernel, allowNativeBinary, profile, defaultCwd: cwd });
       return;
     }
 
@@ -116,7 +118,9 @@ async function main(): Promise<void> {
       const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
       const force = args.includes('--force');
       const readOnly = args.includes('--readonly');
-      const fastKernel = args.includes('--fast-kernel');
+      const noNativeBinary = args.includes('--no-native-binary');
+      const fastKernel = !noNativeBinary && args.includes('--fast-kernel');
+      const allowNativeBinary = noNativeBinary ? false : undefined;
       const rawMode = getFlagValue(args, '--mode') as BesraInitMode | undefined;
       const mode: BesraInitMode = rawMode === 'cli' ? 'cli' : 'mcp';
       const rawProfile = getFlagValue(args, '--profile') as BesraProfile | undefined;
@@ -199,6 +203,7 @@ async function main(): Promise<void> {
         localLlm: args.includes('--local-llm'),
         readOnly,
         fastKernel,
+        allowNativeBinary,
         onProgress: writeProgress,
       });
       const statsLine =

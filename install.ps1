@@ -25,6 +25,7 @@ param(
   [switch]$ReadOnly,
   [switch]$LocalLlm,
   [switch]$FastKernel,
+  [switch]$NoNativeBinary,
   [ValidateSet("solo", "strict")]
   [string]$Profile = "solo",
   [ValidateSet("mcp", "cli")]
@@ -37,6 +38,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $NoNativeBinary -and ($env:ALLOW_NATIVE_BINARY -match '^(?i)(0|false|no|off)$')) {
+  $NoNativeBinary = $true
+}
 
 # Backward-compatible -Client alias maps cleanly to -Agents.
 if ($Agents.Trim() -eq "" -and $Client.Trim() -ne "") {
@@ -888,7 +893,11 @@ if ($skipWiring) {
 } else {
   $serverArgs = @("--no-warnings=ExperimentalWarning", $besraEntry, "serve")
   if ($ReadOnly) { $serverArgs += "--readonly" }
-  if ($FastKernel) { $serverArgs += "--fast-kernel" }
+  if ($NoNativeBinary) {
+    $serverArgs += "--no-native-binary"
+  } elseif ($FastKernel) {
+    $serverArgs += "--fast-kernel"
+  }
   if ($LocalLlm) { $serverArgs += "--local-llm" }
 
   $nInstalled = 0
@@ -908,7 +917,7 @@ if ($skipWiring) {
   $modeParts = @()
   if ($ReadOnly) { $modeParts += "readonly" } else { $modeParts += "full" }
   if ($LocalLlm) { $modeParts += "local-llm" }
-  if ($FastKernel) { $modeParts += "fast-kernel" }
+  if ($NoNativeBinary) { $modeParts += "no-native-binary" } elseif ($FastKernel) { $modeParts += "fast-kernel" }
   if ($selected.Count -gt 0) {
     try {
       New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
@@ -965,7 +974,7 @@ if ($RepoPath.Trim() -ne "") {
   $initCmd = "node --no-warnings=ExperimentalWarning `"$besraEntry`" init --cwd `"$RepoPath`" --profile $Profile --mode $Mode"
   if ($Hooks) { $initCmd += " --hooks" }
   if ($ReadOnly) { $initCmd += " --readonly" }
-  if ($FastKernel) { $initCmd += " --fast-kernel" }
+  if ($NoNativeBinary) { $initCmd += " --no-native-binary" } elseif ($FastKernel) { $initCmd += " --fast-kernel" }
   if ($LocalLlm) { $initCmd += " --local-llm" }
   if ($selected.Count -gt 0) { $initCmd += " --client " + ($selected -join ",") }
   $rc = Run-StepCmd -Index 7 -Label "besra doctor + repo init" -SubStep "besra init $RepoPath" -CommandLine $initCmd

@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { McpStdioServer, type McpToolDefinition } from '../adapters/agy-fast.js';
 import { closeAllStores } from '../adapters/sqlite-store.js';
 import { readHandoffSnapshotLine } from '../cli/decide.js';
-import { detectRepoStacks, type BesraProfile } from '../core/config.js';
+import { detectRepoStacks, resolveAllowNativeBinary, type BesraProfile } from '../core/config.js';
 import { normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
 import { extractRuntimeManifest, formatSessionManifestLine } from '../extractors/manifest-extractor.js';
 import { runApplyEditsTool } from '../tools/apply-edits.js';
@@ -19,6 +19,7 @@ export interface BesraServerOptions {
   readOnly?: boolean;
   localLlm?: boolean;
   fastKernel?: boolean;
+  allowNativeBinary?: boolean;
   profile?: BesraProfile;
   defaultCwd?: string;
   env?: NodeJS.ProcessEnv;
@@ -109,7 +110,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'batch_search',
-      description: '1-20 queries (text|regex|glob|git|packet|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of; <=8.8KB). Opts: kind, contextLines, maxMatches, maxBytes.',
+      description: '1-20 queries (text|regex|glob|git|packet|intent|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of; <=8.8KB). Opts: kind, contextLines, maxMatches, maxBytes.',
       inputSchema: {
         type: 'object',
         required: ['queries'],
@@ -156,12 +157,13 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
 
   defs.push({
     name: 'run_checks',
-    description: '1-12 cmds [{name,command}] + affectedTests (basis:working-tree|staged|vs-ref|vs-merge-base) + archCheck (45-90s, condensed; raw).',
+    description: '1-12 cmds [{name,command}] + compile + affectedTests (working-tree|staged|vs-ref|vs-merge-base) + archCheck (45-90s; raw).',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: { type: 'string' },
         commands: { type: 'array', items: { type: 'object' } },
+        compile: { type: 'boolean' },
         affectedTests: { type: 'boolean' },
         raw: { type: 'boolean' },
         archCheck: { type: 'object' },
@@ -246,6 +248,9 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
     return '';
   };
 
+  const allowNativeBinary = resolveAllowNativeBinary(opts.allowNativeBinary, opts.env);
+  const effectiveFastKernel = allowNativeBinary ? opts.fastKernel : false;
+
   server.registerTool(findDef('arch_map'), async (args) => {
     const cwdErr = missingCwdError(args);
     if (cwdErr) return cwdErr;
@@ -266,9 +271,9 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
             cwd: input.cwd,
             maxBytes: 1536,
           },
-          { defaultCwd, env: opts.env, fastKernel: opts.fastKernel },
+          { defaultCwd, env: opts.env, fastKernel: effectiveFastKernel },
         )
-      : await runArchMapTool(input, { defaultCwd, env: opts.env, fastKernel: opts.fastKernel });
+      : await runArchMapTool(input, { defaultCwd, env: opts.env, fastKernel: effectiveFastKernel });
     const notice = staleBuildNotice();
     return notice ? { ...res, text: `${notice}${res.text}` } : res;
   });
@@ -279,6 +284,7 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
     const res = await runBatchSearchTool(args as unknown as Parameters<typeof runBatchSearchTool>[0], {
       defaultCwd,
       env: opts.env,
+      allowNativeBinary,
     });
     return localCap && res.text.length > localCap ? { ...res, text: res.text.slice(0, localCap) } : res;
   });
@@ -307,7 +313,8 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
     return runChecksTool(args as BesraRunChecksInput, {
       defaultCwd,
       env: opts.env,
-      fastKernel: opts.fastKernel,
+      fastKernel: effectiveFastKernel,
+      allowNativeBinary,
       profile: opts.profile,
     });
   });

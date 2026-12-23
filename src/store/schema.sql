@@ -152,6 +152,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS doc_sections_fts USING fts5(
   summary
 );
 
+CREATE TABLE IF NOT EXISTS test_runs (
+  test_path TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  command TEXT NOT NULL,
+  tree_stamp TEXT,
+  ran_at INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS intent_fts USING fts5(
+  file_id UNINDEXED,
+  rel_path,
+  kind UNINDEXED,
+  title,
+  body_tokens,
+  tokenize='porter unicode61'
+);
+
 CREATE INDEX IF NOT EXISTS idx_files_rel_path ON files(rel_path);
 CREATE INDEX IF NOT EXISTS idx_files_layer ON files(layer);
 CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id);

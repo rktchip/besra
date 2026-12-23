@@ -12,6 +12,7 @@ AGENTS=""
 CLIENT=""
 READONLY=0
 LOCAL_LLM=0
+NO_NATIVE_BINARY=0
 PROFILE="solo"
 MODE="mcp"
 HOOKS=0
@@ -40,6 +41,7 @@ Usage: install.sh [options]
   --client SPEC         Alias for --agents
   --readonly            Register besra serve --readonly (4 tools)
   --local-llm           Register besra serve --local-llm (compact schemas)
+  --no-native-binary    Force strict pure-JS/WASM mode (ALLOW_NATIVE_BINARY=false)
   --profile solo|strict Default profile for --repo-path init (default: solo)
   --mode mcp|cli        Init mode (default: mcp)
   --hooks               Wire opt-in PreToolUse/PostToolUse hooks for --repo-path
@@ -60,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --client) CLIENT="$2"; shift 2 ;;
     --readonly) READONLY=1; shift ;;
     --local-llm) LOCAL_LLM=1; shift ;;
+    --no-native-binary) NO_NATIVE_BINARY=1; shift ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --hooks) HOOKS=1; shift ;;
@@ -99,6 +102,7 @@ manage_mcp() {
   BESRA_AGENTS="$AGENTS" \
   BESRA_READONLY="$READONLY" \
   BESRA_LOCAL_LLM="$LOCAL_LLM" \
+  BESRA_NO_NATIVE_BINARY="$NO_NATIVE_BINARY" \
   node --input-type=module - <<'NODE_EOF'
 import fs from 'node:fs';
 import os from 'node:os';
@@ -110,6 +114,7 @@ const entry = process.env.BESRA_ENTRY || '';
 const specRaw = (process.env.BESRA_AGENTS || 'auto').trim();
 const readOnly = process.env.BESRA_READONLY === '1';
 const localLlm = process.env.BESRA_LOCAL_LLM === '1';
+const noNativeBinary = process.env.BESRA_NO_NATIVE_BINARY === '1' || /^(0|false|no|off)$/i.test(process.env.ALLOW_NATIVE_BINARY || '');
 
 const defs = [
   { id: 'antigravity', format: 'json', key: 'mcpServers', cfg: path.join(home, '.gemini', 'config', 'mcp_config.json'), detect: [path.join(home, '.gemini', 'config'), path.join(home, '.gemini', 'antigravity')] },
@@ -299,6 +304,7 @@ if (action === 'uninstall') {
 const selected = resolveSelected();
 const serverArgs = ['--no-warnings=ExperimentalWarning', entry, 'serve'];
 if (readOnly) serverArgs.push('--readonly');
+if (noNativeBinary) serverArgs.push('--no-native-binary');
 if (localLlm) serverArgs.push('--local-llm');
 
 let wired = 0;
@@ -407,6 +413,7 @@ if [[ -n "$REPO_PATH" ]]; then
   INIT_ARGS=("--cwd" "$REPO_PATH" "--profile" "$PROFILE" "--mode" "$MODE")
   if [[ "$HOOKS" -eq 1 ]]; then INIT_ARGS+=("--hooks"); fi
   if [[ "$READONLY" -eq 1 ]]; then INIT_ARGS+=("--readonly"); fi
+  if [[ "$NO_NATIVE_BINARY" -eq 1 ]]; then INIT_ARGS+=("--no-native-binary"); fi
   if [[ "$LOCAL_LLM" -eq 1 ]]; then INIT_ARGS+=("--local-llm"); fi
   if [[ "$AGENTS" != "none" ]]; then INIT_ARGS+=("--client" "$AGENTS"); fi
   node --no-warnings=ExperimentalWarning "$BESRA_ENTRY" init "${INIT_ARGS[@]}" >/dev/null

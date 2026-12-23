@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { BesraStore } from '../adapters/sqlite-store.js';
+import { computeRepoTreeStamp } from '../checks/engine.js';
 import { packCardSections, type CardSection } from '../core/budget.js';
 import { detectRepoStacks } from '../core/config.js';
 import { getCachedActiveProviders } from '../extractors/entities/registry.js';
@@ -1490,7 +1491,27 @@ export function queryLinkedTests(
     }
   }
 
-  return [...matched.values()].slice(0, maxLines).map((t) => `- ${t.relPath}`);
+  const picked = [...matched.values()].slice(0, maxLines);
+  const runMap = store.getTestRunStatusMap(picked.map((t) => t.relPath));
+  let curStamp: string | null = null;
+  if (runMap.size > 0) {
+    curStamp = computeRepoTreeStamp(store.repoRoot);
+    if (!curStamp) {
+      try {
+        const rawMeta = store.getMeta('verified_tree_stamp');
+        if (rawMeta) curStamp = (JSON.parse(rawMeta) as { sha?: string }).sha ?? null;
+      } catch {
+        curStamp = null;
+      }
+    }
+  }
+  return picked.map((t) => {
+    const rec = runMap.get(t.relPath);
+    if (!rec) return `- ${t.relPath}`;
+    const shaTag = rec.treeStamp ? ` @ ${rec.treeStamp.slice(0, 7)}` : '';
+    const staleTag = curStamp && rec.treeStamp && rec.treeStamp !== curStamp ? '; stale' : '';
+    return `- ${t.relPath} [${rec.status}${shaTag}${staleTag}]`;
+  });
 }
 
 export function queryDocs(store: BesraStore, target: string, maxBytes: number): string {

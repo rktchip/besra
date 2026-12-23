@@ -12,6 +12,25 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { getRepoDbPath, normalizeRepoRoot } from '../core/paths.js';
 import type { ExtractedFileRecord } from '../extractors/protocol.js';
 
+export function splitIdentifierTokens(raw: string, maxChars = 3072): string {
+  const spaced = raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/[^A-Za-z0-9]+/g, ' ');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  let len = 0;
+  for (const tok of spaced.split(/\s+/)) {
+    const clean = tok.trim().toLowerCase();
+    if (clean.length < 2 || seen.has(clean)) continue;
+    seen.add(clean);
+    if (len + clean.length + 1 > maxChars) break;
+    out.push(clean);
+    len += clean.length + 1;
+  }
+  return out.join(' ');
+}
+
 export interface StoredFileStat {
   id: number;
   relPath: string;
@@ -73,6 +92,88 @@ export class BesraStore {
     if (!symColNames.has('const_value')) {
       this.db.exec('ALTER TABLE symbols ADD COLUMN const_value TEXT;');
     }
+    this.backfillIntentFtsIfEmpty();
+  }
+
+  private backfillIntentFtsIfEmpty(): void {
+    const fileCount = (this.db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number }).n;
+    if (fileCount === 0) return;
+    const intentCount = (this.db.prepare('SELECT COUNT(*) AS n FROM intent_fts').get() as { n: number }).n;
+    if (intentCount > 0) return;
+
+    const files = this.db.prepare('SELECT id, rel_path FROM files ORDER BY id').all() as Array<{ id: number; rel_path: string }>;
+    const symsByFile = new Map<number, string[]>();
+    for (const s of this.db.prepare('SELECT file_id, name, fqn FROM symbols').all() as Array<{
+      file_id: number;
+      name: string;
+      fqn: string;
+    }>) {
+      const list = symsByFile.get(Number(s.file_id)) ?? [];
+      list.push(s.name, s.fqn);
+      symsByFile.set(Number(s.file_id), list);
+    }
+    const ins = this.db.prepare('INSERT INTO intent_fts (file_id, rel_path, kind, title, body_tokens) VALUES (?, ?, ?, ?, ?)');
+    this.transaction(() => {
+      for (const f of files) {
+        const fid = Number(f.id);
+        const symWords = symsByFile.get(fid) ?? [];
+        const base = path.posix.basename(f.rel_path);
+        ins.run(fid, splitIdentifierTokens(f.rel_path, 512), 'file', base, splitIdentifierTokens(`${f.rel_path} ${symWords.join(' ')}`));
+      }
+      const docs = this.db
+        .prepare("SELECT d.file_id, f.rel_path, d.heading, d.summary FROM doc_sections d JOIN files f ON f.id = d.file_id WHERE d.status != 'deprecated'")
+        .all() as Array<{ file_id: number; rel_path: string; heading: string; summary: string }>;
+      for (const d of docs) {
+        ins.run(
+          Number(d.file_id),
+          splitIdentifierTokens(d.rel_path, 512),
+          'doc',
+          d.heading,
+          splitIdentifierTokens(`${d.rel_path} ${d.heading} ${d.summary}`, 1024),
+        );
+      }
+    });
+  }
+
+  recordTestRuns(
+    testPaths: readonly string[],
+    status: 'PASS' | 'FAIL',
+    command: string,
+    treeStamp: string | null,
+  ): void {
+    if (testPaths.length === 0) return;
+    const now = Date.now();
+    const stmt = this.db.prepare(
+      `INSERT INTO test_runs (test_path, status, command, tree_stamp, ran_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(test_path) DO UPDATE SET
+         status = excluded.status,
+         command = excluded.command,
+         tree_stamp = excluded.tree_stamp,
+         ran_at = excluded.ran_at`,
+    );
+    this.transaction(() => {
+      for (const tp of testPaths) {
+        stmt.run(tp.replaceAll('\\', '/'), status, command.slice(0, 140), treeStamp, now);
+      }
+    });
+  }
+
+  getTestRunStatusMap(testPaths: readonly string[]): Map<string, { status: string; treeStamp: string | null; ranAt: number }> {
+    const out = new Map<string, { status: string; treeStamp: string | null; ranAt: number }>();
+    if (testPaths.length === 0) return out;
+    try {
+      const ph = testPaths.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(`SELECT test_path, status, tree_stamp, ran_at FROM test_runs WHERE test_path IN (${ph})`)
+        .all(...testPaths) as Array<{ test_path: string; status: string; tree_stamp: string | null; ran_at: number }>;
+      for (const r of rows) {
+        out.set(r.test_path, { status: r.status, treeStamp: r.tree_stamp, ranAt: Number(r.ran_at) });
+      }
+    } catch {
+      // ignore on legacy read-only DB without test_runs
+    }
+    return out;
   }
 
   transaction<T>(fn: () => T): T {
@@ -154,6 +255,7 @@ export class BesraStore {
     const findFileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
     const delFtsStmt = this.db.prepare('DELETE FROM symbols_fts WHERE file_id = ?');
     const delDocFtsStmt = this.db.prepare('DELETE FROM doc_sections_fts WHERE file_id = ?');
+    const delIntentFtsStmt = this.db.prepare('DELETE FROM intent_fts WHERE file_id = ?');
     const delFileStmt = this.db.prepare('DELETE FROM files WHERE id = ?');
     const insFileStmt = this.db.prepare(
       'INSERT INTO files (rel_path, lang, mtime_ms, byte_size, content_hash, loc, layer, parse_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -179,6 +281,9 @@ export class BesraStore {
     const insDocFtsStmt = this.db.prepare(
       'INSERT INTO doc_sections_fts (section_id, file_id, rel_path, heading, summary) VALUES (?, ?, ?, ?, ?)',
     );
+    const insIntentFtsStmt = this.db.prepare(
+      'INSERT INTO intent_fts (file_id, rel_path, kind, title, body_tokens) VALUES (?, ?, ?, ?, ?)',
+    );
     const insEdgeStmt = this.db.prepare(
       'INSERT INTO edges (from_file_id, from_symbol_id, to_file_id, to_symbol_id, to_fqn, kind, confidence, line) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?)',
     );
@@ -198,6 +303,7 @@ export class BesraStore {
         if (existing) {
           delFtsStmt.run(Number(existing.id));
           delDocFtsStmt.run(Number(existing.id));
+          delIntentFtsStmt.run(Number(existing.id));
           delFileStmt.run(Number(existing.id));
         }
 
@@ -306,6 +412,31 @@ export class BesraStore {
             sec.isDecision ? 1 : 0,
           );
           insDocFtsStmt.run(Number(secRes.lastInsertRowid), fileId, rec.relPath, sec.heading, sec.summary);
+          if (sec.status !== 'deprecated') {
+            insIntentFtsStmt.run(
+              fileId,
+              splitIdentifierTokens(rec.relPath, 512),
+              'doc',
+              sec.heading,
+              splitIdentifierTokens(`${rec.relPath} ${sec.heading} ${sec.summary}`, 1024),
+            );
+          }
+        }
+
+        // Index one aggregated intent_fts metadata row per code/entity file.
+        if (rec.lang !== 'markdown') {
+          const metaTerms: string[] = [rec.relPath];
+          for (const s of rec.symbols) metaTerms.push(s.name, s.fqn);
+          for (const e of rec.entities) {
+            metaTerms.push(e.name, ...e.fields.map((f) => f.name));
+          }
+          insIntentFtsStmt.run(
+            fileId,
+            splitIdentifierTokens(rec.relPath, 512),
+            'file',
+            path.posix.basename(rec.relPath),
+            splitIdentifierTokens(metaTerms.join(' ')),
+          );
         }
 
         for (const io of rec.loopIoSites) {
@@ -344,6 +475,7 @@ export class BesraStore {
     const findFileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
     const delFtsStmt = this.db.prepare('DELETE FROM symbols_fts WHERE file_id = ?');
     const delDocFtsStmt = this.db.prepare('DELETE FROM doc_sections_fts WHERE file_id = ?');
+    const delIntentFtsStmt = this.db.prepare('DELETE FROM intent_fts WHERE file_id = ?');
     const delFileStmt = this.db.prepare('DELETE FROM files WHERE id = ?');
 
     this.transaction(() => {
@@ -352,6 +484,7 @@ export class BesraStore {
         if (existing) {
           delFtsStmt.run(Number(existing.id));
           delDocFtsStmt.run(Number(existing.id));
+          delIntentFtsStmt.run(Number(existing.id));
           delFileStmt.run(Number(existing.id));
         }
       }

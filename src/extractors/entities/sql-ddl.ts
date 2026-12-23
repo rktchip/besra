@@ -93,16 +93,26 @@ function stripLargeSqlDataRows(source: string): string {
   return out.join('\n');
 }
 
-function isOnlyDialectExtensionErrors(root: SyntaxNode, isDumpFile: boolean): boolean {
+function isOnlyDialectExtensionErrors(root: SyntaxNode, isDumpFile: boolean, ddlSource: string): boolean {
+  const lines = ddlSource.split(/\r?\n/);
   let sawError = false;
   let allDialect = true;
+  const stmtAround = (row: number): string => {
+    let start = row;
+    for (let i = row - 1; i >= Math.max(0, row - 15); i--) {
+      if ((lines[i] ?? '').includes(';')) break;
+      start = i;
+    }
+    return lines.slice(start, Math.min(lines.length, row + 2)).join('\n');
+  };
   const visit = (node: SyntaxNode): void => {
     if (!allDialect) return;
     if (node.type === 'ERROR' || node.isMissing) {
       sawError = true;
       const text = node.text;
       const parentText = node.parent?.text ?? '';
-      const combined = `${parentText}\n${text}`;
+      const stmtText = stmtAround(node.startPosition.row);
+      const combined = `${parentText}\n${stmtText}\n${text}`;
       const isSqlite = /\bCREATE\s+VIRTUAL\s+TABLE\b|\bUSING\s+fts\d\b|\bPRAGMA\b/i.test(combined);
       const isMysqlDump =
         isDumpFile &&
@@ -220,7 +230,7 @@ export async function extractSqlFile(
 
     const isDumpFile = source.length > LARGE_SQL_BYTES || /\/\*!\d+|mysqldump|LOCK\s+TABLES/i.test(source.slice(0, 4096));
     const hasRealError =
-      root.hasError && !(entities.length > 0 && isOnlyDialectExtensionErrors(root, isDumpFile));
+      root.hasError && !(entities.length > 0 && isOnlyDialectExtensionErrors(root, isDumpFile, ddlSource));
 
     return {
       relPath,

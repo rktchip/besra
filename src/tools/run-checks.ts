@@ -3,9 +3,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runChecks, type CheckCommandSpec, type RunChecksInput } from '../adapters/agy-fast.js';
 import { openRepoStore } from '../adapters/sqlite-store.js';
-import { detectChangedFilesWithBasis, runArchCheck, type DiffBasis } from '../checks/engine.js';
+import { computeRepoTreeStamp, detectChangedFilesWithBasis, runArchCheck, type DiffBasis } from '../checks/engine.js';
 import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
-import type { BesraProfile } from '../core/config.js';
+import { resolveAllowNativeBinary, type BesraProfile } from '../core/config.js';
 import { normalizeRepoRoot } from '../core/paths.js';
 import { ensureRepoSynced } from '../core/sync.js';
 import { extractRuntimeManifest } from '../extractors/manifest-extractor.js';
@@ -21,11 +21,104 @@ export interface BesraCheckCommandSpec extends CheckCommandSpec {
 export interface BesraRunChecksInput extends Partial<Omit<RunChecksInput, 'commands'>> {
   commands?: BesraCheckCommandSpec[];
   affectedTests?: boolean;
+  compile?: boolean;
   basis?: DiffBasis;
   baseRef?: string;
   raw?: boolean;
   archCheck?: boolean | { scope?: 'changed' | 'all'; basis?: DiffBasis; baseRef?: string };
   profile?: BesraProfile;
+}
+
+export interface DetectedCheckProvider {
+  id: string;
+  kind: 'compile' | 'test';
+  command: string;
+}
+
+function findPytestBin(repoRoot: string): string {
+  const candidates =
+    process.platform === 'win32'
+      ? ['.venv/Scripts/pytest.exe', 'venv/Scripts/pytest.exe', '.venv/Scripts/pytest.cmd']
+      : ['.venv/bin/pytest', 'venv/bin/pytest'];
+  for (const rel of candidates) {
+    if (fs.existsSync(path.join(repoRoot, rel))) return rel;
+  }
+  return 'pytest';
+}
+
+function findCppBuildDir(repoRoot: string): string | null {
+  for (const dir of ['build', 'out/build', 'cmake-build-release', 'cmake-build-debug']) {
+    const abs = path.join(repoRoot, dir);
+    if (!fs.existsSync(abs)) continue;
+    if (
+      fs.existsSync(path.join(abs, 'CMakeCache.txt')) ||
+      fs.existsSync(path.join(abs, 'build.ninja')) ||
+      fs.existsSync(path.join(abs, 'CTestTestfile.cmake'))
+    ) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+export function detectProjectCheckProviders(repoRoot: string): DetectedCheckProvider[] {
+  const providers: DetectedCheckProvider[] = [];
+  const exists = (rel: string): boolean => fs.existsSync(path.join(repoRoot, rel));
+
+  // C / C++ / CUDA (Windows, Linux, macOS)
+  const buildDir = findCppBuildDir(repoRoot);
+  if (buildDir) {
+    if (exists(path.join(buildDir, 'CMakeCache.txt'))) {
+      providers.push({ id: 'cmake', kind: 'compile', command: `cmake --build ${buildDir} --parallel` });
+    } else if (exists(path.join(buildDir, 'build.ninja'))) {
+      providers.push({ id: 'ninja', kind: 'compile', command: `ninja -C ${buildDir}` });
+    }
+    if (exists(path.join(buildDir, 'CTestTestfile.cmake'))) {
+      providers.push({ id: 'ctest', kind: 'test', command: `ctest --test-dir ${buildDir} --output-on-failure` });
+    }
+  } else if (process.platform === 'win32') {
+    try {
+      const sln = fs.readdirSync(repoRoot).find((f) => f.endsWith('.sln'));
+      if (sln) providers.push({ id: 'msbuild', kind: 'compile', command: `msbuild "${sln}" /m /nologo` });
+    } catch {
+      // ignore unreadable root
+    }
+  } else if (exists('Makefile') && exists('src')) {
+    providers.push({ id: 'make', kind: 'compile', command: 'make -j4' });
+  }
+
+  // Python (Windows .venv/Scripts + POSIX .venv/bin)
+  if (exists('pytest.ini') || exists('pyproject.toml') || exists('tests')) {
+    const pyBin = findPytestBin(repoRoot);
+    const hasPy =
+      exists('pytest.ini') ||
+      exists('pyproject.toml') ||
+      (exists('tests') &&
+        (() => {
+          try {
+            return fs.readdirSync(path.join(repoRoot, 'tests')).some((f) => f.endsWith('.py'));
+          } catch {
+            return false;
+          }
+        })());
+    if (hasPy) {
+      providers.push({ id: 'pytest', kind: 'test', command: pyBin });
+    }
+  }
+
+  // TypeScript / Node
+  if (exists('tsconfig.json')) {
+    providers.push({ id: 'tsc', kind: 'compile', command: 'npx --no-install tsc --noEmit' });
+  }
+  // Go / Rust
+  if (exists('go.mod')) {
+    providers.push({ id: 'go', kind: 'compile', command: 'go build ./...' });
+  }
+  if (exists('Cargo.toml')) {
+    providers.push({ id: 'cargo', kind: 'compile', command: 'cargo check' });
+  }
+
+  return providers;
 }
 
 function detectJsTestRunner(repoRoot: string, testScript: string | undefined): 'vitest' | 'jest' | 'node' {
@@ -54,30 +147,50 @@ function buildAffectedTestCommands(
   env?: NodeJS.ProcessEnv,
   basis?: DiffBasis,
   baseRef?: string,
-): { commands: CheckCommandSpec[]; basis: string } {
+  includeCompile = false,
+): { commands: CheckCommandSpec[]; basis: string; linkedTestPaths: string[]; providerIds: string[] } {
   const detected = detectChangedFilesWithBasis(repoRoot, basis ?? 'working-tree', baseRef, !basis);
   const dirty = detected.files;
-  if (dirty.length === 0) return { commands: [], basis: detected.basisLabel };
+  const projectProviders = detectProjectCheckProviders(repoRoot);
+  const providerIds: string[] = [];
+  if (dirty.length === 0 && !includeCompile) {
+    return { commands: [], basis: detected.basisLabel, linkedTestPaths: [], providerIds };
+  }
+
   const store = openRepoStore(repoRoot, { env });
-  const rows = store.db
-    .prepare(`SELECT id, rel_path FROM files WHERE rel_path IN (${dirty.map(() => '?').join(',')})`)
-    .all(...dirty) as Array<{ id: number; rel_path: string }>;
+  const rows =
+    dirty.length > 0
+      ? (store.db
+          .prepare(`SELECT id, rel_path FROM files WHERE rel_path IN (${dirty.map(() => '?').join(',')})`)
+          .all(...dirty) as Array<{ id: number; rel_path: string }>)
+      : [];
   const fileIds = rows.map((r) => Number(r.id));
-  const rawLinked = queryLinkedTests(store, fileIds, dirty, [], [], 6);
+  const rawLinked = dirty.length > 0 ? queryLinkedTests(store, fileIds, dirty, [], [], 6) : [];
   const testFiles = rawLinked
     .map((l) => /^-\s+(\S+)/.exec(l)?.[1] ?? '')
     .filter((f) => f && !f.startsWith('Run:'));
   const unique = [...new Set(testFiles)];
   const manifest = extractRuntimeManifest(repoRoot);
   const cmds: CheckCommandSpec[] = [];
+
+  if (includeCompile) {
+    for (const p of projectProviders.filter((x) => x.kind === 'compile').slice(0, 2)) {
+      cmds.push({ name: `compile-${p.id}`, command: p.command });
+      providerIds.push(p.id);
+    }
+  }
+
   const jsUnitTests = unique.filter(
     (f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f) && !/(?:^|\/)e2e\/|\.e2e\./i.test(f),
   );
   const pyTests = unique.filter((f) => /(?:^|\/)test_[^/]+\.py$|_test\.py$/.test(f));
+  const cppTests = unique.filter((f) => /(?:test_|_test\.|_test\b).*\.(?:cpp|cc|cxx|cu)$/i.test(f));
   const goTests = unique.filter((f) => /_test\.go$/.test(f));
+
   if (jsUnitTests.length > 0) {
     const quoted = jsUnitTests.map((f) => `"${f}"`).join(' ');
     const runner = detectJsTestRunner(repoRoot, manifest.scripts.test);
+    providerIds.push(runner);
     if (runner === 'vitest') {
       cmds.push({ name: 'affected-vitest', command: `npx vitest run ${quoted}` });
     } else if (runner === 'jest') {
@@ -89,16 +202,28 @@ function buildAffectedTestCommands(
     }
   }
   if (pyTests.length > 0) {
-    cmds.push({ name: 'affected-pytest', command: `pytest ${pyTests.map((f) => `"${f}"`).join(' ')}` });
+    const pyBin = findPytestBin(repoRoot);
+    providerIds.push('pytest');
+    cmds.push({ name: 'affected-pytest', command: `${pyBin} ${pyTests.map((f) => `"${f}"`).join(' ')}` });
+  }
+  if (cppTests.length > 0) {
+    const ctestProv = projectProviders.find((p) => p.id === 'ctest');
+    if (ctestProv) {
+      const regex = cppTests.map((f) => path.posix.basename(f, path.posix.extname(f))).join('|');
+      providerIds.push('ctest');
+      cmds.push({ name: 'affected-ctest', command: `${ctestProv.command} -R "${regex}"` });
+    }
   }
   if (goTests.length > 0) {
+    providerIds.push('go');
     const pkgs = [...new Set(goTests.map((f) => `./${f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.'}`))];
     cmds.push({ name: 'affected-go-tests', command: `go test ${pkgs.join(' ')}` });
   }
   if (cmds.length === 0 && manifest.scripts.test) {
+    providerIds.push('manifest-test');
     cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
   }
-  return { commands: cmds, basis: detected.basisLabel };
+  return { commands: cmds, basis: detected.basisLabel, linkedTestPaths: unique, providerIds: [...new Set(providerIds)] };
 }
 
 export async function runBasicArchCheck(
@@ -120,33 +245,51 @@ export async function runBasicArchCheck(
 
 export async function runChecksTool(
   input: BesraRunChecksInput,
-  opts?: { defaultCwd?: string; env?: NodeJS.ProcessEnv; fastKernel?: boolean; profile?: BesraProfile },
+  opts?: {
+    defaultCwd?: string;
+    env?: NodeJS.ProcessEnv;
+    fastKernel?: boolean;
+    profile?: BesraProfile;
+    allowNativeBinary?: boolean;
+  },
 ): Promise<{ text: string; isError: boolean }> {
   const cwd = normalizeRepoRoot(input.cwd ?? opts?.defaultCwd ?? process.cwd());
+  const allowNativeBinary = resolveAllowNativeBinary(opts?.allowNativeBinary, opts?.env);
   const parts: string[] = [];
   let isError = false;
 
   const archObj = typeof input.archCheck === 'object' ? input.archCheck : undefined;
   const effBasis = input.basis ?? archObj?.basis;
   const effBaseRef = input.baseRef ?? archObj?.baseRef;
+  const availableProviders = allowNativeBinary ? detectProjectCheckProviders(cwd) : [];
 
   let effectiveCommands: BesraCheckCommandSpec[] = Array.isArray(input.commands) ? [...input.commands] : [];
-  if (effectiveCommands.length === 0 && input.affectedTests) {
+  let trackedTestPaths: string[] = [];
+
+  if (!allowNativeBinary && (effectiveCommands.length > 0 || input.affectedTests || input.compile)) {
+    parts.push('[compile/tests skipped: ALLOW_NATIVE_BINARY=false — static WASM arch_check only]');
+    effectiveCommands = [];
+  } else if (effectiveCommands.length === 0 && (input.affectedTests || input.compile)) {
     await ensureRepoSynced(cwd, { env: opts?.env, fastKernel: opts?.fastKernel });
-    const built = buildAffectedTestCommands(cwd, opts?.env, effBasis, effBaseRef);
+    const built = buildAffectedTestCommands(cwd, opts?.env, effBasis, effBaseRef, Boolean(input.compile));
     effectiveCommands = built.commands;
+    trackedTestPaths = built.linkedTestPaths;
     if (effectiveCommands.length === 0) {
-      parts.push(`[affectedTests basis=${built.basis}] no linked tests detected; pass commands:[...].`);
+      const provHint = availableProviders.length > 0 ? ` | detected: ${availableProviders.map((p) => p.id).join(',')}` : '';
+      parts.push(`[affectedTests basis=${built.basis}${provHint}] no linked tests detected; pass commands:[...].`);
     } else {
-      parts.push(`[affectedTests basis=${built.basis}] running: ${effectiveCommands.map((c) => c.command).join('; ')}`);
+      const provPart = built.providerIds.length > 0 ? ` providers=${built.providerIds.join(',')}` : '';
+      parts.push(`[affectedTests basis=${built.basis}${provPart}] running: ${effectiveCommands.map((c) => c.command).join('; ')}`);
     }
+  } else if (allowNativeBinary && availableProviders.length > 0 && effectiveCommands.length === 0) {
+    parts.push(
+      `[check providers available: ${availableProviders.map((p) => `${p.id} (${p.kind})`).join(', ')} — pass compile:true or affectedTests:true to run]`,
+    );
   }
 
   const hasCommands = effectiveCommands.length > 0;
   if (hasCommands) {
-    const anyRaw =
-      Boolean(input.raw) ||
-      effectiveCommands.some((c) => Boolean(c.raw));
+    const anyRaw = Boolean(input.raw) || effectiveCommands.some((c) => Boolean(c.raw));
     const effectiveTimeout =
       typeof input.timeoutSec === 'number' && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
         ? Math.trunc(input.timeoutSec)
@@ -165,10 +308,30 @@ export async function runChecksTool(
     });
     const cleanText = res.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, '');
     const isTimeout = /\[TIMEOUT\b|timed out/i.test(cleanText);
-    const hasFailure =
-      res.isError ||
-      isTimeout ||
-      /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(cleanText);
+    const hasFailure = res.isError || isTimeout || /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(cleanText);
+
+    // Extract any explicit test file paths mentioned in custom commands so test_runs records them too.
+    if (trackedTestPaths.length === 0) {
+      for (const c of effectiveCommands) {
+        const m = c.command.match(/(?:src|tests?)\/[^\s"']+\.(?:test|spec)\.[cm]?[jt]sx?|tests?\/[^\s"']+\.py|[^\s"']+_test\.(?:go|py|cpp)/gi);
+        if (m) trackedTestPaths.push(...m.map((x) => x.replaceAll('\\', '/')));
+      }
+    }
+    if (trackedTestPaths.length > 0) {
+      try {
+        const store = openRepoStore(cwd, { env: opts?.env });
+        const stamp = computeRepoTreeStamp(cwd);
+        store.recordTestRuns(
+          [...new Set(trackedTestPaths)],
+          hasFailure ? 'FAIL' : 'PASS',
+          effectiveCommands.map((c) => c.command).join('; '),
+          stamp,
+        );
+      } catch {
+        // ignore telemetry write errors
+      }
+    }
+
     if (hasFailure && !anyRaw) {
       const condensed = condenseCheckOutput(cleanText);
       const timeoutNote = isTimeout
@@ -187,9 +350,16 @@ export async function runChecksTool(
 
   const runArch = Boolean(input.archCheck) || !hasCommands;
   if (runArch) {
-    const scope =
-      typeof input.archCheck === 'object' && input.archCheck?.scope === 'all' ? 'all' : 'changed';
-    const check = await runBasicArchCheck(cwd, scope, opts?.env, opts?.fastKernel, input.profile ?? opts?.profile, effBasis, effBaseRef);
+    const scope = typeof input.archCheck === 'object' && input.archCheck?.scope === 'all' ? 'all' : 'changed';
+    const check = await runBasicArchCheck(
+      cwd,
+      scope,
+      opts?.env,
+      allowNativeBinary ? opts?.fastKernel : false,
+      input.profile ?? opts?.profile,
+      effBasis,
+      effBaseRef,
+    );
     parts.push(check.text);
     if (!check.ok && !hasCommands) {
       isError = false;

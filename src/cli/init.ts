@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { closeStore, openRepoStore } from '../adapters/sqlite-store.js';
-import { detectRepoStacks, type BesraProfile } from '../core/config.js';
+import { detectRepoStacks, resolveAllowNativeBinary, type BesraProfile } from '../core/config.js';
 import { getBesraDataDir, normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
 import { ensureRepoSynced, type SyncProgressEvent } from '../core/sync.js';
 import { detectActiveProviders } from '../extractors/entities/registry.js';
@@ -151,11 +151,15 @@ function writeFencedMarkdown(
 
 function buildBesraMcpEntry(
   entryScript: string,
-  opts?: { readOnly?: boolean; fastKernel?: boolean; localLlm?: boolean },
+  opts?: { readOnly?: boolean; fastKernel?: boolean; localLlm?: boolean; allowNativeBinary?: boolean },
 ): { command: string; args: string[] } {
   const serverArgs = ['--no-warnings=ExperimentalWarning', entryScript, 'serve'];
   if (opts?.readOnly) serverArgs.push('--readonly');
-  if (opts?.fastKernel) serverArgs.push('--fast-kernel');
+  if (opts?.allowNativeBinary === false) {
+    serverArgs.push('--no-native-binary');
+  } else if (opts?.fastKernel) {
+    serverArgs.push('--fast-kernel');
+  }
   if (opts?.localLlm) serverArgs.push('--local-llm');
   return { command: 'node', args: serverArgs };
 }
@@ -336,21 +340,23 @@ export function syncGlobalAgentConfigs(
     const spec = CLIENT_SPECS[client];
     if (spec.mcpScope !== 'home' || !spec.mcpPath) continue;
     const targetCfg = client === 'hermes' ? resolveHermesConfigPath(homeDir, env) : path.join(homeDir, spec.mcpPath);
-    // Preserve existing user server flags (--readonly, --fast-kernel, --local-llm).
+    // Preserve existing user server flags (--readonly, --fast-kernel, --local-llm, --no-native-binary).
     let readOnly = false;
     let fastKernel = false;
     let localLlm = false;
+    let allowNativeBinary = true;
     if (fs.existsSync(targetCfg)) {
       try {
         const raw = fs.readFileSync(targetCfg, 'utf8');
         readOnly = raw.includes('--readonly');
-        fastKernel = raw.includes('--fast-kernel');
+        allowNativeBinary = !raw.includes('--no-native-binary');
+        fastKernel = allowNativeBinary && raw.includes('--fast-kernel');
         localLlm = raw.includes('--local-llm');
       } catch {
         // ignore
       }
     }
-    const mcpEntry = buildBesraMcpEntry(entryScript, { readOnly, fastKernel, localLlm });
+    const mcpEntry = buildBesraMcpEntry(entryScript, { readOnly, fastKernel, localLlm, allowNativeBinary });
     if (spec.mcpFormat === 'toml') {
       actions.push(writeCodexToml(targetCfg, mcpEntry));
     } else if (spec.mcpFormat === 'yaml') {
@@ -412,6 +418,7 @@ export async function runBesraInit(
     localLlm?: boolean;
     readOnly?: boolean;
     fastKernel?: boolean;
+    allowNativeBinary?: boolean;
     skipIndex?: boolean;
     env?: NodeJS.ProcessEnv;
     onProgress?: (event: SyncProgressEvent) => void;
@@ -430,11 +437,13 @@ export async function runBesraInit(
   const template = mode === 'cli' ? CLI_MODE_TEMPLATE : isLocalLlm ? LOCAL_LLM_TEMPLATE : loadAgentsTemplate();
 
   // Entry script path resolves cleanly from compiled dist/src/cli/init.js -> dist/bin/besra.js.
+  const effectiveAllowNative = resolveAllowNativeBinary(opts?.allowNativeBinary, env);
   const entryScript = path.resolve(import.meta.dirname, '..', '..', 'bin', 'besra.js');
   const mcpEntry = buildBesraMcpEntry(entryScript, {
     readOnly: opts?.readOnly,
-    fastKernel: opts?.fastKernel,
+    fastKernel: effectiveAllowNative ? opts?.fastKernel : false,
     localLlm: isLocalLlm,
+    allowNativeBinary: effectiveAllowNative,
   });
 
   const files: InitFileAction[] = [];

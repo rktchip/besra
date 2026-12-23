@@ -135,3 +135,13 @@ export function detectRepoStacks(repoRoot: string, relFiles: readonly string[]):
   }
   return [...stacks].sort();
 }
+
+export function resolveAllowNativeBinary(
+  explicitFlag?: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (typeof explicitFlag === 'boolean') return explicitFlag;
+  const raw = env.ALLOW_NATIVE_BINARY?.trim().toLowerCase();
+  if (raw === '0' || raw === 'false' || raw === 'no' || raw === 'off') return false;
+  return true;
+}

@@ -14,7 +14,8 @@ export type PacketQueryType =
   | 'callees_of'
   | 'writers_of'
   | 'readers_of'
-  | 'fills_of';
+  | 'fills_of'
+  | 'intent';
 
 export const PACKET_QUERY_TYPES = new Set<string>([
   'packet',
@@ -24,6 +25,7 @@ export const PACKET_QUERY_TYPES = new Set<string>([
   'writers_of',
   'readers_of',
   'fills_of',
+  'intent',
 ]);
 
 export interface PacketHelperDeps {
@@ -45,6 +47,46 @@ interface SymbolRow {
   end_line: number;
   layer: string;
   parse_error: string | null;
+}
+
+const INTENT_STOPWORDS = new Set([
+  'the', 'is', 'are', 'was', 'were', 'where', 'what', 'when', 'which', 'how', 'why', 'does', 'do', 'did',
+  'for', 'of', 'in', 'to', 'on', 'at', 'by', 'from', 'with', 'and', 'or', 'handle', 'handled', 'handling',
+  'file', 'files', 'code', 'find', 'show', 'much', 'work',
+]);
+
+const INTENT_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
+  quant: ['quantize', 'quantization', 'quantized', 'fp4', 'nvfp4', 'mxfp4', 'int4', 'int8', 'gguf'],
+  quantization: ['quant', 'quantize', 'quantized', 'fp4', 'nvfp4', 'mxfp4', 'int4', 'int8'],
+  quantize: ['quant', 'quantization', 'fp4', 'nvfp4', 'mxfp4'],
+  auth: ['login', 'session', 'token', 'jwt', 'oauth', 'rbac', 'permission'],
+  cfg: ['config', 'configuration', 'settings', 'env', 'options'],
+  config: ['cfg', 'settings', 'env', 'options'],
+  fmt: ['format', 'layout', 'dtype', 'type', 'encoding', 'schema'],
+  format: ['fmt', 'layout', 'dtype', 'type', 'encoding', 'schema'],
+  perf: ['bench', 'benchmark', 'latency', 'cache', 'throughput', 'speed'],
+  db: ['sql', 'sqlite', 'postgres', 'pocketbase', 'migration', 'schema'],
+  route: ['routes', 'controller', 'handler', 'api', 'endpoint'],
+  weight: ['weights', 'tensor', 'blob', 'loader', 'pack'],
+  weights: ['weight', 'tensor', 'blob', 'loader', 'pack'],
+};
+
+function buildIntentGroups(raw: string): string[][] {
+  const tokens = raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => t.length >= 2 && !INTENT_STOPWORDS.has(t));
+  const groups: string[][] = [];
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    if (seen.has(tok)) continue;
+    seen.add(tok);
+    const syns = INTENT_SYNONYMS[tok] ?? [];
+    groups.push([tok, ...syns]);
+    if (groups.length >= 6) break;
+  }
+  return groups;
 }
 
 const SKIP_IDENT_RE =
@@ -260,16 +302,20 @@ async function runServeRankedSweep(
   deps: PacketHelperDeps,
   includeGenerated: boolean,
   capMatches: number,
+  allowNativeBinary = true,
 ): Promise<{
   kept: Array<{ relPath: string; line: number; text: string }>;
   hiddenFooter: string;
   allMatchedFiles: string[];
 }> {
-  const res = await runBatchSearch({
-    cwd,
-    queries: [{ ...rgQuery, maxResults: 90 }],
-    maxChars: 24_000,
-  });
+  const res = await runBatchSearch(
+    {
+      cwd,
+      queries: [{ ...rgQuery, maxResults: 90 }],
+      maxChars: 24_000,
+    },
+    allowNativeBinary ? undefined : { forceNodeFallback: true },
+  );
   const parsed = parseRgMatchLines(res.text, cwd, deps, includeGenerated);
   const byFile = new Map<string, Array<{ relPath: string; line: number; text: string }>>();
   for (const h of parsed) {
@@ -294,11 +340,14 @@ async function runServeRankedSweep(
 
   if (res.text.includes('... [truncated')) {
     try {
-      const cntRes = await runBatchSearch({
-        cwd,
-        queries: [{ ...rgQuery, outputMode: 'count', maxResults: 200 }],
-        maxChars: 8192,
-      });
+      const cntRes = await runBatchSearch(
+        {
+          cwd,
+          queries: [{ ...rgQuery, outputMode: 'count', maxResults: 200 }],
+          maxChars: 8192,
+        },
+        allowNativeBinary ? undefined : { forceNodeFallback: true },
+      );
       const shownPerFile = new Map<string, number>();
       for (const k of kept) shownPerFile.set(k.relPath, (shownPerFile.get(k.relPath) ?? 0) + 1);
       for (const cl of cntRes.text.split('\n')) {
@@ -381,6 +430,7 @@ export async function runPacketStyleQuery(opts: {
   contextLines?: number;
   maxMatches?: number;
   budgetBytes: number;
+  allowNativeBinary?: boolean;
   deps: PacketHelperDeps;
   env?: NodeJS.ProcessEnv;
 }): Promise<string> {
@@ -397,6 +447,7 @@ export async function runPacketStyleQuery(opts: {
     contextLines = 2,
     maxMatches = 8,
     budgetBytes,
+    allowNativeBinary = true,
     deps,
     env,
   } = opts;
@@ -420,6 +471,91 @@ export async function runPacketStyleQuery(opts: {
 
   const scopeSuffix = queryPath ? ` (in ${queryPath})` : '';
   const baseGlob = glob ?? (includeGenerated ? '!{.env,.env.local}' : deps.DEFAULT_RG_EXCLUDE_GLOB);
+
+  if (type === 'intent') {
+    const groups = buildIntentGroups(pattern);
+    if (groups.length === 0) {
+      return `## Query ${queryIndex} [intent] ${pattern}${scopeSuffix}\n(no meaningful search terms)`;
+    }
+    const allTerms = [...new Set(groups.flat())].slice(0, 24);
+    const ftsExpr = allTerms.map((t) => `"${t}"*`).join(' OR ');
+    let rows: Array<{
+      file_id: number;
+      actual_path: string;
+      kind: string;
+      title: string;
+      body_tokens: string;
+      score: number;
+    }> = [];
+    try {
+      rows = store.db
+        .prepare(
+          `SELECT i.file_id, f.rel_path AS actual_path, i.kind, i.title, i.body_tokens,
+                  bm25(intent_fts, 3.0, 2.5, 1.0) AS score
+           FROM intent_fts i JOIN files f ON f.id = i.file_id
+           WHERE intent_fts MATCH ?
+           LIMIT 60`,
+        )
+        .all(ftsExpr) as typeof rows;
+    } catch {
+      rows = [];
+    }
+    const scopePrefix = queryPath ? queryPath.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase() : '';
+    const scored = rows
+      .filter((r) => !scopePrefix || r.actual_path.toLowerCase().startsWith(scopePrefix))
+      .map((r) => {
+        const hay = `${r.actual_path} ${r.title} ${r.body_tokens}`.toLowerCase();
+        let groupHits = 0;
+        for (const g of groups) {
+          if (g.some((term) => hay.includes(term) || (term.length >= 4 && hay.includes(term.slice(0, 4))))) {
+            groupHits++;
+          }
+        }
+        const rankPenalty = r.kind === 'doc' ? 0 : deps.classifyPathRank(r.actual_path) * 18;
+        const composite = groupHits * 100 - r.score - rankPenalty;
+        return { ...r, groupHits, composite };
+      })
+      .sort((a, b) => b.composite - a.composite || a.actual_path.localeCompare(b.actual_path));
+
+    const codeHits: typeof scored = [];
+    const seenFiles = new Set<string>();
+    const docHits: typeof scored = [];
+    const seenDocs = new Set<string>();
+    for (const r of scored) {
+      if (r.kind === 'doc') {
+        const dk = `${r.actual_path}:${r.title}`;
+        if (!seenDocs.has(dk) && docHits.length < 4) {
+          seenDocs.add(dk);
+          docHits.push(r);
+        }
+      } else if (!seenFiles.has(r.actual_path) && codeHits.length < maxMatches) {
+        seenFiles.add(r.actual_path);
+        codeHits.push(r);
+      }
+    }
+
+    const out: string[] = [
+      `## Query ${queryIndex} [intent] ${pattern}${scopeSuffix} (Porter FTS5 + identifier-split BM25)`,
+    ];
+    if (codeHits.length > 0) {
+      out.push('### Matched Code Files');
+      for (const c of codeHits) {
+        const syms = store.db
+          .prepare('SELECT name, start_line, end_line FROM symbols WHERE file_id = ? ORDER BY start_line LIMIT 3')
+          .all(c.file_id) as Array<{ name: string; start_line: number; end_line: number }>;
+        const symSummary = syms.length > 0 ? ` — syms: ${syms.map((s) => `${s.name} [${s.start_line}-${s.end_line}]`).join(', ')}` : '';
+        out.push(`- ${c.actual_path} (${c.groupHits}/${groups.length} terms)${symSummary}`);
+      }
+    }
+    if (docHits.length > 0) {
+      out.push('### Matched Docs & Decisions');
+      for (const d of docHits) {
+        out.push(`- ${d.actual_path} :: ${d.title} (${d.groupHits}/${groups.length} terms)`);
+      }
+    }
+    if (codeHits.length === 0 && docHits.length === 0) out.push('(no matches)');
+    return enforceByteBudget(out.join('\n'), budgetBytes);
+  }
 
   if (type === 'definition_of') {
     const matches = resolveMatchingSymbols(store, pattern, rawCwd, cwd);
@@ -502,6 +638,7 @@ export async function runPacketStyleQuery(opts: {
       deps,
       includeGenerated,
       Math.max(12, maxMatches * 2),
+      allowNativeBinary,
     );
     const outArgSweep = await runServeRankedSweep(
       cwd,
@@ -514,6 +651,7 @@ export async function runPacketStyleQuery(opts: {
       deps,
       includeGenerated,
       Math.max(12, maxMatches * 2),
+      allowNativeBinary,
     );
 
     const out: string[] = [`## Query ${queryIndex} [fills_of] ${pattern}${scopeSuffix}`];
@@ -604,6 +742,7 @@ export async function runPacketStyleQuery(opts: {
       deps,
       includeGenerated,
       type === 'readers_of' || type === 'callers_of' ? maxMatches * 3 : maxMatches,
+      allowNativeBinary,
     );
 
     const kindLabel = type === 'callers_of' ? ` kind=${kind}` : '';
@@ -661,6 +800,7 @@ export async function runPacketStyleQuery(opts: {
     deps,
     includeGenerated,
     indexCap,
+    allowNativeBinary,
   );
 
   const hitFileIds: number[] = [];
@@ -728,6 +868,7 @@ export async function runPacketStyleQuery(opts: {
         deps,
         includeGenerated,
         5,
+        allowNativeBinary,
       );
       const rankedWriters = [...wSweep.kept].sort((a, b) => {
         const trivA = isTrivialNullWrite(a.text) || /\.(?:h|hpp|hh|cuh)$/i.test(a.relPath) ? 1 : 0;

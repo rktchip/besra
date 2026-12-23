@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runBatchSearch, type BatchSearchInput, type SearchQuery } from '../adapters/agy-fast.js';
 import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
+import { resolveAllowNativeBinary } from '../core/config.js';
 import { DEFAULT_IGNORE_DIRS, isGeneratedOrMinifiedFile, isSecretEnvFile, normalizeRepoRoot } from '../core/paths.js';
 import {
   PACKET_QUERY_TYPES,
@@ -172,8 +173,9 @@ function globPathSegments(baseDir: string, cwd: string, pattern: string, include
 
 export async function runBatchSearchTool(
   input: BesraBatchSearchInput,
-  opts?: { defaultCwd?: string; env?: NodeJS.ProcessEnv },
+  opts?: { defaultCwd?: string; env?: NodeJS.ProcessEnv; allowNativeBinary?: boolean },
 ): Promise<{ text: string; isError: boolean }> {
+  const allowNativeBinary = resolveAllowNativeBinary(opts?.allowNativeBinary, opts?.env);
   const rawInputCwd = input.cwd ?? opts?.defaultCwd ?? process.cwd();
   const cwd = normalizeRepoRoot(rawInputCwd);
   const includeGenerated = Boolean(input.includeGenerated);
@@ -234,6 +236,7 @@ export async function runBatchSearchTool(
         contextLines: typeof q.contextLines === 'number' ? q.contextLines : undefined,
         maxMatches: typeof q.maxMatches === 'number' ? q.maxMatches : typeof q.maxResults === 'number' ? q.maxResults : undefined,
         budgetBytes: qBudget,
+        allowNativeBinary,
         deps,
         env: opts?.env,
       });
@@ -324,7 +327,10 @@ export async function runBatchSearchTool(
     maxChars: Math.max(requestedChars ?? TOOL_HARD_MAX_BYTES, TOOL_HARD_MAX_BYTES * 2),
   };
 
-  const res = await runBatchSearch(fetchInput);
+  const res = await runBatchSearch(
+    fetchInput,
+    allowNativeBinary ? undefined : { forceNodeFallback: true },
+  );
   let rawText = res.text;
 
   // Fallback 1 & 2: explicit .gitignored single-file searches (non-secret) & directory-segment glob matches.
@@ -500,11 +506,14 @@ export async function runBatchSearchTool(
     // If ripgrep itself hit the fetch cap, do a single quick `count` query so hidden files are never silent.
     if (sawTruncated && safeQ && (safeQ.type === 'text' || safeQ.type === 'regex')) {
       try {
-        const countRes = await runBatchSearch({
-          cwd,
-          queries: [{ ...safeQ, outputMode: 'count', maxResults: 200 }],
-          maxChars: 8192,
-        });
+        const countRes = await runBatchSearch(
+          {
+            cwd,
+            queries: [{ ...safeQ, outputMode: 'count', maxResults: 200 }],
+            maxChars: 8192,
+          },
+          allowNativeBinary ? undefined : { forceNodeFallback: true },
+        );
         for (const cl of countRes.text.split('\n')) {
           const cm = /^(.+?):(\d+)$/.exec(cl.trim());
           if (!cm?.[1] || !cm[2]) continue;
