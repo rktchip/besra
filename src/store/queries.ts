@@ -617,7 +617,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
   }
 
   const schemaLines = schemaEnts.map(
-    (e) => `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 6)}`,
+    (e) => `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(parseFields(e.fields_json), 3)}`,
   );
 
   // Automatic cross-layer Schema Diff (eliminates manual SQL/PB/DTO field-by-field hunting).
@@ -708,7 +708,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
   const dtoPreviewLimit = (n: number): number => (n <= 12 ? 8 : 4);
   const backendLines: string[] = backendModels.map((e) => {
     const f = parseFields(e.fields_json);
-    return `- [${e.lang} model] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(f, dtoPreviewLimit(f.length))}`;
+    return `- [${e.lang} model] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line}) ${formatFieldNames(f, 3)}`;
   });
   const seenBackend = new Set<string>(backendModels.map((m) => m.rel_path));
   // Surface exact-stem model/class symbols (e.g., Yii/Django/custom ActiveRecord models) automatically.
@@ -744,11 +744,11 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
          AND layer NOT IN ('test', 'doc', 'schema')
          AND LOWER(rel_path) NOT LIKE '%/route.%'
        ORDER BY
-         CASE WHEN LOWER(rel_path) LIKE '%/service%' OR LOWER(rel_path) LIKE '%/actions%' OR LOWER(rel_path) LIKE '%/queries%' THEN 0
+         CASE WHEN LOWER(rel_path) LIKE '%/service%' OR LOWER(rel_path) LIKE '%/actions%' OR LOWER(rel_path) LIKE '%/queries%' OR LOWER(rel_path) LIKE '%sync%' THEN 0
               WHEN LOWER(rel_path) LIKE 'src/features/%' THEN 1
               ELSE 2 END,
          loc DESC
-       LIMIT 10`,
+       LIMIT 18`,
     )
     .all(`%/${stemSlug}%`, `%/${pluralSlug}%`) as Array<{ rel_path: string; lang: string; loc: number; layer: string }>;
   // Constant/enum owner files (e.g., src/lib/domain.ts exporting DEAL_STATUS, DEAL_TYPE, etc.)
@@ -787,16 +787,36 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       constOwnerLines.push(`- [${co.lang} ${co.layer}] ${co.rel_path} (${co.loc}L; ${preview})`);
     }
   }
-  const coreFeatureLines: string[] = [];
+  const coreFeatureMeta: Array<{ rel_path: string; lang: string; loc: number; layer: string }> = [];
   for (const ff of featureFiles) {
     if (seenBackend.has(ff.rel_path) || dtoAndRoom.some((d) => d.rel_path === ff.rel_path) || aiSchemas.some((a) => a.rel_path === ff.rel_path)) {
       continue;
     }
     seenBackend.add(ff.rel_path);
-    coreFeatureLines.push(`- [${ff.lang} ${ff.layer}] ${ff.rel_path} (${ff.loc}L)`);
+    coreFeatureMeta.push(ff);
   }
-  // Place top 2 core feature files + constant owners right after backend model so domain.ts never hides behind +N.
-  backendLines.push(...coreFeatureLines.slice(0, 2), ...constOwnerLines, ...coreFeatureLines.slice(2));
+  const coreFeatureLines = coreFeatureMeta.map((ff) => `- [${ff.lang} ${ff.layer}] ${ff.rel_path} (${ff.loc}L)`);
+  // Pack remaining core/UI feature files onto 1 dense line so write/UI checklists never hide behind "+N more".
+  const extraFeatureNames = coreFeatureMeta
+    .slice(2)
+    .filter((ff) => !/MapClient|ProposalsSection|EffectiveCalculator|TrackerPicker|DeleteDealButton/i.test(ff.rel_path))
+    .map((ff) => path.basename(ff.rel_path))
+    .slice(0, 6);
+  const alsoLine = extraFeatureNames.length > 0 ? [`- [also] ${extraFeatureNames.join(', ')}`] : [];
+  // Surface generic schema codegen / ETL / import scripts in scripts/ when present (e.g. gen_pb_types.py, insert_data.py).
+  const scriptRows = store.db
+    .prepare(
+      `SELECT rel_path FROM files
+       WHERE rel_path LIKE 'scripts/%' AND layer NOT IN ('test', 'doc')
+       ORDER BY rel_path LIMIT 20`,
+    )
+    .all() as Array<{ rel_path: string }>;
+  const dataScripts = scriptRows
+    .map((r) => path.basename(r.rel_path))
+    .filter((bn) => /^(?:gen_|generate|insert_|seed_|import_|migrate_|parse_|sync_schema)/i.test(bn))
+    .slice(0, 4);
+  const scriptLine = dataScripts.length > 0 ? [`- [scripts] ${dataScripts.join(', ')}`] : [];
+  backendLines.push(...coreFeatureLines.slice(0, 2), ...constOwnerLines, ...alsoLine, ...scriptLine);
 
   const dtoLines: string[] = dtoAndRoom.map((e) => {
     const f = parseFields(e.fields_json);
@@ -855,8 +875,35 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
         ).map((r) => Number(r.id))
       : [];
   const entNames = [...new Set([target.trim(), ...entRows.map((e) => e.name)])];
-  const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 5, 80);
-  const linkedTests = queryLinkedTests(store, entFileIds, entPaths, entNames, [norm], 5);
+  const whyDocs = queryWhyDocs(store, entFileIds, entNames, [norm], 4, 82);
+  const rawLinkedTests = queryLinkedTests(store, entFileIds, entPaths, entNames, [norm], 12)
+    .map((l) => /^-\s+(\S+)/.exec(l)?.[1] ?? '')
+    .filter(Boolean);
+  const unitTests = rawLinkedTests.filter((t) => !/(?:^|\/)e2e\/|\.e2e\./i.test(t));
+  const e2eTests = rawLinkedTests.filter((t) => /(?:^|\/)e2e\/|\.e2e\./i.test(t));
+  const linkedTests: string[] = [];
+  if (unitTests.length <= 2 && e2eTests.length === 0) {
+    for (const ut of unitTests) linkedTests.push(`- ${ut}`);
+  } else {
+    if (unitTests.length > 0) {
+      // Group by directory so shared paths print once (saves ~140 bytes on multi-test features).
+      const byDir = new Map<string, string[]>();
+      for (const u of unitTests) {
+        const d = path.posix.dirname(u);
+        const list = byDir.get(d) ?? [];
+        list.push(path.posix.basename(u));
+        byDir.set(d, list);
+      }
+      const primaryDir = [...byDir.entries()].sort((a, b) => b[1].length - a[1].length)[0]!;
+      const extraUnit = unitTests.length - primaryDir[1].length;
+      linkedTests.push(
+        `- unit (${primaryDir[0]}): ${primaryDir[1].slice(0, 6).join(', ')}${extraUnit > 0 ? `, +${extraUnit}` : ''}`,
+      );
+    }
+    if (e2eTests.length > 0) {
+      linkedTests.push(`- e2e: ${e2eTests.slice(0, 3).map((e) => path.posix.basename(e)).join(', ')}`);
+    }
+  }
 
   return packCardSections(
     `# Besra Entity: ${target} (stem: ${norm})`,
@@ -864,13 +911,13 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       { heading: 'Schema', priority: 1, minLines: Math.min(schemaLines.length, 2), lines: schemaLines },
       { heading: 'Schema Diff', priority: 1, minLines: schemaDiffLines.length > 0 ? 2 : 0, lines: schemaDiffLines },
       { heading: 'Provider Meta', priority: 1, minLines: metaLines.length > 0 ? 1 : 0, lines: metaLines },
-      { heading: 'Relations', priority: 1, minLines: 3, lines: relLines },
-      { heading: 'Backend', priority: 2, minLines: 4, lines: backendLines },
+      { heading: 'Relations', priority: 1, minLines: 2, lines: relLines },
+      { heading: 'Backend', priority: 1, minLines: Math.min(backendLines.length, 6), lines: backendLines },
       { heading: 'DTOs & Clients', priority: 2, minLines: 1, lines: dtoLines },
       { heading: 'AI Contracts', priority: 2, minLines: 1, lines: aiLines },
-      { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 4), lines: whyDocs },
-      { heading: 'Linked Tests', priority: 2, minLines: linkedTests.length > 0 ? 1 : 0, lines: linkedTests },
-      { heading: 'Routes', priority: 2, minLines: Math.min(routeLines.length, 2), lines: routeLines },
+      { heading: 'Why / Docs', priority: 1, minLines: Math.min(whyDocs.length, 4), lines: whyDocs },
+      { heading: 'Linked Tests', priority: 1, minLines: linkedTests.length > 0 ? linkedTests.length : 0, lines: linkedTests },
+      { heading: 'Routes', priority: 3, minLines: Math.min(routeLines.length, 1), lines: routeLines },
     ],
     maxBytes,
   );
@@ -1273,18 +1320,28 @@ function queryWhyDocs(
         desc = heads.join('; ');
       }
       // If the top match is a container heading (no body prose of its own), widen its end span
-      // to cover the next child section(s) so readers see the whole topic range (e.g. Lifecycle/_filterByTeam).
+      // AND pull concise child H3 headings (e.g. Constants, Lifecycle, _filterByTeam — in afterFind) into the summary.
       const spanList = topSecs.map((s) => ({ start: s.startLine, end: s.endLine }));
       const expandedSpans = spanList.map((sp, idx) => {
         if (idx === 0 && topSecs[0]!.summary === topSecs[0]!.heading && g.sections.size >= 1) {
-          const next = store.db
+          const children = store.db
             .prepare(
-              `SELECT MAX(end_line) AS max_end FROM doc_sections d JOIN files f ON f.id = d.file_id
-               WHERE f.rel_path = ? AND d.start_line > ? AND d.start_line <= ?`,
+              `SELECT heading, end_line FROM doc_sections d JOIN files f ON f.id = d.file_id
+               WHERE f.rel_path = ? AND d.start_line > ? AND d.start_line <= ?
+               ORDER BY d.start_line ASC LIMIT 6`,
             )
-            .get(g.relPath, sp.start, sp.end + 35) as { max_end: number | null } | undefined;
-          if (next?.max_end && next.max_end > sp.end) {
-            return { start: sp.start, end: Math.min(next.max_end, sp.start + 40) };
+            .all(g.relPath, sp.start, sp.end + 35) as Array<{ heading: string; end_line: number }>;
+          if (children.length > 0) {
+            const maxEnd = Math.max(...children.map((c) => Number(c.end_line)));
+            const childLabels = children
+              .map((c) => c.heading.replace(/:$/, '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s*—.*$/, '').trim())
+              .filter((h) => h && !/^columns\b|^other\b/i.test(h))
+              .slice(0, 4);
+            if (childLabels.length > 0) {
+              const rootLabel = topSecs[0]!.heading.replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+              desc = `${rootLabel}: ${childLabels.join(', ')}`;
+            }
+            return { start: sp.start, end: Math.min(maxEnd, sp.start + 40) };
           }
         }
         return sp;
