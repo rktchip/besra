@@ -812,9 +812,24 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     )
     .all() as Array<{ rel_path: string }>;
   const dataScripts = scriptRows
-    .map((r) => path.basename(r.rel_path))
-    .filter((bn) => /^(?:gen_|generate|insert_|seed_|import_|migrate_|parse_|sync_schema)/i.test(bn))
-    .slice(0, 4);
+    .map((r) => r.rel_path)
+    .filter((rp) => /^(?:gen_|generate|insert_|seed_|import_|migrate_|parse_|sync_schema)/i.test(path.basename(rp)))
+    .slice(0, 4)
+    .map((rp) => {
+      const bn = path.basename(rp);
+      if (repoRoot) {
+        try {
+          const full = path.join(repoRoot, rp);
+          if (fs.existsSync(full) && fs.statSync(full).size <= 64 * 1024) {
+            const head = fs.readFileSync(full, 'utf8').slice(0, 2048);
+            if (head.includes('0000-00-00')) return `${bn} (0000-00-00→null)`;
+          }
+        } catch {
+          // ignore read error
+        }
+      }
+      return bn;
+    });
   const scriptLine = dataScripts.length > 0 ? [`- [scripts] ${dataScripts.join(', ')}`] : [];
   backendLines.push(...coreFeatureLines.slice(0, 2), ...constOwnerLines, ...alsoLine, ...scriptLine);
 
@@ -1330,25 +1345,11 @@ function queryWhyDocs(
       // AND pull concise child H3 headings (e.g. Constants, Lifecycle, _filterByTeam — in afterFind) into the summary.
       const spanList = topSecs.map((s) => ({ start: s.startLine, end: s.endLine }));
       const expandedSpans = spanList.map((sp, idx) => {
-        if (idx === 0 && topSecs[0]!.summary === topSecs[0]!.heading && g.sections.size >= 1) {
-          const children = store.db
-            .prepare(
-              `SELECT heading, end_line FROM doc_sections d JOIN files f ON f.id = d.file_id
-               WHERE f.rel_path = ? AND d.start_line > ? AND d.start_line <= ?
-               ORDER BY d.start_line ASC LIMIT 8`,
-            )
-            .all(g.relPath, sp.start, sp.end + 60) as Array<{ heading: string; end_line: number }>;
-          if (children.length > 0) {
-            const maxEnd = Math.max(...children.map((c) => Number(c.end_line)));
-            const childLabels = children
-              .map((c) => c.heading.replace(/:$/, '').replace(/\s*\(.*$/, '').replace(/\s*—.*$/, '').trim())
-              .filter((h) => h && !/^columns\b|^other\b/i.test(h))
-              .slice(0, 5);
-            if (childLabels.length > 0) {
-              const rootLabel = topSecs[0]!.heading.replace(/\s*\([^)]*\)\s*/g, ' ').trim();
-              desc = `${rootLabel}: ${childLabels.join(', ')}`;
-            }
-            return { start: sp.start, end: Math.min(maxEnd, sp.start + 60) };
+        if (idx === 0 && g.sections.size >= 1) {
+          const exp = expandContainerDocSummary(store, g.relPath, sp.start, sp.end, topSecs[0]!.heading, topSecs[0]!.summary, 5);
+          if (exp) {
+            desc = exp.desc;
+            return { start: sp.start, end: exp.endLine };
           }
         }
         return sp;
@@ -1359,6 +1360,63 @@ function queryWhyDocs(
       }
       return `- [${conf}] ${g.relPath}:${finalSpans} — "${desc}"`;
     });
+}
+
+const QUIRK_HEADING_RE = /bug|quirk|caveat|gotcha|lifecycle|afterfind|beforesave|aftersave|beforedelete|filterbyteam|process|sync|legacy|parity|auth|visibility/i;
+
+function expandContainerDocSummary(
+  store: BesraStore,
+  relPath: string,
+  startLine: number,
+  endLine: number,
+  heading: string,
+  summary: string,
+  maxLabels = 5,
+): { desc: string; endLine: number } | null {
+  if (summary !== heading) return null;
+  const parent = store.db
+    .prepare(
+      `SELECT d.level FROM doc_sections d JOIN files f ON f.id = d.file_id
+       WHERE f.rel_path = ? AND d.start_line = ? LIMIT 1`,
+    )
+    .get(relPath, startLine) as { level: number } | undefined;
+  const parentLevel = Number(parent?.level ?? 2);
+  const rawChildren = store.db
+    .prepare(
+      `SELECT heading, level, start_line, end_line FROM doc_sections d JOIN files f ON f.id = d.file_id
+       WHERE f.rel_path = ? AND d.start_line > ? AND d.start_line <= ?
+       ORDER BY d.start_line ASC LIMIT 24`,
+    )
+    .all(relPath, startLine, endLine + 80) as Array<{ heading: string; level: number; start_line: number; end_line: number }>;
+  // Stop at the next sibling/parent heading (e.g. `## Tracker`) so child topics stay scoped to this entity.
+  const children: Array<{ heading: string; end_line: number }> = [];
+  for (const c of rawChildren) {
+    if (Number(c.level) <= parentLevel) break;
+    children.push({ heading: c.heading, end_line: Number(c.end_line) });
+  }
+  if (children.length === 0) return null;
+  const seenLabels = new Set<string>();
+  const filtered: Array<{ idx: number; end: number; label: string }> = [];
+  for (let i = 0; i < children.length; i++) {
+    const c = children[i]!;
+    const label = c.heading.replace(/:$/, '').replace(/\s*\(.*$/, '').replace(/\s*—.*$/, '').trim();
+    if (!label || /^columns\b|^other\b/i.test(label) || seenLabels.has(label.toLowerCase())) continue;
+    seenLabels.add(label.toLowerCase());
+    filtered.push({ idx: i, end: c.end_line, label });
+  }
+  if (filtered.length === 0) return null;
+  // Prioritize quirk/lifecycle/bug headings when there are more children than maxLabels,
+  // then re-sort into original document order so the summary reads cleanly.
+  const picked = [...filtered]
+    .sort((a, b) => Number(QUIRK_HEADING_RE.test(b.label)) - Number(QUIRK_HEADING_RE.test(a.label)) || a.idx - b.idx)
+    .slice(0, maxLabels)
+    .sort((a, b) => a.idx - b.idx);
+  const maxEnd = Math.max(...picked.map((c) => c.end));
+  const rootLabel = heading.replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+  return {
+    desc: `${rootLabel}: ${picked.map((c) => c.label).join(', ')}`,
+    endLine: Math.min(maxEnd, startLine + 80),
+  };
 }
 
 export function queryLinkedTests(
@@ -1473,7 +1531,10 @@ export function queryDocs(store: BesraStore, target: string, maxBytes: number): 
   const lines = rows.map((r) => {
     const kind = r.is_decision ? 'decision' : 'doc';
     const statusTag = r.status !== 'accepted' ? ` [${r.status}]` : '';
-    return `- [${kind}]${statusTag} ${r.heading} (${r.rel_path}:${r.start_line}-${r.end_line}) — ${r.summary}`;
+    const exp = expandContainerDocSummary(store, r.rel_path, r.start_line, r.end_line, r.heading, r.summary, 6);
+    const endLine = exp ? exp.endLine : r.end_line;
+    const summary = exp ? exp.desc : r.summary;
+    return `- [${kind}]${statusTag} ${r.heading} (${r.rel_path}:${r.start_line}-${endLine}) — ${summary}`;
   });
 
   const links = store.db

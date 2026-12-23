@@ -180,6 +180,34 @@ function renderSingleView(
   return { text: enforceByteBudget(card, maxBytes), isError: false };
 }
 
+function resolveBatchKey(
+  store: BesraStore,
+  mode: ArchMapMode,
+  target: string,
+  paths?: string[],
+): string {
+  if (mode === 'file') {
+    return `file:${normalizeFilePaths(target, paths).map((p) => p.toLowerCase()).join(',')}`;
+  }
+  if ((mode === 'auto' || mode === 'entity') && target && !target.includes('->')) {
+    const lower = target.toLowerCase().replaceAll('\\', '/').replace(/^\.\//, '');
+    const fRow = store.db
+      .prepare(
+        `SELECT rel_path FROM files
+         WHERE lower(rel_path) = ? OR lower(rel_path) LIKE ?
+         ORDER BY (lower(rel_path) = ?) DESC LIMIT 1`,
+      )
+      .get(lower, `%/${lower}`, lower) as { rel_path: string } | undefined;
+    if (fRow) return `file:${fRow.rel_path.toLowerCase()}`;
+    const stem = normalizeEntityName(target);
+    const hasEnt = store.db
+      .prepare('SELECT 1 FROM entities WHERE norm_name = ? OR lower(name) = lower(?) LIMIT 1')
+      .get(stem, target);
+    if (hasEnt) return `entity:${stem}`;
+  }
+  return `${mode}:${target.toLowerCase()}`;
+}
+
 export async function runArchMapTool(
   input: ArchMapInput,
   opts?: { defaultCwd?: string; env?: NodeJS.ProcessEnv; fastKernel?: boolean },
@@ -189,7 +217,6 @@ export async function runArchMapTool(
 
   // Batch mode: 1-4 views in 1 turn sharing the 4.5 KB hard cap with a single sync.
   if (Array.isArray(input.queries) && input.queries.length > 0) {
-    const batch = input.queries.slice(0, 4);
     const totalCap = Math.min(
       typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 512
         ? Math.trunc(input.maxBytes)
@@ -197,19 +224,51 @@ export async function runArchMapTool(
       ARCH_MAP_HARD_MAX_BYTES,
     );
     await ensureRepoSynced(repoRoot, { store, env: opts?.env, fastKernel: opts?.fastKernel });
-    const perViewCap = Math.max(512, Math.floor((totalCap - (batch.length - 1) * 7) / batch.length));
-    const chunks: string[] = [];
-    let anyError = false;
-    for (const q of batch) {
+    // Deduplicate resolved targets BEFORE dividing the byte budget so e.g.
+    // [{mode:"auto",target:"deals"},{mode:"auto",target:"Deal"}] renders once at full fidelity.
+    const seenKeys = new Set<string>();
+    const uniqueBatch: Array<{ m: ArchMapMode; t: string; paths?: string[]; maxBytes?: number }> = [];
+    for (const q of input.queries.slice(0, 4)) {
       const t = (q.target ?? '').trim();
       const hasPaths = Array.isArray(q.paths) && q.paths.length > 0;
       const m: ArchMapMode = q.mode ?? (hasPaths ? 'file' : t ? 'auto' : 'compact');
+      const key = resolveBatchKey(store, m, t, q.paths);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      uniqueBatch.push({ m, t, paths: q.paths, maxBytes: q.maxBytes });
+    }
+    const sepBytes = Math.max(0, uniqueBatch.length - 1) * 7;
+    const avail = Math.max(512, totalCap - sepBytes);
+    // When an auto/entity card is paired with lighter companion view(s) (e.g. docs/path/compact),
+    // give the primary card up to ARCH_MAP_DEFAULT_BYTES while guaranteeing companions >= 1 KB.
+    const budgets: number[] = (() => {
+      if (uniqueBatch.length === 1) {
+        return [Math.min(avail, ARCH_MAP_DEFAULT_BYTES)];
+      }
+      const primaryIdx = uniqueBatch.findIndex((b) => b.m === 'entity' || b.m === 'auto');
+      const companionCount = uniqueBatch.length - 1;
+      if (primaryIdx >= 0 && uniqueBatch.every((b, idx) => idx === primaryIdx || (b.m === 'docs' || b.m === 'path' || b.m === 'compact'))) {
+        const primaryCap = Math.min(ARCH_MAP_DEFAULT_BYTES, avail - companionCount * 1024);
+        const restEach = Math.max(512, Math.floor((avail - primaryCap) / companionCount));
+        return uniqueBatch.map((_, idx) => (idx === primaryIdx ? primaryCap : restEach));
+      }
+      const even = Math.max(512, Math.floor(avail / uniqueBatch.length));
+      return uniqueBatch.map(() => even);
+    })();
+    const chunks: string[] = [];
+    const seenText = new Set<string>();
+    let anyError = false;
+    for (let i = 0; i < uniqueBatch.length; i++) {
+      const q = uniqueBatch[i]!;
+      const viewCap = budgets[i]!;
       const cap =
         typeof q.maxBytes === 'number' && q.maxBytes > 256
-          ? Math.min(Math.trunc(q.maxBytes), perViewCap)
-          : perViewCap;
-      const r = renderSingleView(store, repoRoot, m, t, cap, undefined, q.paths);
+          ? Math.min(Math.trunc(q.maxBytes), viewCap)
+          : viewCap;
+      const r = renderSingleView(store, repoRoot, q.m, q.t, cap, undefined, q.paths);
       if (r.isError) anyError = true;
+      if (seenText.has(r.text)) continue;
+      seenText.add(r.text);
       chunks.push(r.text);
     }
     return {
