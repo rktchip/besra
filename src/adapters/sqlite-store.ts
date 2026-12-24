@@ -531,6 +531,33 @@ export class BesraStore {
         fileCache.set(rel, id);
         return id;
       };
+      // Memoized lookups: the same callee/target recurs across edges; the statements
+      // are indexed, but repeated round-trips still dominate on 300k+ edge repos.
+      const fqnCache = new Map<string, { id: number; file_id: number } | null>();
+      const getFqn = (fqn: string): { id: number; file_id: number } | null => {
+        if (fqnCache.has(fqn)) return fqnCache.get(fqn)!;
+        const row = symFqnStmt.get(fqn) as { id: number; file_id: number } | undefined;
+        const hit = row ? { id: Number(row.id), file_id: Number(row.file_id) } : null;
+        fqnCache.set(fqn, hit);
+        return hit;
+      };
+      const nameHitsCache = new Map<string, Array<{ id: number; file_id: number }>>();
+      const getNameHits = (name: string): Array<{ id: number; file_id: number }> => {
+        if (nameHitsCache.has(name)) return nameHitsCache.get(name)!;
+        const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number }>;
+        const hits = rows.map((r) => ({ id: Number(r.id), file_id: Number(r.file_id) }));
+        nameHitsCache.set(name, hits);
+        return hits;
+      };
+      const nameInFileCache = new Map<string, number | null>();
+      const getNameInFile = (fileId: number, anchor: string): number | null => {
+        const key = `${fileId}\u0000${anchor}`;
+        if (nameInFileCache.has(key)) return nameInFileCache.get(key)!;
+        const row = symNameInFileStmt.get(fileId, anchor) as { id: number } | undefined;
+        const id = row ? Number(row.id) : null;
+        nameInFileCache.set(key, id);
+        return id;
+      };
 
       this.transaction(() => {
         let ei = 0;
@@ -548,19 +575,19 @@ export class BesraStore {
             toFileId = directFile;
             if (hashIdx >= 0) {
               const anchor = rawTarget.slice(hashIdx + 1);
-              const symRow = symNameInFileStmt.get(directFile, anchor) as { id: number } | undefined;
-              if (symRow) toSymId = Number(symRow.id);
+              const anchorId = getNameInFile(directFile, anchor);
+              if (anchorId !== null) toSymId = anchorId;
             }
           } else {
-            const byFqn = symFqnStmt.get(rawTarget) as { id: number; file_id: number } | undefined;
+            const byFqn = getFqn(rawTarget);
             if (byFqn) {
-              toFileId = Number(byFqn.file_id);
-              toSymId = Number(byFqn.id);
+              toFileId = byFqn.file_id;
+              toSymId = byFqn.id;
             } else {
-              const byName = symNameStmt.all(pathPart) as Array<{ id: number; file_id: number }>;
+              const byName = getNameHits(pathPart);
               if (byName.length === 1) {
-                toFileId = Number(byName[0]!.file_id);
-                toSymId = Number(byName[0]!.id);
+                toFileId = byName[0]!.file_id;
+                toSymId = byName[0]!.id;
               }
             }
           }
