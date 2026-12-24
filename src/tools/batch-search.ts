@@ -10,6 +10,7 @@ import {
   summarizeHiddenDistribution,
   type PacketQueryType,
 } from './search-packet.js';
+import { classifyPathRank, isDocPath, queryTokens, allocateDocsBucket, renderDocsBlock } from './rank-budget.js';
 
 export type BesraQueryType = SearchQuery['type'] | PacketQueryType;
 
@@ -25,20 +26,6 @@ export interface BesraBatchSearchInput extends Omit<BatchSearchInput, 'queries'>
   includeGenerated?: boolean;
   packet?: boolean;
   maxBytes?: number;
-}
-
-function classifyPathRank(relPath: string): number {
-  const p = relPath.replaceAll('\\', '/').toLowerCase();
-  // Consistency/parity/audit meta-docs (PARITY-AUDIT.md etc.) are the decisive artifact for
-  // "is X the same across A and B?" questions. They are few hits competing with many code
-  // hits, so the default (.md = 3, sorted last) truncates them behind code. Rank them first
-  // when they match so the answer surfaces; gated on the filename because the truncation
-  // happens on general queries that merely match the doc.
-  if (/\.md$/i.test(p) && /audit|parity|consisten|compat/i.test(p)) return -1;
-  if (/(?:^|\/)(?:docs?|changelog|adr)\/|\.md$/i.test(p)) return 3;
-  if (/(?:^|\/)(?:tests?|__tests__|e2e|fixtures?)\/|\.(?:test|spec)\.[^.]+$/i.test(p) || /(?:^|\/)test_[^/]+$/i.test(p)) return 2;
-  if (/bench/i.test(p)) return 1;
-  return 0;
 }
 
 interface ParsedFileBlock {
@@ -475,8 +462,13 @@ export async function runBatchSearchTool(
       continue;
     }
 
-    // Rank serve-path files above *bench*, *test*, and docs.
+    // Stratified budget: primary (code/bench/test) keeps the existing rank+cap ordering so
+    // code-first workflows never regress; docs get a reserved, non-starved bucket (top-N files
+    // x maxLines) and compete only against each other — fixing rank-3 doc starvation.
+    const qTokens = queryTokens(origPatterns[qIdx] ?? '');
+    const docBlocks = blocks.filter((b) => isDocPath(b.relPath));
     const rankedBlocks = blocks
+      .filter((b) => !isDocPath(b.relPath))
       .map((b, i) => ({ b, i, rank: classifyPathRank(b.relPath) }))
       .sort((a, b) => a.rank - b.rank || a.i - b.i)
       .map((x) => x.b);
@@ -509,6 +501,10 @@ export async function runBatchSearchTool(
       }
     }
 
+    // Reserved docs bucket — rendered after the code hits, before the hidden footer.
+    const docBucket = allocateDocsBucket(docBlocks, qTokens, 3, 2);
+    const docsLines = renderDocsBlock(docBucket.slots, docBucket.rolledFiles, docBucket.rolledLines);
+
     // If ripgrep itself hit the fetch cap, do a single quick `count` query so hidden files are never silent.
     if (sawTruncated && safeQ && (safeQ.type === 'text' || safeQ.type === 'regex')) {
       try {
@@ -524,6 +520,7 @@ export async function runBatchSearchTool(
           const cm = /^(.+?):(\d+)$/.exec(cl.trim());
           if (!cm?.[1] || !cm[2]) continue;
           const rel = cm[1].replaceAll('\\', '/');
+          if (isDocPath(rel)) continue; // docs live in the reserved bucket, not the code hidden-count
           if (!includeGenerated && (isGeneratedOrMinifiedFile(path.join(cwd, rel), rel).skip || BINARY_MEDIA_RE.test(rel))) {
             continue;
           }
@@ -539,7 +536,7 @@ export async function runBatchSearchTool(
     }
 
     const totalHidden = [...hiddenCounts.values()].reduce((a, b) => a + b, 0);
-    const outSectionLines = [header, ...kept];
+    const outSectionLines = [header, ...kept, ...docsLines];
     if (totalHidden > 0 || sawTruncated) {
       const hiddenFooter = summarizeHiddenDistribution(totalShown, hiddenCounts, classifyPathRank);
       const bytesNow = Buffer.byteLength(outSectionLines.join('\n'), 'utf8');

@@ -6,6 +6,7 @@ import { enforceByteBudget } from '../core/budget.js';
 import { isGeneratedOrMinifiedFile } from '../core/paths.js';
 import { ensureRepoSynced } from '../core/sync.js';
 import { queryLinkedTests } from '../store/queries.js';
+import { isDocPath, queryTokens, allocateDocsBucket } from './rank-budget.js';
 
 export type PacketQueryType =
   | 'packet'
@@ -341,9 +342,15 @@ async function runServeRankedSweep(
     list.push(h);
     byFile.set(h.relPath, list);
   }
-  const rankedFiles = [...byFile.keys()].sort(
-    (a, b) => deps.classifyPathRank(a) - deps.classifyPathRank(b) || a.localeCompare(b),
-  );
+  // Stratified budget (unified with the text pathway): primary files (code/bench/test) keep
+  // the existing rank+cap ordering; docs get a reserved, non-starved bucket (top-N files x
+  // maxLines) competing only against each other, so a decisive doc is not truncated behind
+  // plentiful code hits.
+  const allFiles = [...byFile.keys()];
+  const docFiles = allFiles.filter((f) => isDocPath(f));
+  const rankedFiles = allFiles
+    .filter((f) => !isDocPath(f))
+    .sort((a, b) => deps.classifyPathRank(a) - deps.classifyPathRank(b) || a.localeCompare(b));
   const maxPerFile = rankedFiles.length > 1 ? Math.max(3, Math.ceil(capMatches / Math.min(rankedFiles.length, 4))) : capMatches;
   const kept: Array<{ relPath: string; line: number; text: string }> = [];
   const hiddenByFile = new Map<string, number>();
@@ -354,6 +361,17 @@ async function runServeRankedSweep(
     const take = Math.min(list.length, avail, maxPerFile);
     kept.push(...list.slice(0, take));
     if (list.length > take) hiddenByFile.set(f, list.length - take);
+  }
+  if (docFiles.length > 0) {
+    const docBlocks = docFiles.map((f) => {
+      const list = byFile.get(f)!;
+      return { relPath: f, matchLines: list.map((h) => `  ${h.line}: ${h.text}`), omittedInBlock: 0 };
+    });
+    const bucket = allocateDocsBucket(docBlocks, queryTokens(rgQuery.pattern ?? ''), 3, 2);
+    for (const slot of bucket.slots) {
+      const list = byFile.get(slot.relPath)!;
+      kept.push(...list.slice(0, slot.lines.length));
+    }
   }
 
   if (res.text.includes('... [truncated')) {
@@ -385,7 +403,8 @@ async function runServeRankedSweep(
   }
 
   const hiddenFooter = summarizeHiddenDistribution(kept.length, hiddenByFile, deps.classifyPathRank);
-  return { kept, hiddenFooter, allMatchedFiles: rankedFiles };
+  const sortedAll = [...allFiles].sort((a, b) => deps.classifyPathRank(a) - deps.classifyPathRank(b) || a.localeCompare(b));
+  return { kept, hiddenFooter, allMatchedFiles: sortedAll };
 }
 
 function isDeclOrPrototypeLine(
