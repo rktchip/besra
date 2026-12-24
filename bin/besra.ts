@@ -261,6 +261,17 @@ async function main(): Promise<void> {
         return;
       }
 
+      // init --force is a cold full redo: start from a fresh DB so the rebuild is
+      // pure-insert (fast) instead of delete+reinsert into a possibly-bloated
+      // existing DB — the per-file cascading deletes over 25 indexes made a 342k-edge
+      // rebuild crawl (~20x slower than a fresh insert). Best-effort: if another
+      // process holds the DB, the sync proceeds with it (lock detection covers that).
+      if (force) {
+        const dbPath = getRepoDbPath(path.resolve(cwd));
+        for (const suffix of ['', '-wal', '-shm']) {
+          try { fs.unlinkSync(dbPath + suffix); } catch { /* missing or locked */ }
+        }
+      }
       const initOpts = {
         force,
         client: rawClient,

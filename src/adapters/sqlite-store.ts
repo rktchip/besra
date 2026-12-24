@@ -697,6 +697,14 @@ export class BesraStore {
       try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch { /* readOnly / busy */ }
     }
   }
+
+  /** Rebuild the DB file (VACUUM) to clear bloat/fragmentation stranded by an
+   *  interrupted run, so a following rebuild's upsert doesn't crawl. Best-effort. */
+  vacuum(): void {
+    if (this.db.isOpen) {
+      try { this.db.exec('VACUUM;'); } catch { /* locked / busy */ }
+    }
+  }
 }
 
 const storeCache = new Map<string, BesraStore>();

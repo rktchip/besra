@@ -371,10 +371,18 @@ async function ensureRepoSyncedImpl(
   const schemaVerMismatch = store.getMeta('index_schema_version') !== INDEX_SCHEMA_VERSION;
   const forceFullRebuild = Boolean(opts?.force || schemaVerMismatch || kernelUpgraded);
   if (forceFullRebuild) {
-    // Truncate any existing WAL — possibly huge and stranded by a killed/stopped
-    // run — before the rebuild, so init --force doesn't open against a 59MB WAL
-    // and stall right after parsing. Best-effort (skipped if a reader blocks it).
+    // An interrupted/killed run can strand a large WAL and leave the DB bloated or
+    // fragmented, which makes this rebuild's upsert crawl (observed: 90MB DB with a
+    // 25MB stranded WAL dropped the upsert to ~120KB/s). Detect via WAL size, then
+    // checkpoint (truncate the WAL) and VACUUM (rebuild the file, clearing bloat) so
+    // the rebuild starts from a clean DB. Best-effort throughout.
+    let strandedWal = 0;
+    try { strandedWal = fs.statSync(`${store.dbPath}-wal`).size; } catch { /* no WAL */ }
     store.checkpoint();
+    if (strandedWal > 2 * 1024 * 1024) {
+      process.stderr.write(`  (besra: stranded ${(strandedWal / 1048576).toFixed(0)}MB WAL from an interrupted run — vacuuming DB before rebuild)\n`);
+      store.vacuum();
+    }
   }
 
   if (storedStats.size === 0 || forceFullRebuild) {
