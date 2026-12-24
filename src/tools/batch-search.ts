@@ -29,6 +29,12 @@ export interface BesraBatchSearchInput extends Omit<BatchSearchInput, 'queries'>
 
 function classifyPathRank(relPath: string): number {
   const p = relPath.replaceAll('\\', '/').toLowerCase();
+  // Consistency/parity/audit meta-docs (PARITY-AUDIT.md etc.) are the decisive artifact for
+  // "is X the same across A and B?" questions. They are few hits competing with many code
+  // hits, so the default (.md = 3, sorted last) truncates them behind code. Rank them first
+  // when they match so the answer surfaces; gated on the filename because the truncation
+  // happens on general queries that merely match the doc.
+  if (/\.md$/i.test(p) && /audit|parity|consisten|compat/i.test(p)) return -1;
   if (/(?:^|\/)(?:docs?|changelog|adr)\/|\.md$/i.test(p)) return 3;
   if (/(?:^|\/)(?:tests?|__tests__|e2e|fixtures?)\/|\.(?:test|spec)\.[^.]+$/i.test(p) || /(?:^|\/)test_[^/]+$/i.test(p)) return 2;
   if (/bench/i.test(p)) return 1;
