@@ -277,6 +277,10 @@ function getGitDirtyPaths(repoRoot: string, bypassCache = false): { head: string
 }
 
 const INDEX_SCHEMA_VERSION = '8';
+// WASM kernel version stamp. Bump when the parsing modules (web-tree-sitter,
+// @repomix/tree-sitter-wasms, @lumis-sh/wasm-sql) are updated so the index
+// kernel_signature changes and sync recommends `init --force` to rebuild.
+const WASM_KERNEL_VERSION = '0.1.0';
 const inFlightSyncByKey = new Map<string, Promise<SyncResult>>();
 
 export interface SyncProgressEvent {
@@ -292,7 +296,11 @@ export interface SyncProgressEvent {
 export function normalizeKernelSig(sig: string | null | undefined): { cls: 'r' | 'w'; ver: string } {
   const s = (sig ?? '').trim();
   if (s.startsWith('r:besra-kernel@')) return { cls: 'r', ver: s.slice('r:besra-kernel@'.length) };
-  if (s.startsWith('w:')) return { cls: 'w', ver: '' };
+  if (s.startsWith('w:')) {
+    const rest = s.slice('w:'.length);
+    const at = rest.indexOf('@');
+    return { cls: 'w', ver: at >= 0 ? rest.slice(at + 1) : '' };
+  }
   if (s.startsWith('besra-kernel@')) return { cls: 'r', ver: s.slice('besra-kernel@'.length) };
   if (s === 'wasm') return { cls: 'w', ver: '' };
   return { cls: 'r', ver: s };
@@ -343,7 +351,7 @@ async function ensureRepoSyncedImpl(
   const probe = useFastKernel ? probeRustKernel(opts?.env) : null;
   const kernelAvailable = Boolean(probe?.available);
   const engineLabel = kernelAvailable ? `Rust kernel v${probe!.kernelVersion ?? '0.2.0'}` : 'pure WASM';
-  const curKernelSig = kernelAvailable ? `r:besra-kernel@${probe!.kernelVersion ?? '0.2.0'}` : 'w:wasm';
+  const curKernelSig = kernelAvailable ? `r:besra-kernel@${probe!.kernelVersion ?? '0.2.0'}` : `w:wasm@${WASM_KERNEL_VERSION}`;
 
   const store = opts?.store ?? openRepoStore(repoRoot, { env: opts?.env });
   const prevSync = lastSyncByDb.get(store.dbPath);

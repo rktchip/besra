@@ -467,6 +467,8 @@ describe('Gate 15 — Besra Native Rust Kernel Release Asset & Rich C++/Signal P
     assert.deepEqual(normalizeKernelSig('w:wasm'), { cls: 'w', ver: '' });
     assert.deepEqual(normalizeKernelSig('besra-kernel@0.1.0'), { cls: 'r', ver: '0.1.0' });
     assert.deepEqual(normalizeKernelSig('wasm'), { cls: 'w', ver: '' });
+    assert.deepEqual(normalizeKernelSig('w:wasm@0.1.0'), { cls: 'w', ver: '0.1.0' });
+    assert.notDeepEqual(normalizeKernelSig('w:wasm@0.1.0'), normalizeKernelSig('w:wasm@0.2.0'));
     // The format migration alone is not a kernel change; version/class differences are.
     assert.deepEqual(normalizeKernelSig('besra-kernel@0.2.0'), normalizeKernelSig('r:besra-kernel@0.2.0'));
     assert.notDeepEqual(normalizeKernelSig('besra-kernel@0.1.0'), normalizeKernelSig('r:besra-kernel@0.2.0'));

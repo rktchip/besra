@@ -18,7 +18,7 @@
 ║  ▓▓▓  Zero Docker  ·  Zero Cloud  ·  Zero Daemons  ·  Pure WASM Core  ▓▓▓  ║
 ║                                                                            ║
 ╠════════════════════════════════════════════════════════════════════════════╣
-║  RELEASE     : BESRA v0.2.0  (MIT License)                                 ║
+║  RELEASE     : BESRA v0.2.2  (MIT License)                                 ║
 ║  MAINTAINER  : rktchip  //  https://github.com/rktchip/besra               ║
 ║  TYPE        : Unified Local MCP Server + Architecture & Anti-Drift CLI    ║
 ║  PLATFORMS   : Windows 11  ·  macOS  ·  Linux   (Node >= 22.18 LTS)        ║
@@ -246,6 +246,18 @@ Error: Boom (x40)
 - **Seams & Knowledge:** `Vue` & `Svelte` SFCs, Android Gradle/Hilt/Koin/Manifest/Compose Nav, Web `"use client"`/`"use server"` + `.env.example`, `OpenAPI`/`GraphQL`, `Terraform`/`Docker Compose`, Markdown docs/ADRs/decisions.
 - **9 Auto-Detected Entity Providers (silent on non-DB repos):** `sql-ddl` *(strips `INSERT`/`REPLACE`/`COPY` rows on dumps `> 512 KB`)*, `prisma`, `drizzle` *(content-checked)*, `laravel`, `android-room`, `pocketbase` *(3-tier local + `pb_hooks`)*, `sqlalchemy-django`, `efcore`, `postgres-diff`.
 
+### Parsing stack versions
+
+The WASM parsing stack is version-stamped as **wasm kernel `0.1.0`** — recorded in each index's `kernel_signature` meta as `w:wasm@0.1.0`. When any parsing module below is updated, bump this number: the next `besra sync`/`init` detects the kernel-signature change and recommends `besra init --force` to rebuild (it will not rebuild silently).
+
+| Module | Version | Role |
+| :--- | :--- | :--- |
+| `web-tree-sitter` | 0.27.3 | Pure-WASM tree-sitter runtime |
+| `@repomix/tree-sitter-wasms` | 0.1.19 | Prebuilt WASM grammars (php, kotlin, java, python, go, rust, c_sharp, c, cpp) |
+| `@lumis-sh/wasm-sql` | 0.26.8 | SQL WASM grammar |
+| tree-sitter ABI window | 13–15 | Grammar ABI compatibility gate (`wasm-loader.ts`) |
+| `besra-kernel` (optional Rust accel) | 0.2.0 (ABI 2) | Native AST kernel — signature `r:besra-kernel@0.2.0` |
+
 <a id="safety"></a>
 
 ```text
@@ -341,6 +353,6 @@ besra doctor [--cwd <dir>] [--fast-kernel]
 ║    * typescript          (Apache-2.0) Compiler API extractor & build       ║
 ╠════════════════════════════════════════════════════════════════════════════╣
 ║      ░▒▓█  STAY LOCAL · STAY FAST · ZERO DRIFT · KEEP SHIPPING  █▓▒░       ║
-║    [ EOF // BESRA v0.2.0 // LICENSE: MIT // github.com/rktchip/besra ]     ║
+║    [ EOF // BESRA v0.2.2 // LICENSE: MIT // github.com/rktchip/besra ]     ║
 ╚════════════════════════════════════════════════════════════════════════════╝
 ```
