@@ -14,7 +14,7 @@ import {
 } from '../src/adapters/rust-kernel.js';
 import { closeAllStores, openRepoStore } from '../src/adapters/sqlite-store.js';
 import { resolveEffectiveFastKernel } from '../src/core/config.js';
-import { ensureRepoSynced } from '../src/core/sync.js';
+import { ensureRepoSynced, normalizeKernelSig } from '../src/core/sync.js';
 import { runBesraDoctor } from '../src/cli/doctor.js';
 import { runBesraInit } from '../src/cli/init.js';
 import { extractCppFile } from '../src/extractors/cpp-extractor.js';
@@ -445,8 +445,10 @@ describe('Gate 15 — Besra Native Rust Kernel Release Asset & Rich C++/Signal P
     store.setMeta('kernel_signature', 'besra-kernel@0.1.0');
     closeAllStores();
     const upgradeSync = await ensureRepoSynced(repo, { env });
-    assert.equal(upgradeSync.strategy, 'cold');
-    assert.equal(upgradeSync.reparsed, 2);
+    // A kernel change now recommends a rebuild (heads-up) instead of silently cold-rebuilding.
+    assert.ok(upgradeSync.kernelChanged, 'expected kernelChanged to be flagged on a kernel change');
+    assert.equal(upgradeSync.kernelChanged?.from, 'besra-kernel@0.1.0');
+    assert.notEqual(upgradeSync.strategy, 'cold', 'kernel change should recommend, not auto-rebuild');
 
     fs.rmSync(path.join(repo, 'src', 'b.cpp'));
     const besraBin = path.resolve(REPO_ROOT, 'dist', 'bin', 'besra.js');
@@ -458,6 +460,17 @@ describe('Gate 15 — Besra Native Rust Kernel Release Asset & Rich C++/Signal P
     assert.match(out, /Synced Besra index/);
     assert.match(out, /forced redo/);
     assert.match(out, /Rust kernel v/);
+  });
+
+  it('normalizes kernel signatures (r/w marker, legacy forms, version bumps)', () => {
+    assert.deepEqual(normalizeKernelSig('r:besra-kernel@0.2.0'), { cls: 'r', ver: '0.2.0' });
+    assert.deepEqual(normalizeKernelSig('w:wasm'), { cls: 'w', ver: '' });
+    assert.deepEqual(normalizeKernelSig('besra-kernel@0.1.0'), { cls: 'r', ver: '0.1.0' });
+    assert.deepEqual(normalizeKernelSig('wasm'), { cls: 'w', ver: '' });
+    // The format migration alone is not a kernel change; version/class differences are.
+    assert.deepEqual(normalizeKernelSig('besra-kernel@0.2.0'), normalizeKernelSig('r:besra-kernel@0.2.0'));
+    assert.notDeepEqual(normalizeKernelSig('besra-kernel@0.1.0'), normalizeKernelSig('r:besra-kernel@0.2.0'));
+    assert.notDeepEqual(normalizeKernelSig('w:wasm'), normalizeKernelSig('r:besra-kernel@0.2.0'));
   });
 
   it('handles deeply nested C++ ASTs (4000+ levels, error-recovery chains) without RangeError stack overflow', async () => {

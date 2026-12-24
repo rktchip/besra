@@ -171,6 +171,8 @@ export interface SyncResult {
   strategy: 'debounced' | 'cold' | 'git' | 'mtime' | 'touched';
   engine: string;
   durationMs: number;
+  /** Set when the index was built by a different kernel than the current one (recommend init --force). */
+  kernelChanged?: { from: string; to: string };
 }
 
 const lastSyncByDb = new Map<string, { atMs: number; fileCount: number }>();
@@ -284,6 +286,18 @@ export interface SyncProgressEvent {
   label?: string;
 }
 
+/** Normalize a kernel signature — new r:/w: form or legacy besra-kernel@/wasm — to
+ *  {cls, ver} so both a wasm↔rust class flip and a same-kernel version bump are detected,
+ *  while the signature-format migration itself does not read as a kernel change. */
+export function normalizeKernelSig(sig: string | null | undefined): { cls: 'r' | 'w'; ver: string } {
+  const s = (sig ?? '').trim();
+  if (s.startsWith('r:besra-kernel@')) return { cls: 'r', ver: s.slice('r:besra-kernel@'.length) };
+  if (s.startsWith('w:')) return { cls: 'w', ver: '' };
+  if (s.startsWith('besra-kernel@')) return { cls: 'r', ver: s.slice('besra-kernel@'.length) };
+  if (s === 'wasm') return { cls: 'w', ver: '' };
+  return { cls: 'r', ver: s };
+}
+
 export async function ensureRepoSynced(
   rawRepoRoot: string,
   opts?: {
@@ -329,7 +343,7 @@ async function ensureRepoSyncedImpl(
   const probe = useFastKernel ? probeRustKernel(opts?.env) : null;
   const kernelAvailable = Boolean(probe?.available);
   const engineLabel = kernelAvailable ? `Rust kernel v${probe!.kernelVersion ?? '0.2.0'}` : 'pure WASM';
-  const curKernelSig = kernelAvailable ? `besra-kernel@${probe!.kernelVersion ?? '0.2.0'}` : 'wasm';
+  const curKernelSig = kernelAvailable ? `r:besra-kernel@${probe!.kernelVersion ?? '0.2.0'}` : 'w:wasm';
 
   const store = opts?.store ?? openRepoStore(repoRoot, { env: opts?.env });
   const prevSync = lastSyncByDb.get(store.dbPath);
@@ -363,13 +377,20 @@ async function ensureRepoSyncedImpl(
   let allWalkedFiles: string[] | null = null;
 
   const prevKernelSig = store.getMeta('kernel_signature');
-  const kernelUpgraded =
+  const curKernelNorm = normalizeKernelSig(curKernelSig);
+  const prevKernelNorm = normalizeKernelSig(prevKernelSig);
+  // Recommend (do not silently auto-rebuild) whenever the kernel differs from the one that
+  // built the index — a wasm↔rust class flip OR a new version of the same kernel.
+  const kernelChanged =
     Boolean(prevKernelSig) &&
-    prevKernelSig !== curKernelSig &&
-    curKernelSig.startsWith('besra-kernel@') &&
-    prevKernelSig!.startsWith('besra-kernel@');
+    (prevKernelNorm.cls !== curKernelNorm.cls || prevKernelNorm.ver !== curKernelNorm.ver);
+  if (kernelChanged) {
+    process.stderr.write(
+      `  (besra: kernel changed ${prevKernelSig} → ${curKernelSig} — this index was parsed by a different kernel; run \`besra init --force\` to rebuild)\n`,
+    );
+  }
   const schemaVerMismatch = store.getMeta('index_schema_version') !== INDEX_SCHEMA_VERSION;
-  const forceFullRebuild = Boolean(opts?.force || schemaVerMismatch || kernelUpgraded);
+  const forceFullRebuild = Boolean(opts?.force || schemaVerMismatch);
   if (forceFullRebuild) {
     // An interrupted/killed run can strand a large WAL and leave the DB bloated or
     // fragmented, which makes this rebuild's upsert crawl (observed: 90MB DB with a
@@ -586,6 +607,7 @@ async function ensureRepoSyncedImpl(
     strategy,
     engine: engineLabel,
     durationMs: Math.round((performance.now() - t0) * 10) / 10,
+    kernelChanged: kernelChanged ? { from: prevKernelSig as string, to: curKernelSig } : undefined,
   };
 }
 
