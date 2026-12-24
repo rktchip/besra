@@ -77,6 +77,8 @@ async function main(): Promise<void> {
     { undoPatch },
     { runArchMapTool },
     { runBasicArchCheck },
+    { isDbLockedError, listDbLockHolders, resolveDbLockInteractive },
+    { getRepoDbPath },
   ] = await Promise.all([
     import('../src/adapters/sqlite-store.js'),
     import('../src/cli/bench.js'),
@@ -94,6 +96,8 @@ async function main(): Promise<void> {
     import('../src/tools/apply-edits.js'),
     import('../src/tools/arch-map.js'),
     import('../src/tools/run-checks.js'),
+    import('../src/cli/db-lock.js'),
+    import('../src/core/paths.js'),
   ]);
   const args = process.argv.slice(2);
   const cmd = args[0];
@@ -257,7 +261,7 @@ async function main(): Promise<void> {
         return;
       }
 
-      const res = await runBesraInit(cwd, {
+      const initOpts = {
         force,
         client: rawClient,
         mode,
@@ -270,7 +274,27 @@ async function main(): Promise<void> {
         fastKernel,
         allowNativeBinary,
         onProgress: createTtyProgressWriter(),
-      });
+      };
+      // If another process holds the index DB (write lock), surface the holders and
+      // let the user force-kill / retry / abort instead of dying on SQLITE_BUSY.
+      let res: Awaited<ReturnType<typeof runBesraInit>> | undefined;
+      for (;;) {
+        try {
+          res = await runBesraInit(cwd, initOpts);
+          break;
+        } catch (e) {
+          if (!isDbLockedError(e)) throw e;
+          const dbPath = getRepoDbPath(path.resolve(cwd));
+          const decision = await resolveDbLockInteractive(dbPath, listDbLockHolders(dbPath));
+          if (decision === 'abort') {
+            process.stderr.write('Aborted.\n');
+            process.exitCode = 1;
+            return;
+          }
+          // 'proceed' -> loop and re-run init.
+        }
+      }
+      if (!res) return; // unreachable: loop exits via break (res set) or return (abort)
       const statsLine =
         res.strategy === 'cold'
           ? `Indexed ${res.indexedFiles.toLocaleString()} files${force ? ' (forced redo)' : ''}`
