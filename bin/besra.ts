@@ -111,6 +111,7 @@ async function main(): Promise<void> {
     let clustered = false;
     let linkClosed = false;
     let comClosed = false;
+    let storeClosed = false;
     const barFor = (pct: number): string => {
       const fill = Math.round((barW * pct) / 100);
       return '#'.repeat(fill) + '-'.repeat(barW - fill);
@@ -153,6 +154,24 @@ async function main(): Promise<void> {
           process.stdout.write(doneLine(`Parsing code - ${ev.total.toLocaleString()} files done`));
           parseLineActive = false;
         }
+        return;
+      }
+      if (ev.phase === 'store') {
+        ensureHeader();
+        if (typeof ev.current === 'number' && typeof ev.total === 'number' && ev.total > 0) {
+          const pct = Math.min(100, Math.round((ev.current * 100) / ev.total));
+          process.stdout.write(`\r|  . Writing index  [${barFor(pct)}] ${String(pct).padStart(3)}% (${ev.current}/${ev.total})   `);
+          if (ev.current >= ev.total && !storeClosed) {
+            storeClosed = true;
+            process.stdout.write(doneLine(`Writing index - ${ev.total.toLocaleString()} files`));
+          }
+          return;
+        }
+        if (parseLineActive) {
+          process.stdout.write('\n');
+          parseLineActive = false;
+        }
+        process.stdout.write(`|  . Writing index...`);
         return;
       }
       if (ev.phase === 'link') {

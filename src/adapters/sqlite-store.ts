@@ -57,6 +57,7 @@ export class BesraStore {
       this.db.exec('PRAGMA synchronous = NORMAL;');
       this.db.exec('PRAGMA foreign_keys = ON;');
       this.db.exec('PRAGMA busy_timeout = 5000;');
+      this.db.exec('PRAGMA wal_autocheckpoint = 1000;');
       this.applySchema();
     } else {
       this.db.exec('PRAGMA busy_timeout = 5000;');
@@ -248,7 +249,7 @@ export class BesraStore {
     return map;
   }
 
-  upsertFiles(records: readonly ExtractedFileRecord[]): number[] {
+  upsertFiles(records: readonly ExtractedFileRecord[], onProgress?: (done: number, total: number) => void): number[] {
     if (records.length === 0) return [];
     const upsertedFileIds: number[] = [];
 
@@ -298,7 +299,10 @@ export class BesraStore {
     );
 
     this.transaction(() => {
+      let ri = 0;
       for (const rec of records) {
+        ri++;
+        if (onProgress && (ri % 50 === 0 || ri === records.length)) onProgress(ri, records.length);
         const existing = findFileStmt.get(rec.relPath) as { id: number } | undefined;
         if (existing) {
           delFtsStmt.run(Number(existing.id));
@@ -679,7 +683,19 @@ export class BesraStore {
 
   close(): void {
     this.stmtCache.clear();
-    if (this.db.isOpen) this.db.close();
+    if (this.db.isOpen) {
+      // Flush + truncate the WAL so a clean close never strands a huge WAL.
+      // Best-effort: a readOnly connection can't checkpoint (throws -> ignored).
+      try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch { /* readOnly / busy */ }
+      this.db.close();
+    }
+  }
+
+  /** Flush + truncate the WAL (TRUNCATE) so the -wal file stays small. Best-effort. */
+  checkpoint(): void {
+    if (this.db.isOpen) {
+      try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch { /* readOnly / busy */ }
+    }
   }
 }
 

@@ -278,7 +278,7 @@ const INDEX_SCHEMA_VERSION = '8';
 const inFlightSyncByKey = new Map<string, Promise<SyncResult>>();
 
 export interface SyncProgressEvent {
-  phase: 'scan' | 'parse' | 'link' | 'communities' | 'done';
+  phase: 'scan' | 'parse' | 'store' | 'link' | 'communities' | 'done';
   current?: number;
   total?: number;
   label?: string;
@@ -370,6 +370,12 @@ async function ensureRepoSyncedImpl(
     prevKernelSig!.startsWith('besra-kernel@');
   const schemaVerMismatch = store.getMeta('index_schema_version') !== INDEX_SCHEMA_VERSION;
   const forceFullRebuild = Boolean(opts?.force || schemaVerMismatch || kernelUpgraded);
+  if (forceFullRebuild) {
+    // Truncate any existing WAL — possibly huge and stranded by a killed/stopped
+    // run — before the rebuild, so init --force doesn't open against a 59MB WAL
+    // and stall right after parsing. Best-effort (skipped if a reader blocks it).
+    store.checkpoint();
+  }
 
   if (storedStats.size === 0 || forceFullRebuild) {
     strategy = 'cold';
@@ -510,7 +516,15 @@ async function ensureRepoSyncedImpl(
   }
   let upsertedIds: number[] = [];
   if (records.length > 0) {
-    upsertedIds = store.upsertFiles(records);
+    opts?.onProgress?.({ phase: 'store', label: 'Writing index...' });
+    let lastStoreAt = 0;
+    upsertedIds = store.upsertFiles(records, (done, total) => {
+      const now = performance.now();
+      if (now - lastStoreAt >= 45 || done === total) {
+        lastStoreAt = now;
+        opts?.onProgress?.({ phase: 'store', current: done, total, label: 'index' });
+      }
+    });
   }
   if (records.length > 0 || toDelete.length > 0) {
     opts?.onProgress?.({ phase: 'link', label: 'Connecting references...' });
@@ -545,6 +559,11 @@ async function ensureRepoSyncedImpl(
   }
   store.setMeta('index_schema_version', INDEX_SCHEMA_VERSION);
   store.setMeta('kernel_signature', curKernelSig);
+  if (forceFullRebuild) {
+    // Flush + truncate the WAL after the big rebuild write so a completed rebuild
+    // never strands a large WAL for the next run to choke on.
+    store.checkpoint();
+  }
 
   const finalCount = store.getFileCount();
   lastSyncByDb.set(store.dbPath, { atMs: Date.now(), fileCount: finalCount });
