@@ -324,13 +324,32 @@ async function main(): Promise<void> {
       const explicitFast = noNativeBinary ? false : args.includes('--fast-kernel') ? true : undefined;
       const fastKernel = resolveEffectiveFastKernel(explicitFast, cwd, process.env);
       const store = openRepoStore(cwd);
-      const res = await ensureRepoSynced(cwd, {
+      const syncOpts = {
         force,
         store,
         fastKernel,
         forceWasm: noNativeBinary,
         onProgress: createTtyProgressWriter(),
-      });
+      };
+      // Same lock-resolution as init: incremental and --force rebuilds both take the
+      // write lock, so surface holders + force-kill/retry/abort on SQLITE_BUSY.
+      let res: Awaited<ReturnType<typeof ensureRepoSynced>> | undefined;
+      for (;;) {
+        try {
+          res = await ensureRepoSynced(cwd, syncOpts);
+          break;
+        } catch (e) {
+          if (!isDbLockedError(e)) throw e;
+          const dbPath = getRepoDbPath(path.resolve(cwd));
+          const decision = await resolveDbLockInteractive(dbPath, listDbLockHolders(dbPath));
+          if (decision === 'abort') {
+            process.stderr.write('Aborted.\n');
+            process.exitCode = 1;
+            return;
+          }
+        }
+      }
+      if (!res) return; // unreachable: loop exits via break (res set) or return (abort)
       const symbols = (store.db.prepare('SELECT COUNT(*) AS n FROM symbols').get() as { n: number }).n;
       const edges = (store.db.prepare('SELECT COUNT(*) AS n FROM edges').get() as { n: number }).n;
       const entities = (store.db.prepare('SELECT COUNT(DISTINCT norm_name) AS n FROM entities').get() as { n: number }).n;
