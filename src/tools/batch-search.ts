@@ -63,6 +63,7 @@ function parseQueryFileBlocks(bodyLines: readonly string[], cwd: string): {
       if (cur && m?.[1]) cur.omittedInBlock += Number.parseInt(m[1], 10);
       continue;
     }
+    if (t.startsWith('... [')) continue; // any other ripgrep advisory (e.g. "... [tip: ...]") — not a file block
     if (!line.startsWith(' ') && !line.startsWith('\t')) {
       const candidate = extractLinePath(t, cwd) ?? t.replace(/:\d+.*$/, '').replaceAll('\\', '/');
       cur = { relPath: candidate, headerLine: line, matchLines: [], omittedInBlock: 0 };
@@ -529,7 +530,9 @@ export async function runBatchSearchTool(
         );
         const missedDocCandidates: Array<{ relPath: string; count: number }> = [];
         for (const cl of countRes.text.split('\n')) {
-          const cm = /^(.+?):\s*(\d+)/.exec(cl.trim());
+          const trimmed = cl.trim();
+          if (!trimmed || trimmed.startsWith('##') || trimmed.startsWith('...') || trimmed.startsWith('[')) continue;
+          const cm = /^(.+?):\s*(\d+)(?:\s+matching\s+lines?)?$/i.exec(trimmed);
           if (!cm?.[1] || !cm[2]) continue;
           const rel = cm[1].replaceAll('\\', '/');
           if (isSecretEnvFile(rel)) continue;
@@ -587,7 +590,7 @@ export async function runBatchSearchTool(
 
     // Reserved docs bucket — rendered after the code hits, before the hidden footer.
     const docBucket = allocateDocsBucket(docBlocks, qTokens, 3, 2);
-    const docsLines = renderDocsBlock(docBucket.slots, docBucket.rolledFiles, docBucket.rolledLines);
+    const docsLines = renderDocsBlock(docBucket.slots, docBucket.rolledFiles, docBucket.rolledLines, docBucket.rolledFileSummaries);
     const docShownLines = docBucket.slots.reduce((sum, s) => sum + s.lines.length, 0);
     const totalShownAll = totalShown + docShownLines;
 

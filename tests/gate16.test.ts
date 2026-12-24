@@ -32,6 +32,30 @@ describe('Gate 16 — Stratified rank budget: reserved non-starved Docs bucket',
     const focused = scoreDoc('docs/SCORING.md', ['## Scoring Parity'], ['scoring']);
     const changelog = scoreDoc('docs/changelog/0.3.3.md', ['0.3.3 fixed scoring'], ['scoring']);
     assert.ok(focused > changelog, `focused (${focused}) should outrank changelog (${changelog})`);
+
+    // Rolled (4th+) doc files are named inline in the overflow line — discoverability.
+    const rolledBucket = allocateDocsBucket(
+      [
+        { relPath: 'docs/AAA.md', matchLines: ['  1: ## Score Guide'], omittedInBlock: 0 },
+        { relPath: 'docs/BBB.md', matchLines: ['  1: ## Score Guide'], omittedInBlock: 0 },
+        { relPath: 'docs/CCC.md', matchLines: ['  1: ## Score Guide'], omittedInBlock: 0 },
+        { relPath: 'android/PARITY-AUDIT.md', matchLines: ['  1: score p', '  2: score q'], omittedInBlock: 0 },
+      ],
+      ['score'],
+      3,
+      2,
+    );
+    assert.equal(rolledBucket.rolledFiles, 1);
+    const rolledRendered = renderDocsBlock(
+      rolledBucket.slots,
+      rolledBucket.rolledFiles,
+      rolledBucket.rolledLines,
+      rolledBucket.rolledFileSummaries,
+    ).join('\n');
+    assert.ok(
+      rolledRendered.includes('android/PARITY-AUDIT.md (2)'),
+      'rolled doc filename + hit count should be named in the overflow line',
+    );
   });
 
   it('handles regex escapes, Windows paths, heading-line priority, and clean overflow wording', () => {

@@ -148,6 +148,8 @@ export interface DocBucketResult {
   rolledFiles: number;
   /** Matched lines dropped from kept docs (beyond per-file cap + omitted), for the footer. */
   rolledLines: number;
+  /** Rolled doc files in intra-doc score order, so the overflow line can name them. */
+  rolledFileSummaries: Array<{ relPath: string; hits: number }>;
 }
 
 /**
@@ -169,6 +171,7 @@ export function allocateDocsBucket(
     })
     .sort((a, b) => b.score - a.score || a.b.relPath.localeCompare(b.b.relPath));
   const slots: DocSlot[] = [];
+  const rolledFileSummaries: Array<{ relPath: string; hits: number }> = [];
   let rolledFiles = 0;
   let rolledLines = 0;
   scored.forEach(({ b, rawLines }, i) => {
@@ -192,13 +195,19 @@ export function allocateDocsBucket(
     } else {
       rolledFiles += 1;
       rolledLines += b.matchLines.length + b.omittedInBlock;
+      rolledFileSummaries.push({ relPath: b.relPath, hits: b.matchLines.length + b.omittedInBlock });
     }
   });
-  return { slots, rolledFiles, rolledLines };
+  return { slots, rolledFiles, rolledLines, rolledFileSummaries };
 }
 
 /** Render the reserved docs bucket as a compact block (empty array -> no section). */
-export function renderDocsBlock(slots: DocSlot[], rolledFiles: number, rolledLines: number): string[] {
+export function renderDocsBlock(
+  slots: DocSlot[],
+  rolledFiles: number,
+  rolledLines: number,
+  rolledFileSummaries: Array<{ relPath: string; hits: number }> = [],
+): string[] {
   if (slots.length === 0) return [];
   const lines: string[] = ['### Docs (reserved bucket — docs ranked against docs)'];
   for (const s of slots) {
@@ -207,9 +216,16 @@ export function renderDocsBlock(slots: DocSlot[], rolledFiles: number, rolledLin
   }
   if (rolledFiles > 0 || rolledLines > 0) {
     const parts: string[] = [];
-    if (rolledFiles > 0) parts.push(`+${rolledFiles} hidden doc file(s)`);
+    if (rolledFiles > 0) {
+      const named = rolledFileSummaries
+        .slice(0, 5)
+        .map((r) => `${r.relPath} (${r.hits})`)
+        .join(', ');
+      const more = rolledFileSummaries.length > 5 ? `, +${rolledFileSummaries.length - 5} more` : '';
+      parts.push(`+${rolledFiles} hidden doc file(s)${named ? `: ${named}${more}` : ''}`);
+    }
     if (rolledLines > 0) parts.push(`+${rolledLines} hidden doc line(s)`);
-    lines.push(`... [${parts.join(', ')}]`);
+    lines.push(`... [${parts.join('; ')}]`);
   }
   return lines;
 }

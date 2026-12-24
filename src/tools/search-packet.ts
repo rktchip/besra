@@ -376,7 +376,9 @@ async function runServeRankedSweep(
       );
       const missedDocCandidates: Array<{ relPath: string; count: number }> = [];
       for (const cl of cntRes.text.split('\n')) {
-        const cm = /^(.+?):(\d+)$/.exec(cl.trim());
+        const trimmed = cl.trim();
+        if (!trimmed || trimmed.startsWith('##') || trimmed.startsWith('...') || trimmed.startsWith('[')) continue;
+        const cm = /^(.+?):\s*(\d+)(?:\s+matching\s+lines?)?$/i.exec(trimmed);
         if (!cm?.[1] || !cm[2]) continue;
         const rel = cm[1].replaceAll('\\', '/');
         if (isSecretEnvFile(rel)) continue;
