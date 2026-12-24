@@ -947,6 +947,7 @@ export async function runPacketStyleQuery(opts: {
   const metaSections: string[] = [];
   if (unresolvedArgs.size > 0 && sweep.kept.length > 0) {
     const provLines: string[] = [];
+    const wiringConsts: string[] = [];
     for (const [, arg] of [...unresolvedArgs.entries()].slice(0, 4)) {
       const wSweep = await runServeRankedSweep(
         cwd,
@@ -966,6 +967,17 @@ export async function runPacketStyleQuery(opts: {
         const trivB = isTrivialNullWrite(b.text) || /\.(?:h|hpp|hh|cuh)$/i.test(b.relPath) ? 1 : 0;
         return trivA - trivB || deps.classifyPathRank(a.relPath) - deps.classifyPathRank(b.relPath);
       });
+      // A provenance-resolved arg that is a named constant (constexpr/#define/const) is a
+      // wiring/type token — surface its readers (validation sites) in the bundle below.
+      if (
+        wiringConsts.length < 3 &&
+        !wiringConsts.includes(arg.field) &&
+        rankedWriters.some(
+          (w) => /\b(?:constexpr|#define)\b/.test(w.text) || new RegExp(`\\bconst\\b[^;=]*\\b${escapeRegex(arg.field)}\\b`).test(w.text),
+        )
+      ) {
+        wiringConsts.push(arg.field);
+      }
       for (const wh of rankedWriters.slice(0, 2)) {
         const wInfo = findEnclosingSymbol(store, wh.relPath, wh.line, fileSymCache);
         const wEnc = wInfo.sym ? ` [${wInfo.sym.fqn}]` : '';
@@ -974,6 +986,34 @@ export async function runPacketStyleQuery(opts: {
     }
     if (provLines.length > 0) {
       metaSections.push(`### Cross-File Provenance (1-hop writers)\n${provLines.join('\n')}`);
+    }
+    // Wiring bundle: readers of resolved type/quantization constants (validation sites),
+    // so a blind first pass sees construction + consumers in one packet. Gated on a
+    // named-constant arg, so ordinary lookups pay no extra sweeps.
+    for (const cname of wiringConsts) {
+      const esc = escapeRegex(cname);
+      const rSweep = await runServeRankedSweep(
+        cwd,
+        { type: 'regex', pattern: `\\b${esc}\\b`, path: queryPath, glob: baseGlob },
+        deps,
+        includeGenerated,
+        8,
+        allowNativeBinary,
+      );
+      const declOrWriteRe = new RegExp(`^(?:[\\w:*&<>]+\\s+)${esc}\\s*(?:=|;|,|\\(|\\[)|(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?!=)`);
+      const consLines: string[] = [];
+      for (const h of rSweep.kept) {
+        if (consLines.length >= 6) break;
+        const t = h.text.trim();
+        if (t.startsWith('//') || t.startsWith('#') || t.startsWith('*')) continue;
+        if (declOrWriteRe.test(t)) continue;
+        const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
+        const enc = info.sym ? ` [${info.sym.fqn}]` : '';
+        consLines.push(`- ${h.relPath}:${h.line}${enc} :: ${t.slice(0, 90)}`);
+      }
+      if (consLines.length > 0) {
+        metaSections.push(`### Consumers of ${cname} (validation/wiring readers)\n${consLines.join('\n')}`);
+      }
     }
   }
 
