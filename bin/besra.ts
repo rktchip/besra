@@ -268,8 +268,14 @@ async function main(): Promise<void> {
       // process holds the DB, the sync proceeds with it (lock detection covers that).
       if (force) {
         const dbPath = getRepoDbPath(path.resolve(cwd));
+        let dbLocked = false;
         for (const suffix of ['', '-wal', '-shm']) {
-          try { fs.unlinkSync(dbPath + suffix); } catch { /* missing or locked */ }
+          try { fs.unlinkSync(dbPath + suffix); } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== 'ENOENT') dbLocked = true;
+          }
+        }
+        if (dbLocked) {
+          process.stderr.write('  (besra: index DB is held by another session — reusing the existing index, so this rebuild does a slow delete+re-insert. Close other besra/MCP sessions and re-run init --force for a fast fresh rebuild.)\n');
         }
       }
       const initOpts = {
