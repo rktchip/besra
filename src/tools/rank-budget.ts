@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+
 /**
  * Stratified result ranking for content (text/regex) searches.
  *
@@ -24,9 +26,40 @@ export function isDocPath(relPath: string): boolean {
   return classifyPathRank(relPath) === DOC_RANK;
 }
 
-/** Lowercased query tokens (>=3 chars) used for filename/heading co-occurrence. */
+export function isMarkdownHeadingLine(rawText: string): boolean {
+  return /^\s*#{1,3}\s/.test(rawText);
+}
+
+/**
+ * Lowercased query tokens (>=3 chars) used for filename/heading co-occurrence.
+ * Strips common regex escapes (\b, \s, \d, \w, etc.) and splits camelCase/snake_case
+ * so patterns like `\bscore\b`, `score|grade`, or `calculateScore` still match `SCORING.md`.
+ */
 export function queryTokens(pattern: string): string[] {
-  return pattern.toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 3);
+  const cleaned = pattern
+    .replace(/\\(?:u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[bBdDsSwWnrtfv0QE])/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase();
+  return [...new Set(cleaned.split(/[^a-z0-9]+/).filter((t) => t.length >= 3))];
+}
+
+const ARCHIVE_BASE_RE = /changelog|archive|history/i;
+const ARCHIVE_PATH_RE = /(?:^|\/)(?:changelog|archive|history)(?:\/|\.)/i;
+
+/**
+ * Fast path-and-count score for pre-ranking truncated doc candidates discovered via
+ * ripgrep `count` before reading file contents.
+ */
+export function scoreDocPath(relPath: string, hitCount: number, tokens: string[]): number {
+  const norm = relPath.replaceAll('\\', '/');
+  const base = (norm.split('/').pop() ?? norm).toLowerCase();
+  let score = 0;
+  if (tokens.some((tok) => base.includes(tok))) score += 10;
+  score += Math.min(hitCount, 5);
+  if (ARCHIVE_BASE_RE.test(base) || ARCHIVE_PATH_RE.test(norm)) score -= 4;
+  score -= norm.split('/').length * 0.1;
+  return score;
 }
 
 /**
@@ -34,26 +67,79 @@ export function queryTokens(pattern: string): string[] {
  * `matchTexts` are the raw matched line contents (the part after "N: ").
  */
 export function scoreDoc(relPath: string, matchTexts: string[], tokens: string[]): number {
-  const base = (relPath.split('/').pop() ?? relPath).toLowerCase();
+  const norm = relPath.replaceAll('\\', '/');
+  const base = (norm.split('/').pop() ?? norm).toLowerCase();
   let score = 0;
   // Highest tier: a hit on a markdown heading (^#{1,3}\s), or the filename carries a query
   // token (SCORING.md / ## Scoring Parity) — signals the doc is ABOUT the topic, not passing.
-  const headingHit = matchTexts.some((t) => /^\s*#{1,3}\s/.test(t));
+  const headingHit = matchTexts.some((t) => isMarkdownHeadingLine(t));
   const filenameHit = tokens.some((tok) => base.includes(tok));
   if (headingHit || filenameHit) score += 10;
+  if (headingHit && filenameHit) score += 2;
   // Distinct matching lines, capped: focused section beats a stray footnote; a 2,000-line
   // changelog cannot dominate.
   score += Math.min(matchTexts.length, 5);
   // Tie-breakers: penalize historical/auto-generated logs; prefer shallower paths.
-  if (/changelog|archive|history/i.test(base) || /(?:^|\/)(?:changelog|archive|history)(?:\/|\.)/i.test(relPath)) score -= 4;
-  score -= relPath.split('/').length * 0.1;
+  if (ARCHIVE_BASE_RE.test(base) || ARCHIVE_PATH_RE.test(norm)) score -= 4;
+  score -= norm.split('/').length * 0.1;
   return score;
+}
+
+const MAX_BACKFILL_DOC_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Lightweight direct file scan used to backfill doc files that ripgrep truncated out
+ * before reaching them. Collects heading hits even if they appear later in the file,
+ * capped at `maxHits` total matches.
+ */
+export function scanDocFileMatches(
+  absPath: string,
+  pattern: string,
+  isRegex: boolean,
+  caseSensitive = false,
+  maxHits = 10,
+): Array<{ line: number; text: string }> {
+  if (!pattern || maxHits <= 0) return [];
+  let re: RegExp;
+  try {
+    re = isRegex
+      ? new RegExp(pattern, caseSensitive ? '' : 'i')
+      : new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? '' : 'i');
+  } catch {
+    return [];
+  }
+  let raw: string;
+  try {
+    const st = fs.statSync(absPath);
+    if (!st.isFile() || st.size > MAX_BACKFILL_DOC_BYTES) return [];
+    raw = fs.readFileSync(absPath, 'utf8');
+  } catch {
+    return [];
+  }
+  const lines = raw.split(/\r?\n/);
+  const headingHits: Array<{ line: number; text: string }> = [];
+  const bodyHits: Array<{ line: number; text: string }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i]!;
+    if (!re.test(ln)) continue;
+    const hit = { line: i + 1, text: ln.slice(0, 180) };
+    if (isMarkdownHeadingLine(ln)) {
+      if (headingHits.length < maxHits) headingHits.push(hit);
+      if (headingHits.length >= maxHits) break;
+    } else if (bodyHits.length < maxHits) {
+      bodyHits.push(hit);
+    }
+  }
+  const merged = [...headingHits, ...bodyHits.slice(0, Math.max(0, maxHits - headingHits.length))];
+  return merged.sort((a, b) => a.line - b.line);
 }
 
 export interface DocSlot {
   relPath: string;
   /** The kept matched lines (already "  N: text" formatted for display). */
   lines: string[];
+  /** 0-based indices into the input block's `matchLines` selected for display (ascending). */
+  selectedIndices: number[];
 }
 
 export interface DocBucketResult {
@@ -66,8 +152,8 @@ export interface DocBucketResult {
 
 /**
  * Allocate the reserved docs bucket: top `maxFiles` doc files by intra-doc score, up to
- * `maxLines` matched lines each. Everything past the cap rolls into the hidden-count
- * footer. `blocks` carry relPath + pre-formatted matchLines + the omitted-in-block count.
+ * `maxLines` matched lines each (prioritizing heading hits over body hits so the line
+ * that won the slot actually surfaces). Everything past the cap rolls into the footer.
  */
 export function allocateDocsBucket(
   blocks: Array<{ relPath: string; matchLines: string[]; omittedInBlock: number }>,
@@ -77,15 +163,31 @@ export function allocateDocsBucket(
 ): DocBucketResult {
   const raw = (l: string) => l.replace(/^\s*\d+:\s?/, '');
   const scored = blocks
-    .map((b) => ({ b, score: scoreDoc(b.relPath, b.matchLines.map(raw), tokens) }))
+    .map((b) => {
+      const rawLines = b.matchLines.map(raw);
+      return { b, rawLines, score: scoreDoc(b.relPath, rawLines, tokens) };
+    })
     .sort((a, b) => b.score - a.score || a.b.relPath.localeCompare(b.b.relPath));
   const slots: DocSlot[] = [];
   let rolledFiles = 0;
   let rolledLines = 0;
-  scored.forEach(({ b }, i) => {
+  scored.forEach(({ b, rawLines }, i) => {
     if (i < maxFiles) {
-      slots.push({ relPath: b.relPath, lines: b.matchLines.slice(0, maxLines) });
-      const extra = Math.max(0, b.matchLines.length - maxLines) + b.omittedInBlock;
+      const headingIndices: number[] = [];
+      const bodyIndices: number[] = [];
+      for (let idx = 0; idx < rawLines.length; idx++) {
+        if (isMarkdownHeadingLine(rawLines[idx]!)) headingIndices.push(idx);
+        else bodyIndices.push(idx);
+      }
+      const selectedIndices = [...headingIndices, ...bodyIndices]
+        .slice(0, maxLines)
+        .sort((a, b) => a - b);
+      slots.push({
+        relPath: b.relPath,
+        lines: selectedIndices.map((idx) => b.matchLines[idx]!),
+        selectedIndices,
+      });
+      const extra = Math.max(0, b.matchLines.length - selectedIndices.length) + b.omittedInBlock;
       if (extra > 0) rolledLines += extra;
     } else {
       rolledFiles += 1;
@@ -104,7 +206,10 @@ export function renderDocsBlock(slots: DocSlot[], rolledFiles: number, rolledLin
     lines.push(...s.lines);
   }
   if (rolledFiles > 0 || rolledLines > 0) {
-    lines.push(`... [+${rolledFiles} hidden doc file(s), +${rolledLines} hidden doc line(s)]`);
+    const parts: string[] = [];
+    if (rolledFiles > 0) parts.push(`+${rolledFiles} hidden doc file(s)`);
+    if (rolledLines > 0) parts.push(`+${rolledLines} hidden doc line(s)`);
+    lines.push(`... [${parts.join(', ')}]`);
   }
   return lines;
 }

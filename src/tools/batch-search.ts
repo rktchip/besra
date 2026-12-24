@@ -10,7 +10,15 @@ import {
   summarizeHiddenDistribution,
   type PacketQueryType,
 } from './search-packet.js';
-import { classifyPathRank, isDocPath, queryTokens, allocateDocsBucket, renderDocsBlock } from './rank-budget.js';
+import {
+  classifyPathRank,
+  isDocPath,
+  queryTokens,
+  allocateDocsBucket,
+  renderDocsBlock,
+  scoreDocPath,
+  scanDocFileMatches,
+} from './rank-budget.js';
 
 export type BesraQueryType = SearchQuery['type'] | PacketQueryType;
 
@@ -501,11 +509,14 @@ export async function runBatchSearchTool(
       }
     }
 
-    // Reserved docs bucket — rendered after the code hits, before the hidden footer.
-    const docBucket = allocateDocsBucket(docBlocks, qTokens, 3, 2);
-    const docsLines = renderDocsBlock(docBucket.slots, docBucket.rolledFiles, docBucket.rolledLines);
+    const docByPath = new Map<string, ParsedFileBlock>();
+    for (const blk of docBlocks) {
+      docByPath.set(blk.relPath.replaceAll('\\', '/'), blk);
+    }
 
-    // If ripgrep itself hit the fetch cap, do a single quick `count` query so hidden files are never silent.
+    // If ripgrep itself hit the fetch cap, do a single quick `count` query so hidden files
+    // are never silent — and backfill truncated doc candidates so the reserved Docs bucket
+    // cannot be starved by ripgrep's fetch limit.
     if (sawTruncated && safeQ && (safeQ.type === 'text' || safeQ.type === 'regex')) {
       try {
         const countRes = await runBatchSearch(
@@ -516,18 +527,57 @@ export async function runBatchSearchTool(
           },
           allowNativeBinary ? undefined : { forceNodeFallback: true },
         );
+        const missedDocCandidates: Array<{ relPath: string; count: number }> = [];
         for (const cl of countRes.text.split('\n')) {
-          const cm = /^(.+?):(\d+)$/.exec(cl.trim());
+          const cm = /^(.+?):\s*(\d+)/.exec(cl.trim());
           if (!cm?.[1] || !cm[2]) continue;
           const rel = cm[1].replaceAll('\\', '/');
-          if (isDocPath(rel)) continue; // docs live in the reserved bucket, not the code hidden-count
+          if (isSecretEnvFile(rel)) continue;
+          if (!anyExplicitPb && /(?:^|[\\/])pb_data[\\/]/.test(rel)) continue;
           if (!includeGenerated && (isGeneratedOrMinifiedFile(path.join(cwd, rel), rel).skip || BINARY_MEDIA_RE.test(rel))) {
             continue;
           }
           const fullCnt = Number.parseInt(cm[2], 10);
+          if (isDocPath(rel)) {
+            const existing = docByPath.get(rel);
+            if (existing) {
+              existing.omittedInBlock = Math.max(existing.omittedInBlock, fullCnt - existing.matchLines.length);
+            } else {
+              missedDocCandidates.push({ relPath: rel, count: fullCnt });
+            }
+            continue;
+          }
           const alreadyShown = shownCounts.get(rel) ?? 0;
           if (fullCnt > alreadyShown) {
             hiddenCounts.set(rel, fullCnt - alreadyShown);
+          }
+        }
+        if (missedDocCandidates.length > 0) {
+          missedDocCandidates.sort(
+            (a, b) => scoreDocPath(b.relPath, b.count, qTokens) - scoreDocPath(a.relPath, a.count, qTokens) || a.relPath.localeCompare(b.relPath),
+          );
+          const rawPattern = origQ?.pattern ?? origPatterns[qIdx] ?? '';
+          const isRegexQ = origQ?.type !== 'text';
+          const caseSensQ = Boolean(origQ?.caseSensitive);
+          const BACKFILL_CAP = 8;
+          for (let i = 0; i < missedDocCandidates.length; i++) {
+            const cand = missedDocCandidates[i]!;
+            if (i < BACKFILL_CAP) {
+              const hits = scanDocFileMatches(path.join(cwd, cand.relPath), rawPattern, isRegexQ, caseSensQ, 10);
+              if (hits.length > 0) {
+                const blk: ParsedFileBlock = {
+                  relPath: cand.relPath,
+                  headerLine: cand.relPath,
+                  matchLines: hits.map((h) => `  ${h.line}: ${h.text}`),
+                  omittedInBlock: Math.max(0, cand.count - hits.length),
+                };
+                docBlocks.push(blk);
+                docByPath.set(cand.relPath, blk);
+                continue;
+              }
+            }
+            // Any doc beyond the backfill cap (or unparseable PCRE regex) stays visible in the footer.
+            hiddenCounts.set(cand.relPath, cand.count);
           }
         }
       } catch {
@@ -535,15 +585,21 @@ export async function runBatchSearchTool(
       }
     }
 
+    // Reserved docs bucket — rendered after the code hits, before the hidden footer.
+    const docBucket = allocateDocsBucket(docBlocks, qTokens, 3, 2);
+    const docsLines = renderDocsBlock(docBucket.slots, docBucket.rolledFiles, docBucket.rolledLines);
+    const docShownLines = docBucket.slots.reduce((sum, s) => sum + s.lines.length, 0);
+    const totalShownAll = totalShown + docShownLines;
+
     const totalHidden = [...hiddenCounts.values()].reduce((a, b) => a + b, 0);
     const outSectionLines = [header, ...kept, ...docsLines];
     if (totalHidden > 0 || sawTruncated) {
-      const hiddenFooter = summarizeHiddenDistribution(totalShown, hiddenCounts, classifyPathRank);
+      const hiddenFooter = summarizeHiddenDistribution(totalShownAll, hiddenCounts, classifyPathRank);
       const bytesNow = Buffer.byteLength(outSectionLines.join('\n'), 'utf8');
       outSectionLines.push(
         hiddenFooter
           ? hiddenFooter.replace('... [', `... [${bytesNow} B / ${perQueryCapBytes} B; `)
-          : `... [truncated at ${totalShown} matches (${bytesNow} B / ${perQueryCapBytes} B cap)]`,
+          : `... [truncated at ${totalShownAll} matches (${bytesNow} B / ${perQueryCapBytes} B cap)]`,
       );
     }
     const outSec = `${outSectionLines.join('\n')}\n`;

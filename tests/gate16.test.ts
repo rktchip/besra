@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { runBatchSearchTool } from '../src/tools/batch-search.js';
-import { allocateDocsBucket, scoreDoc } from '../src/tools/rank-budget.js';
+import { allocateDocsBucket, queryTokens, renderDocsBlock, scoreDoc } from '../src/tools/rank-budget.js';
 
 const tmpDirs: string[] = [];
 function mkTmp(prefix: string): string {
@@ -32,6 +32,42 @@ describe('Gate 16 — Stratified rank budget: reserved non-starved Docs bucket',
     const focused = scoreDoc('docs/SCORING.md', ['## Scoring Parity'], ['scoring']);
     const changelog = scoreDoc('docs/changelog/0.3.3.md', ['0.3.3 fixed scoring'], ['scoring']);
     assert.ok(focused > changelog, `focused (${focused}) should outrank changelog (${changelog})`);
+  });
+
+  it('handles regex escapes, Windows paths, heading-line priority, and clean overflow wording', () => {
+    // Regex boundaries and camelCase/snake_case split cleanly into tokens.
+    assert.deepEqual(queryTokens('\\bscore\\b|calculateScore|offline_grade'), ['score', 'calculate', 'offline', 'grade']);
+
+    // Windows path separators normalize identically to POSIX paths in scoreDoc.
+    const winScore = scoreDoc('docs\\changelog\\0.3.3.md', ['fixed scoring'], ['scoring']);
+    const posixScore = scoreDoc('docs/changelog/0.3.3.md', ['fixed scoring'], ['scoring']);
+    assert.equal(winScore, posixScore);
+
+    // Heading line that earned the +10 boost must be selected even if body mentions come earlier.
+    const bucket = allocateDocsBucket(
+      [
+        {
+          relPath: 'docs/PLATFORM.md',
+          matchLines: [
+            '  3: incidental score note 1',
+            '  8: incidental score note 2',
+            '  40: ## Score Calculation Architecture',
+          ],
+          omittedInBlock: 0,
+        },
+      ],
+      ['score'],
+      3,
+      2,
+    );
+    assert.equal(bucket.slots.length, 1);
+    assert.deepEqual(bucket.slots[0]!.selectedIndices, [0, 2]);
+    assert.ok(bucket.slots[0]!.lines.some((l) => l.includes('## Score Calculation Architecture')));
+
+    // Overflow footer omits zero counts (no "+0 hidden doc file(s)").
+    const rendered = renderDocsBlock(bucket.slots, bucket.rolledFiles, bucket.rolledLines).join('\n');
+    assert.ok(rendered.includes('+1 hidden doc line(s)'));
+    assert.equal(rendered.includes('+0 hidden doc file(s)'), false);
   });
 
   it('keeps code first and surfaces a decisive parity doc in the reserved Docs bucket (no starvation)', async () => {
@@ -63,6 +99,58 @@ describe('Gate 16 — Stratified rank budget: reserved non-starved Docs bucket',
       (l) => l.trim() && !l.startsWith('##') && !l.startsWith('  ') && !l.startsWith('...') && !l.startsWith('###'),
     );
     assert.ok(firstFile && !firstFile.endsWith('.md'), `first file should be code, got ${firstFile}`);
+  });
+
+  it('backfills truncated docs when ripgrep hits fetchMax before reaching docs', async () => {
+    const repo = mkTmp('besra-g16-trunc-');
+    fs.mkdirSync(path.join(repo, 'aaa'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'zzz'), { recursive: true });
+    // Overwhelm ripgrep's fetchMax (48..80) with code hits so docs may be truncated out of the first pass.
+    for (let f = 0; f < 4; f++) {
+      fs.writeFileSync(
+        path.join(repo, 'aaa', `heavy_${f}.ts`),
+        Array.from({ length: 30 }, (_, i) => `export const scoreVal_${f}_${i} = ${i}; // score`).join('\n'),
+        'utf8',
+      );
+    }
+    fs.writeFileSync(
+      path.join(repo, 'zzz', 'ANDROID-VS-WEB.md'),
+      ['# Platform Notes', '', '## Shared Score Computation', 'Both clients submit answers for server score calculation.'].join('\n'),
+      'utf8',
+    );
+
+    const res = await runBatchSearchTool({
+      cwd: repo,
+      queries: [{ type: 'text', pattern: 'score', maxResults: 10 }],
+      maxChars: 8000,
+    });
+    assert.equal(res.isError, false);
+    assert.ok(res.text.includes('### Docs'), 'expected ### Docs even under ripgrep fetch truncation');
+    assert.ok(res.text.includes('ANDROID-VS-WEB.md'), 'expected truncated doc to be backfilled into ### Docs');
+    assert.ok(res.text.includes('## Shared Score Computation'), 'expected heading line to surface');
+  });
+
+  it('accounts for overflow docs in packet-pathway hiddenFooter', async () => {
+    const repo = mkTmp('besra-g16-pkt-');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'engine.ts'), 'export function calcScore(x: number) { return x * 2; }\n', 'utf8');
+    for (let i = 1; i <= 5; i++) {
+      fs.writeFileSync(
+        path.join(repo, 'docs', `note-${i}.md`),
+        [`# Note ${i}`, `Line 1 about score in doc ${i}`, `Line 2 about score in doc ${i}`, `Line 3 about score in doc ${i}`].join('\n'),
+        'utf8',
+      );
+    }
+
+    const res = await runBatchSearchTool({
+      cwd: repo,
+      queries: [{ type: 'packet', pattern: 'score' }],
+      maxChars: 8000,
+    });
+    assert.equal(res.isError, false);
+    assert.ok(res.text.includes('### Hit Index'), 'expected packet Hit Index');
+    assert.ok(res.text.includes('hidden across'), 'expected dropped 4th/5th docs and extra lines in hiddenFooter');
   });
 
   it('omits the Docs bucket entirely on a code-only query (zero-noise)', async () => {

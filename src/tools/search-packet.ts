@@ -3,10 +3,10 @@ import * as path from 'node:path';
 import { runBatchSearch, type SearchQuery } from '../adapters/agy-fast.js';
 import { openRepoStore, type BesraStore } from '../adapters/sqlite-store.js';
 import { enforceByteBudget } from '../core/budget.js';
-import { isGeneratedOrMinifiedFile } from '../core/paths.js';
+import { isGeneratedOrMinifiedFile, isSecretEnvFile } from '../core/paths.js';
 import { ensureRepoSynced } from '../core/sync.js';
 import { queryLinkedTests } from '../store/queries.js';
-import { isDocPath, queryTokens, allocateDocsBucket } from './rank-budget.js';
+import { isDocPath, queryTokens, allocateDocsBucket, scoreDocPath, scanDocFileMatches } from './rank-budget.js';
 
 export type PacketQueryType =
   | 'packet'
@@ -362,18 +362,8 @@ async function runServeRankedSweep(
     kept.push(...list.slice(0, take));
     if (list.length > take) hiddenByFile.set(f, list.length - take);
   }
-  if (docFiles.length > 0) {
-    const docBlocks = docFiles.map((f) => {
-      const list = byFile.get(f)!;
-      return { relPath: f, matchLines: list.map((h) => `  ${h.line}: ${h.text}`), omittedInBlock: 0 };
-    });
-    const bucket = allocateDocsBucket(docBlocks, queryTokens(rgQuery.pattern ?? ''), 3, 2);
-    for (const slot of bucket.slots) {
-      const list = byFile.get(slot.relPath)!;
-      kept.push(...list.slice(0, slot.lines.length));
-    }
-  }
-
+  const qTokens = queryTokens(rgQuery.pattern ?? '');
+  const countMap = new Map<string, number>();
   if (res.text.includes('... [truncated')) {
     try {
       const cntRes = await runBatchSearch(
@@ -384,21 +374,74 @@ async function runServeRankedSweep(
         },
         allowNativeBinary ? undefined : { forceNodeFallback: true },
       );
-      const shownPerFile = new Map<string, number>();
-      for (const k of kept) shownPerFile.set(k.relPath, (shownPerFile.get(k.relPath) ?? 0) + 1);
+      const missedDocCandidates: Array<{ relPath: string; count: number }> = [];
       for (const cl of cntRes.text.split('\n')) {
         const cm = /^(.+?):(\d+)$/.exec(cl.trim());
         if (!cm?.[1] || !cm[2]) continue;
         const rel = cm[1].replaceAll('\\', '/');
+        if (isSecretEnvFile(rel)) continue;
         if (!includeGenerated && (isGeneratedOrMinifiedFile(path.join(cwd, rel), rel).skip || deps.BINARY_MEDIA_RE.test(rel))) {
           continue;
         }
         const total = Number.parseInt(cm[2], 10);
-        const rem = total - (shownPerFile.get(rel) ?? 0);
-        if (rem > 0) hiddenByFile.set(rel, rem);
+        countMap.set(rel, total);
+        if (isDocPath(rel) && !byFile.has(rel)) {
+          missedDocCandidates.push({ relPath: rel, count: total });
+        }
+      }
+      if (missedDocCandidates.length > 0) {
+        missedDocCandidates.sort(
+          (a, b) => scoreDocPath(b.relPath, b.count, qTokens) - scoreDocPath(a.relPath, a.count, qTokens) || a.relPath.localeCompare(b.relPath),
+        );
+        const isRegexQ = rgQuery.type !== 'text';
+        const caseSensQ = Boolean(rgQuery.caseSensitive);
+        for (const cand of missedDocCandidates.slice(0, 6)) {
+          const hits = scanDocFileMatches(path.join(cwd, cand.relPath), rgQuery.pattern ?? '', isRegexQ, caseSensQ, 10);
+          if (hits.length > 0) {
+            byFile.set(
+              cand.relPath,
+              hits.map((h) => ({ relPath: cand.relPath, line: h.line, text: h.text })),
+            );
+            docFiles.push(cand.relPath);
+            allFiles.push(cand.relPath);
+          }
+        }
       }
     } catch {
       // ignore fallback count errors
+    }
+  }
+
+  if (docFiles.length > 0) {
+    const docBlocks = docFiles.map((f) => {
+      const list = byFile.get(f)!;
+      return { relPath: f, matchLines: list.map((h) => `  ${h.line}: ${h.text}`), omittedInBlock: 0 };
+    });
+    const bucket = allocateDocsBucket(docBlocks, qTokens, 3, 2);
+    const keptDocPaths = new Set<string>();
+    for (const slot of bucket.slots) {
+      keptDocPaths.add(slot.relPath);
+      const list = byFile.get(slot.relPath)!;
+      const picked = slot.selectedIndices
+        .map((idx) => list[idx])
+        .filter((h): h is { relPath: string; line: number; text: string } => Boolean(h));
+      kept.push(...picked);
+      if (list.length > picked.length) hiddenByFile.set(slot.relPath, list.length - picked.length);
+    }
+    for (const f of docFiles) {
+      if (!keptDocPaths.has(f)) {
+        hiddenByFile.set(f, byFile.get(f)!.length);
+      }
+    }
+  }
+
+  if (countMap.size > 0) {
+    const shownPerFile = new Map<string, number>();
+    for (const k of kept) shownPerFile.set(k.relPath, (shownPerFile.get(k.relPath) ?? 0) + 1);
+    for (const [rel, total] of countMap.entries()) {
+      const rem = total - (shownPerFile.get(rel) ?? 0);
+      if (rem > 0) hiddenByFile.set(rel, rem);
+      else hiddenByFile.delete(rel);
     }
   }
 
