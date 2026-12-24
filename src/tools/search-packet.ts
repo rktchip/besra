@@ -243,6 +243,24 @@ function extractCallArguments(lineText: string): Array<{ full: string; field: st
   return out;
 }
 
+// A wiring constant is declared at file/namespace scope: constexpr/#define, or an
+// unindented file-scope const — and the declaration line must mention the arg.
+// Function-local `const auto dot = ...` / `const int cores = ...` must NOT pass,
+// or the bundle lists unrelated locals as "validation/wiring readers".
+function isNamedConstantDecl(text: string, field: string): boolean {
+  const fieldRe = new RegExp(`\\b${escapeRegex(field)}\\b`);
+  const t = text.trimStart();
+  if (/^(?:constexpr|static\s+constexpr)\b/.test(t)) return fieldRe.test(text);
+  if (/^#\s*define\b/.test(t)) return fieldRe.test(text);
+  if (!/^\s/.test(text) && /^(?:static\s+)?const\b/.test(t)) return fieldRe.test(text);
+  return false;
+}
+
+// Call-arg provenance only makes sense in code files; cmake/toml/md hits would
+// otherwise feed junk args (foreach(...) tokens, filename fragments) into the
+// provenance + wiring-bundle sweeps.
+const CODE_FILE_RE = /\.(?:c|cc|cpp|cxx|cu|cuh|h|hh|hpp|hxx|py|js|jsx|ts|tsx|mjs|cjs|php|go|rs|java|rb|cs|swift|kt|scala|m|mm)$/i;
+
 function findLocalAssignment(
   lines: readonly string[],
   arg: { full: string; field: string },
@@ -928,7 +946,7 @@ export async function runPacketStyleQuery(opts: {
     }
 
     const isDefSig = Boolean(info.sym && h.line === info.sym.start_line);
-    const args = isDefSig ? [] : extractCallArguments(lines[h.line - 1] ?? h.text);
+    const args = isDefSig || !CODE_FILE_RE.test(h.relPath) ? [] : extractCallArguments(lines[h.line - 1] ?? h.text);
     const scanFrom = info.sym ? info.sym.start_line : Math.max(1, h.line - 60);
     for (const a of args) {
       const prov = findLocalAssignment(lines, a, scanFrom, h.line);
@@ -967,18 +985,19 @@ export async function runPacketStyleQuery(opts: {
         const trivB = isTrivialNullWrite(b.text) || /\.(?:h|hpp|hh|cuh)$/i.test(b.relPath) ? 1 : 0;
         return trivA - trivB || deps.classifyPathRank(a.relPath) - deps.classifyPathRank(b.relPath);
       });
+      // Field-name writers only make sense in code files; toml/cmake/md matches
+      // (e.g. `type = "string"` for a C++ field arg) are cross-language noise.
+      const codeWriters = rankedWriters.filter((w) => CODE_FILE_RE.test(w.relPath));
       // A provenance-resolved arg that is a named constant (constexpr/#define/const) is a
       // wiring/type token — surface its readers (validation sites) in the bundle below.
       if (
         wiringConsts.length < 3 &&
         !wiringConsts.includes(arg.field) &&
-        rankedWriters.some(
-          (w) => /\b(?:constexpr|#define)\b/.test(w.text) || new RegExp(`\\bconst\\b[^;=]*\\b${escapeRegex(arg.field)}\\b`).test(w.text),
-        )
+        codeWriters.some((w) => isNamedConstantDecl(w.text, arg.field))
       ) {
         wiringConsts.push(arg.field);
       }
-      for (const wh of rankedWriters.slice(0, 2)) {
+      for (const wh of codeWriters.slice(0, 2)) {
         const wInfo = findEnclosingSymbol(store, wh.relPath, wh.line, fileSymCache);
         const wEnc = wInfo.sym ? ` [${wInfo.sym.fqn}]` : '';
         provLines.push(`- ${arg.full} <- ${wh.relPath}:${wh.line}${wEnc} :: ${wh.text.trim().slice(0, 100)}`);

@@ -808,7 +808,6 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
   // Pack remaining core/UI feature files onto 1 dense line so write/UI checklists never hide behind "+N more".
   const extraFeatureNames = coreFeatureMeta
     .slice(2)
-    .filter((ff) => !/MapClient|ProposalsSection|EffectiveCalculator|TrackerPicker|DeleteDealButton/i.test(ff.rel_path))
     .map((ff) => path.basename(ff.rel_path))
     .slice(0, 6);
   const alsoLine = extraFeatureNames.length > 0 ? [`- [also] ${extraFeatureNames.join(', ')}`] : [];
