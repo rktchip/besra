@@ -296,15 +296,19 @@ function writeHermesYaml(
   const block = `  # besra:start\n  besra:\n    command: ${JSON.stringify(entry.command)}\n    args: [${escArgs}]\n  # besra:end`;
   const existed = fs.existsSync(filePath);
   const prev = existed ? fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n') : '';
-  const si = prev.indexOf('  # besra:start');
-  const ei = prev.indexOf('  # besra:end');
+  // Indentation-tolerant markers: a comment-preserving rewrite may re-indent, and the
+  // old exact 2-space indexOf missed that, falling through to the duplicate-append path.
+  const siM = prev.match(/^[ \t]*# besra:start[ \t]*$/m);
+  const eiM = prev.match(/^[ \t]*# besra:end[ \t]*$/m);
   let next: string;
-  if (si >= 0 && ei > si) {
-    next = prev.slice(0, si) + block + prev.slice(ei + '  # besra:end'.length);
-  } else if (/^mcp_servers:\s*\{\s*\}\s*$/m.test(prev)) {
-    next = prev.replace(/^mcp_servers:\s*\{\s*\}\s*$/m, `mcp_servers:\n${block}`);
-  } else if (/^mcp_servers:\s*$/m.test(prev)) {
-    next = prev.replace(/^mcp_servers:\s*$/m, `mcp_servers:\n${block}`);
+  if (siM && eiM && siM.index !== undefined && eiM.index !== undefined && eiM.index > siM.index) {
+    next = prev.slice(0, siM.index) + block + prev.slice(eiM.index + eiM[0].length);
+  } else if (/^mcp_servers:\s*\{\s*\}$/m.test(prev)) {
+    next = prev.replace(/^mcp_servers:\s*\{\s*\}$/m, `mcp_servers:\n${block}`);
+  } else if (/^mcp_servers:/m.test(prev)) {
+    // Merge into the existing map (markers lost or re-indented): insert under the
+    // `mcp_servers:` line — never append a second key (duplicate-key drift).
+    next = prev.replace(/^mcp_servers:[ \t]*$/m, `mcp_servers:\n${block}`);
   } else if (prev.length === 0) {
     next = `mcp_servers:\n${block}\n`;
   } else {
@@ -312,7 +316,17 @@ function writeHermesYaml(
   }
   if (existed && prev === next) return { client: 'hermes', path: filePath, action: 'kept' };
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, next, 'utf8');
+  // Atomic replace: write a temp file, then rename. A killed/hung `besra init` can
+  // never tear the target (it is only ever modified by the rename); if the target is
+  // locked by a concurrent hermes write, fail loudly instead of writing through.
+  const tmp = `${filePath}.${process.pid}.besra-tmp`;
+  fs.writeFileSync(tmp, next, 'utf8');
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* best effort */ }
+    throw new Error(`cannot replace ${filePath} (locked by a concurrent writer?): ${(e as Error).message}`);
+  }
   return { client: 'hermes', path: filePath, action: existed ? 'updated' : 'created' };
 }
 
