@@ -115,6 +115,14 @@ async function main(): Promise<void> {
       const fill = Math.round((barW * pct) / 100);
       return '#'.repeat(fill) + '-'.repeat(barW - fill);
     };
+    // Clear the full bar-line width so a shorter "done" line never leaves a
+    // fragment of the previous in-place update (e.g. a trailing filename).
+    const CLEAR_W = 100;
+    const doneLine = (text: string): string => {
+      const prefix = '|  * ';
+      const pad = Math.max(0, CLEAR_W - prefix.length - text.length);
+      return `\r${prefix}${text}${' '.repeat(pad)}\n`;
+    };
     const ensureHeader = (): void => {
       if (!printedHeader) {
         process.stdout.write(`T  Building codebase knowledge\n|\n`);
@@ -126,7 +134,7 @@ async function main(): Promise<void> {
       if (ev.phase === 'scan') {
         ensureHeader();
         if (typeof ev.current === 'number') {
-          process.stdout.write(`\r|  * Scanning files - ${ev.current.toLocaleString()} found${' '.repeat(12)}\n`);
+          process.stdout.write(doneLine(`Scanning files - ${ev.current.toLocaleString()} found`));
         } else {
           process.stdout.write(`|  . Scanning files...`);
         }
@@ -142,7 +150,7 @@ async function main(): Promise<void> {
         const short = ev.label ? ` ${ev.label.slice(-26)}` : '';
         process.stdout.write(`\r|  ${icon} Parsing code  [${bar}] ${String(pct).padStart(3)}% (${ev.current}/${ev.total})${short}   `);
         if (ev.current >= ev.total) {
-          process.stdout.write(`\r|  * Parsing code - ${ev.total.toLocaleString()} files done${' '.repeat(36)}\n`);
+          process.stdout.write(doneLine(`Parsing code - ${ev.total.toLocaleString()} files done`));
           parseLineActive = false;
         }
         return;
@@ -154,7 +162,7 @@ async function main(): Promise<void> {
           process.stdout.write(`\r|  . Connecting symbol references  [${barFor(pct)}] ${String(pct).padStart(3)}% (${ev.current}/${ev.total})   `);
           if (ev.current >= ev.total && !linkClosed) {
             linkClosed = true;
-            process.stdout.write(`\r|  * Connecting symbol references - ${ev.total.toLocaleString()} edges${' '.repeat(10)}\n`);
+            process.stdout.write(doneLine(`Connecting symbol references - ${ev.total.toLocaleString()} edges`));
           }
           return;
         }
@@ -170,7 +178,7 @@ async function main(): Promise<void> {
         if (!clustered) {
           clustered = true;
           if (!linkClosed) {
-            process.stdout.write(`\r|  * Connecting symbol references - done${' '.repeat(12)}\n`);
+            process.stdout.write(doneLine('Connecting symbol references - done'));
             linkClosed = true;
           }
         }
@@ -179,7 +187,7 @@ async function main(): Promise<void> {
           process.stdout.write(`\r|  . Clustering subsystems  [${barFor(pct)}] ${String(pct).padStart(3)}% (${ev.current}/${ev.total})   `);
           if (ev.current >= ev.total && !comClosed) {
             comClosed = true;
-            process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(16)}\n`);
+            process.stdout.write(doneLine('Clustering subsystems - done'));
           }
           return;
         }
@@ -188,7 +196,7 @@ async function main(): Promise<void> {
       }
       if (ev.phase === 'done') {
         if (clustered && !comClosed) {
-          process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(20)}\n`);
+          process.stdout.write(doneLine('Clustering subsystems - done'));
           comClosed = true;
         }
         if (printedHeader) {
