@@ -1,0 +1,80 @@
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { after, describe, it } from 'node:test';
+import { runBatchSearchTool } from '../src/tools/batch-search.js';
+import { allocateDocsBucket, scoreDoc } from '../src/tools/rank-budget.js';
+
+const tmpDirs: string[] = [];
+function mkTmp(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+describe('Gate 16 — Stratified rank budget: reserved non-starved Docs bucket', () => {
+  it('ranks docs only against docs: naming-agnostic surfacing + changelog resistance', () => {
+    // Naming-agnostic: a doc WITHOUT audit/parity in the filename still surfaces.
+    const slots = allocateDocsBucket(
+      [{ relPath: 'android/ANDROID-VS-WEB.md', matchLines: ['  12: ## Scoring Parity'], omittedInBlock: 0 }],
+      ['score'],
+      3,
+      2,
+    );
+    assert.equal(slots.slots.length, 1);
+    assert.ok(slots.slots[0]!.relPath.includes('ANDROID-VS-WEB'));
+
+    // Changelog resistance: a focused heading doc outranks a changelog inside the cap.
+    const focused = scoreDoc('docs/SCORING.md', ['## Scoring Parity'], ['scoring']);
+    const changelog = scoreDoc('docs/changelog/0.3.3.md', ['0.3.3 fixed scoring'], ['scoring']);
+    assert.ok(focused > changelog, `focused (${focused}) should outrank changelog (${changelog})`);
+  });
+
+  it('keeps code first and surfaces a decisive parity doc in the reserved Docs bucket (no starvation)', async () => {
+    const repo = mkTmp('besra-g16-docs-');
+    fs.mkdirSync(path.join(repo, 'android'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    // Code with many "score" hits — would starve a low-ranked doc under a flat cap.
+    fs.writeFileSync(
+      path.join(repo, 'src', 'score.ts'),
+      Array.from({ length: 30 }, (_, i) => `export function scoreMeter${i}(n: number) { return n * ${i}; } // score`).join('\n'),
+      'utf8',
+    );
+    // A decisive parity doc with few hits (the old rank-3 starvation victim).
+    fs.writeFileSync(
+      path.join(repo, 'android', 'PARITY-AUDIT.md'),
+      ['# Parity Audit', '', 'Offline completion is queued, not offline score computation.', 'The score is shared server-side.'].join('\n'),
+      'utf8',
+    );
+
+    const res = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'text', pattern: 'score' }], maxChars: 8000 });
+    assert.equal(res.isError, false);
+    const lines = res.text.split('\n');
+    const docsIdx = lines.findIndex((l) => l.includes('### Docs'));
+    const parityIdx = lines.findIndex((l) => l.includes('PARITY-AUDIT.md'));
+    assert.ok(docsIdx > -1, 'expected a ### Docs reserved bucket');
+    assert.ok(parityIdx > docsIdx, 'PARITY-AUDIT.md should surface in the Docs bucket after code hits');
+    // The first shown file (before the Docs bucket) must be code, not a doc.
+    const firstFile = lines.find(
+      (l) => l.trim() && !l.startsWith('##') && !l.startsWith('  ') && !l.startsWith('...') && !l.startsWith('###'),
+    );
+    assert.ok(firstFile && !firstFile.endsWith('.md'), `first file should be code, got ${firstFile}`);
+  });
+
+  it('omits the Docs bucket entirely on a code-only query (zero-noise)', async () => {
+    const repo = mkTmp('besra-g16-zero-');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'widget.ts'),
+      ['export function widgetScore(n: number) { return n; }', 'export function widgetScore2(n: number) { return n; }'].join('\n'),
+      'utf8',
+    );
+    const res = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'text', pattern: 'widgetScore' }], maxChars: 8000 });
+    assert.equal(res.isError, false);
+    assert.equal(res.text.includes('### Docs'), false, 'code-only query must not emit a Docs bucket');
+  });
+});
