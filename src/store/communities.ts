@@ -50,7 +50,7 @@ function pickClusterLabel(paths: readonly string[]): string {
  * Pure-TS deterministic Label Propagation clustering over file `imports` + `calls` edges.
  * Discovers real functional subsystems and high-risk God Nodes with zero LLM or native deps.
  */
-export function recomputeCommunities(store: BesraStore): {
+export function recomputeCommunities(store: BesraStore, onProgress?: (done: number, total: number) => void): {
   clusters: number;
   files: number;
   modularityQ: number;
@@ -113,9 +113,13 @@ export function recomputeCommunities(store: BesraStore): {
     twoM += k;
   }
 
+  const totalSteps = ids.length * 8;
+  let step = 0;
   for (let iter = 0; iter < 8; iter++) {
     let changed = 0;
     for (const id of ids) {
+      step++;
+      if (onProgress && step % 200 === 0) onProgress(Math.min(step, totalSteps), totalSteps);
       const neighbors = adj.get(id)!;
       if (neighbors.size === 0) continue;
       const ku = nodeStrength.get(id)!;

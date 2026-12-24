@@ -497,7 +497,7 @@ export class BesraStore {
    * When `dirtyFileIds` is provided, scopes queries to touched edges + indexed point lookups
    * so incremental 1-file edits stay fast even on 10k-file repos.
    */
-  resolveCrossFileLinks(dirtyFileIds?: readonly number[]): void {
+  resolveCrossFileLinks(dirtyFileIds?: readonly number[], onProgress?: (done: number, total: number) => void): void {
     const updStmt = this.db.prepare('UPDATE edges SET to_file_id = ?, to_symbol_id = ? WHERE id = ?');
 
     if (dirtyFileIds && dirtyFileIds.length > 0) {
@@ -533,7 +533,10 @@ export class BesraStore {
       };
 
       this.transaction(() => {
+        let ei = 0;
         for (const e of edges) {
+          ei++;
+          if (onProgress && (ei % 500 === 0 || ei === edges.length)) onProgress(ei, edges.length);
           let toFileId: number | null = null;
           let toSymId: number | null = null;
           const rawTarget = e.kind === 'documents' ? e.to_fqn.replace(/^doc:/, '') : e.to_fqn;
@@ -606,7 +609,10 @@ export class BesraStore {
     }>;
 
     this.transaction(() => {
+      let ei = 0;
       for (const e of edges) {
+        ei++;
+        if (onProgress && (ei % 500 === 0 || ei === edges.length)) onProgress(ei, edges.length);
         if (e.kind === 'queries_entity' || e.kind === 'mutates_entity') continue;
         let toFileId: number | null = null;
         let toSymId: number | null = null;

@@ -514,10 +514,29 @@ async function ensureRepoSyncedImpl(
   }
   if (records.length > 0 || toDelete.length > 0) {
     opts?.onProgress?.({ phase: 'link', label: 'Connecting references...' });
-    store.resolveCrossFileLinks(strategy === 'cold' ? undefined : upsertedIds);
+    let lastLinkAt = 0;
+    store.resolveCrossFileLinks(strategy === 'cold' ? undefined : upsertedIds, (done, total) => {
+      const now = performance.now();
+      if (now - lastLinkAt >= 45 || done === total) {
+        lastLinkAt = now;
+        opts?.onProgress?.({ phase: 'link', current: done, total, label: 'references' });
+      }
+    });
     if (!(strategy !== 'cold' && records.length + toDelete.length <= 5 && indexedCount > 2500)) {
       opts?.onProgress?.({ phase: 'communities', label: 'Clustering subsystems...' });
-      recomputeCommunities(store);
+      let lastComAt = 0;
+      let comTotal = 0;
+      recomputeCommunities(store, (done, total) => {
+        comTotal = total;
+        const now = performance.now();
+        if (now - lastComAt >= 45 || done === total) {
+          lastComAt = now;
+          opts?.onProgress?.({ phase: 'communities', current: done, total, label: 'subsystems' });
+        }
+      });
+      if (comTotal > 0) {
+        opts?.onProgress?.({ phase: 'communities', current: comTotal, total: comTotal, label: 'subsystems' });
+      }
     }
     gitStatusCache.delete(repoRoot);
   }

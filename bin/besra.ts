@@ -109,6 +109,12 @@ async function main(): Promise<void> {
     let parseLineActive = false;
     let printedHeader = false;
     let clustered = false;
+    let linkClosed = false;
+    let comClosed = false;
+    const barFor = (pct: number): string => {
+      const fill = Math.round((barW * pct) / 100);
+      return '#'.repeat(fill) + '-'.repeat(barW - fill);
+    };
     const ensureHeader = (): void => {
       if (!printedHeader) {
         process.stdout.write(`T  Building codebase knowledge\n|\n`);
@@ -143,6 +149,15 @@ async function main(): Promise<void> {
       }
       if (ev.phase === 'link') {
         ensureHeader();
+        if (typeof ev.current === 'number' && typeof ev.total === 'number' && ev.total > 0) {
+          const pct = Math.min(100, Math.round((ev.current * 100) / ev.total));
+          process.stdout.write(`\r|  . Connecting symbol references  [${barFor(pct)}] ${String(pct).padStart(3)}% (${ev.current}/${ev.total})   `);
+          if (ev.current >= ev.total && !linkClosed) {
+            linkClosed = true;
+            process.stdout.write(`\r|  * Connecting symbol references - ${ev.total.toLocaleString()} edges${' '.repeat(10)}\n`);
+          }
+          return;
+        }
         if (parseLineActive) {
           process.stdout.write('\n');
           parseLineActive = false;
@@ -152,14 +167,31 @@ async function main(): Promise<void> {
       }
       if (ev.phase === 'communities') {
         ensureHeader();
-        clustered = true;
-        process.stdout.write(`\r|  * Connecting symbol references - done${' '.repeat(12)}\n|  . Clustering subsystems...`);
+        if (!clustered) {
+          clustered = true;
+          if (!linkClosed) {
+            process.stdout.write(`\r|  * Connecting symbol references - done${' '.repeat(12)}\n`);
+            linkClosed = true;
+          }
+        }
+        if (typeof ev.current === 'number' && typeof ev.total === 'number' && ev.total > 0) {
+          const pct = Math.min(100, Math.round((ev.current * 100) / ev.total));
+          process.stdout.write(`\r|  . Clustering subsystems  [${barFor(pct)}] ${String(pct).padStart(3)}% (${ev.current}/${ev.total})   `);
+          if (ev.current >= ev.total && !comClosed) {
+            comClosed = true;
+            process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(16)}\n`);
+          }
+          return;
+        }
+        process.stdout.write(`\r|  . Clustering subsystems...`);
         return;
       }
       if (ev.phase === 'done') {
-        if (clustered) {
-          process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(20)}\n|\n`);
-        } else if (printedHeader) {
+        if (clustered && !comClosed) {
+          process.stdout.write(`\r|  * Clustering subsystems - done${' '.repeat(20)}\n`);
+          comClosed = true;
+        }
+        if (printedHeader) {
           process.stdout.write(`|\n`);
         }
       }
