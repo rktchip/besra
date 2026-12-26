@@ -25,6 +25,7 @@ import {
   countLines,
   normalizeEntityName,
   sha1Hex,
+  type BesraTsPrePass,
   type EdgeKind,
   type ExtractedCallSite,
   type ExtractedEdge,
@@ -155,13 +156,7 @@ export interface RustKernelProbeResult {
   reason?: string;
 }
 
-export interface BesraTsPrePass {
-  isClientDirective: boolean;
-  parseError: string | null;
-  loopIoSites: ExtractedLoopIo[];
-  hygieneIssues: ExtractedHygieneIssue[];
-  hashByNameLine: ReadonlyMap<string, { bodyHash?: string; normAstHash?: string; shingles?: string[]; lshBands?: string }>;
-}
+export type { BesraTsPrePass };
 
 const require = createRequire(import.meta.url);
 const probeCache = new Map<string, { mod: NativeKernelModule | null; info: RustKernelProbeResult }>();

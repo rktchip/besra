@@ -1,7 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import ts from 'typescript';
-import type { BesraTsPrePass } from '../adapters/rust-kernel.js';
 import { inferLayer, toPosixRelPath } from '../core/paths.js';
 import {
   computeNormalizedAstHash,
@@ -9,6 +8,7 @@ import {
   countLines,
   normalizeEntityName,
   sha1Hex,
+  type BesraTsPrePass,
   type ExtractedCallSite,
   type ExtractedEdge,
   type ExtractedEntity,

@@ -372,3 +372,14 @@ export function findUnreasonedSuppressions(source: string): Array<{ line: number
   }
   return hits;
 }
+
+export interface BesraTsPrePass {
+  isClientDirective: boolean;
+  parseError: string | null;
+  loopIoSites: ExtractedLoopIo[];
+  hygieneIssues: ExtractedHygieneIssue[];
+  hashByNameLine: ReadonlyMap<
+    string,
+    { bodyHash?: string; normAstHash?: string; shingles?: string[]; lshBands?: string }
+  >;
+}
