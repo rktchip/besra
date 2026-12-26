@@ -3,7 +3,7 @@
 # Usage: curl -fsSL https://raw.githubusercontent.com/rktchip/besra/master/install.sh | bash
 # Options: --repo-url URL --install-dir DIR --ref REF --agents SPEC --client SPEC
 #          --readonly --local-llm --profile solo|strict --mode mcp|cli --hooks
-#          --repo-path DIR --force-rebuild --skip-mcp --uninstall --purge-data
+#          --repo-path DIR --force-rebuild --skip-mcp
 set -euo pipefail
 
 REPO_URL="${BESRA_REPO_URL:-https://github.com/rktchip/besra.git}"
@@ -20,8 +20,6 @@ HOOKS=0
 REPO_PATH=""
 FORCE_REBUILD=0
 SKIP_MCP=0
-UNINSTALL=0
-PURGE_DATA=0
 
 OS_NAME="$(uname -s)"
 if [[ "$OS_NAME" == "Darwin" ]]; then
@@ -50,8 +48,7 @@ Usage: install.sh [options]
   --repo-path DIR       Run besra init inside DIR after install
   --force-rebuild       Rebuild even when already at latest SHA
   --skip-mcp            Skip global MCP client wiring
-  --uninstall           Remove Besra from all global agents, npm, and app dir
-  --purge-data          With --uninstall, also delete cached DBs/undo data
+  (Use `besra uninstall [--purge-data] [--force-delete]` to uninstall)
 EOF
 }
 
@@ -72,8 +69,6 @@ while [[ $# -gt 0 ]]; do
     --repo-path) REPO_PATH="$2"; shift 2 ;;
     --force-rebuild) FORCE_REBUILD=1; shift ;;
     --skip-mcp) SKIP_MCP=1; shift ;;
-    --uninstall) UNINSTALL=1; shift ;;
-    --purge-data) PURGE_DATA=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -96,7 +91,7 @@ case "$MODE" in
   *) echo "Invalid --mode '$MODE'. Expected: mcp|cli" >&2; exit 1 ;;
 esac
 
-# Validate agent spec and handle global MCP wire/unwire/uninstall via inline Node ESM.
+# Validate agent spec and handle global MCP wire/unwire via inline Node ESM.
 manage_mcp() {
   local action="$1"
   local entry="${2:-}"
@@ -364,15 +359,6 @@ function uninstallAgent(d) {
   return 'skipped';
 }
 
-if (action === 'uninstall') {
-  const removed = [];
-  for (const d of defs) {
-    if (uninstallAgent(d) === 'removed') removed.push(d.id);
-  }
-  console.log('Agents cleaned: ' + (removed.length ? removed.join(', ') : 'none configured'));
-  process.exit(0);
-}
-
 const selected = resolveSelected();
 const serverArgs = ['--no-warnings=ExperimentalWarning', entry, 'serve'];
 if (readOnly) serverArgs.push('--readonly');
@@ -398,26 +384,6 @@ for (const d of defs) {
 console.log(`${wired} wired, ${current} current, ${removed} removed` + (lines.length ? ` (${lines.join(', ')})` : ''));
 NODE_EOF
 }
-
-if [[ "$UNINSTALL" -eq 1 ]]; then
-  if command -v node >/dev/null 2>&1; then
-    manage_mcp uninstall
-  fi
-  if command -v npm >/dev/null 2>&1; then
-    npm rm -g besra >/dev/null 2>&1 || true
-  fi
-  if [[ -d "$INSTALL_DIR" ]]; then
-    rm -rf "$INSTALL_DIR"
-  fi
-  if [[ "$PURGE_DATA" -eq 1 && -d "$DATA_DIR" ]]; then
-    rm -rf "$DATA_DIR"
-    echo "Data purged: $DATA_DIR"
-  elif [[ -d "$DATA_DIR" ]]; then
-    echo "Data preserved: $DATA_DIR (pass --purge-data to delete cached DBs/undo)"
-  fi
-  echo "Uninstalled Besra from $INSTALL_DIR."
-  exit 0
-fi
 
 # 1. Prerequisites: git + node >= 22.18 + npm
 command -v git >/dev/null 2>&1 || { echo "Missing required command: git" >&2; exit 1; }

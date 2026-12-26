@@ -42,6 +42,7 @@ function printHelp(version: string): void {
       '  besra bench <path...> | --compare <baseline> <trial> [--json]',
       '  besra undo <undoId>',
       '  besra install [flags...]',
+      '  besra uninstall [--cwd <dir>] [--purge-data] [--force-delete]',
       '  besra upgrade [--force]',
       '  besra session-start [--format antigravity|claude]',
       '  besra doctor [--cwd <dir>] [--fast-kernel]',
@@ -68,6 +69,7 @@ async function main(): Promise<void> {
     { runBesraDoctor },
     { evaluatePreToolGuard, runPostEditGuard },
     { runBesraInit, syncGlobalAgentConfigs, ALL_CLIENT_NAMES },
+    { formatUninstallReport, runBesraUninstall },
     { runBesraReport },
     { runBesraSchemaDiff },
     { resolveEffectiveFastKernel },
@@ -87,6 +89,7 @@ async function main(): Promise<void> {
     import('../src/cli/doctor.js'),
     import('../src/cli/guard.js'),
     import('../src/cli/init.js'),
+    import('../src/cli/uninstall.js'),
     import('../src/cli/report.js'),
     import('../src/cli/schema-diff.js'),
     import('../src/core/config.js'),
@@ -588,6 +591,15 @@ async function main(): Promise<void> {
         isWin ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...passArgs] : [script, ...passArgs],
         { cwd: appRoot, stdio: 'inherit' },
       );
+      return;
+    }
+
+    if (cmd === 'uninstall') {
+      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const purgeData = args.includes('--purge-data');
+      const forceDelete = args.includes('--force-delete');
+      const res = runBesraUninstall({ cwd, purgeData, forceDelete });
+      process.stdout.write(formatUninstallReport(res));
       return;
     }
 

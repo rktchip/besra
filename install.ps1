@@ -32,9 +32,7 @@ param(
   [string]$Mode = "mcp",
   [switch]$Hooks,
   [switch]$ForceRebuild,
-  [switch]$SkipMcp,
-  [switch]$Uninstall,
-  [switch]$PurgeData
+  [switch]$SkipMcp
 )
 
 $ErrorActionPreference = "Stop"
@@ -685,33 +683,6 @@ function Uninstall-AgentMcp($Def) {
   return "skipped"
 }
 
-function Invoke-CompleteUninstall {
-  Write-Host ("  " + (C 33 "Removing Besra from all global agent configs..."))
-  $removedAgents = @()
-  foreach ($d in $agentDefs) {
-    $st = Uninstall-AgentMcp $d
-    if ($st -eq "removed") { $removedAgents += $d.Id }
-  }
-  Run-Cmd "npm.cmd rm -g besra >nul 2>&1" | Out-Null
-  if (Test-Path $InstallDir) {
-    Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
-  }
-  if ($PurgeData -and (Test-Path $DataDir)) {
-    Remove-Item $DataDir -Recurse -Force -ErrorAction SilentlyContinue
-  }
-  $agentNote = if ($removedAgents.Count -gt 0) { $removedAgents -join ", " } else { "none configured" }
-  Write-Host ("  Agents cleaned: " + (C 36 $agentNote))
-  Write-Host ("  App removed:    " + (C 90 $InstallDir))
-  if ($PurgeData) {
-    Write-Host ("  Data purged:    " + (C 33 $DataDir))
-  } elseif (Test-Path $DataDir) {
-    Write-Host ("  Data preserved: " + (C 90 "$DataDir (pass -PurgeData to delete cached DBs/undo)"))
-  }
-  Write-Host ""
-  Write-Host ((C 32 $CHECK) + (C 32 " Uninstalled Besra."))
-  Write-Host ""
-}
-
 # Build target metadata table (detection + current wiring).
 $targets = @()
 foreach ($d in $agentDefs) {
@@ -722,12 +693,6 @@ foreach ($d in $agentDefs) {
     Detected  = (Test-AgentDetected $d)
     Installed = (Test-AgentInstalled $d)
   }
-}
-
-# Early -Uninstall exit.
-if ($Uninstall) {
-  Invoke-CompleteUninstall
-  exit 0
 }
 
 function Resolve-AgentSelection([string]$Spec) {
@@ -1139,25 +1104,7 @@ if ($skipWiring) {
   Show-Step 6 "MCP client wiring" "$nInstalled wired, $nCurrent current, $nRemoved removed [$($modeParts -join ', ')]" 32
 
   if ($selected.Count -eq 0) {
-    $doFull = $false
-    if ($menuMode -eq "menu") {
-      Write-Host ""
-      Write-Host ("  " + (C 33 "No agents selected. Uninstall Besra completely? [y/N] ")) -NoNewline
-      try {
-        $k = [Console]::ReadKey($true)
-        Write-Host ([string]$k.KeyChar)
-        $doFull = ($k.Key -eq "Y")
-      } catch {
-        Write-Host "n"
-        $doFull = $false
-      }
-    } else {
-      Write-Host ("  " + (C 90 "hint: pass -Uninstall to remove Besra completely (add -PurgeData to clear DBs/undo)"))
-    }
-    if ($doFull) {
-      Invoke-CompleteUninstall
-      exit 0
-    }
+    Write-Host ("  " + (C 90 "use 'besra.cmd uninstall' (add --purge-data or --force-delete) for full removal"))
   }
 }
 
@@ -1256,7 +1203,7 @@ if ($epRestricted) {
 Write-Host ""
 Write-Host ("  " + (C 36 "repo-scoped clients:") + (C 90 " copilot, roo, aider, zed, amazonq, junie, local"))
 Write-Host ("  " + (C 90 "  use: $cliName init --client <name> inside the target repository"))
-Write-Host ("  " + (C 36 "solo-dev commands:") + (C 90 "   $cliName doctor | $cliName schema diff | $cliName bench | $cliName undo <id>"))
+Write-Host ("  " + (C 36 "solo-dev commands:") + (C 90 "   $cliName doctor | $cliName schema diff | $cliName bench | $cliName uninstall"))
 Write-Host ""
 Write-Host ((C 32 $CHECK) + (C 32 " Done - zero background watchers; storeSource permanently OFF."))
 Write-Host ""

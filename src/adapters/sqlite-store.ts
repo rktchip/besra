@@ -93,6 +93,7 @@ export class BesraStore {
     if (!symColNames.has('const_value')) {
       this.db.exec('ALTER TABLE symbols ADD COLUMN const_value TEXT;');
     }
+    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('repo_root', ?)").run(this.repoRoot);
     this.backfillIntentFtsIfEmpty();
   }
 

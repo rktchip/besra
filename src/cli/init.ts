@@ -434,6 +434,36 @@ function resolveHermesConfigPath(homeDir: string, env: NodeJS.ProcessEnv = proce
   return path.join(homeDir, '.hermes', 'config.yaml');
 }
 
+function recordInitializedRepo(repoRoot: string, env: NodeJS.ProcessEnv = process.env): void {
+  try {
+    const dataDir = getBesraDataDir(env);
+    fs.mkdirSync(dataDir, { recursive: true });
+    const cfgPath = path.join(dataDir, 'config.json');
+    let obj: Record<string, unknown> = {};
+    if (fs.existsSync(cfgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        obj = {};
+      }
+    }
+    const prev = Array.isArray(obj.repos)
+      ? obj.repos.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : [];
+    const norm = normalizeRepoRoot(repoRoot);
+    const set = new Set(prev.map((r) => normalizeRepoRoot(r)));
+    if (set.has(norm)) return;
+    set.add(norm);
+    obj.repos = [...set].sort();
+    fs.writeFileSync(cfgPath, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+  } catch {
+    // non-fatal best effort
+  }
+}
+
 export function syncGlobalAgentConfigs(
   entryScript: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -651,9 +681,12 @@ export async function runBesraInit(
     const quotedEntry = `"${entryScript.replaceAll('\\', '/')}"`;
     const existed = fs.existsSync(hookPath);
     const script = `#!/bin/sh\nnode --no-warnings=ExperimentalWarning ${quotedEntry} diff-verify --strict\n`;
-    fs.writeFileSync(hookPath, script, { encoding: 'utf8', mode: 0o755 });
+    fs.writeFileSync(path.join(repoRoot, '.git', 'hooks', 'pre-commit'), script, { encoding: 'utf8', mode: 0o755 });
     files.push({ client: 'antigravity', path: hookPath, action: existed ? 'updated' : 'created' });
   }
+
+  // Record this repo in <dataDir>/config.json so `besra uninstall` can clean all initialized repos.
+  recordInitializedRepo(repoRoot, env);
 
   const agentsEntry = files.find((f) => path.basename(f.path) === 'AGENTS.md' || path.basename(f.path) === 'CLAUDE.md');
   const agentsAction: InitResult['agentsAction'] = !agentsEntry

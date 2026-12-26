@@ -446,7 +446,6 @@ describe('Gate 5C — Cross-OS Paths, Rust Kernel Fallback, Multi-Host Init & In
       '--client',
       '--local-llm',
       '--force-rebuild',
-      '--uninstall',
       'doctor',
       '--no-warnings=ExperimentalWarning',
     ]) {
@@ -494,8 +493,6 @@ describe('Gate 5C — Cross-OS Paths, Rust Kernel Fallback, Multi-Host Init & In
       '$Profile',
       '$RepoPath',
       '$ForceRebuild',
-      '$Uninstall',
-      '$PurgeData',
       'antigravity',
       'claude',
       'cursor',

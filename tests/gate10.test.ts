@@ -8,6 +8,7 @@ import { closeAllStores, openRepoStore } from '../src/adapters/sqlite-store.js';
 import { hasValidTreeStamp, runArchCheck } from '../src/checks/engine.js';
 import { evaluatePreToolGuard } from '../src/cli/guard.js';
 import { runBesraInit, syncGlobalAgentConfigs } from '../src/cli/init.js';
+import { runBesraUninstall } from '../src/cli/uninstall.js';
 import { runBesraReport } from '../src/cli/report.js';
 import { runBesraSchemaDiff } from '../src/cli/schema-diff.js';
 import { buildTurnZeroSnapshot, runSessionStartFromPayload } from '../src/cli/session-start.js';
@@ -598,5 +599,111 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
       { format: 'claude', env },
     );
     assert.equal(ssOut2, '{}\n');
+  });
+
+  it('besra uninstall cleans global apps and all tracked repos while respecting --purge-data and --force-delete', async () => {
+    const repo1 = makeTempDir('besra-g10-un1-');
+    const repo2 = makeTempDir('besra-g10-un2-');
+    const home = makeTempDir('besra-g10-un-home-');
+    const dataDir = makeTempDir('besra-g10-un-data-');
+    const appDir = path.join(dataDir, 'app');
+    const hermesDir = path.join(home, '.hermes');
+    const env = { ...process.env, BESRA_HOME_OVERRIDE: home, BESRA_DATA_DIR: dataDir, HERMES_HOME: hermesDir };
+
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, 'marker.txt'), 'app', 'utf8');
+    fs.mkdirSync(path.join(dataDir, 'undo'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'undo', 'u1.patch'), 'patch', 'utf8');
+    fs.mkdirSync(path.join(dataDir, 'kernel'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'kernel', 'k.txt'), 'kernel', 'utf8');
+
+    fs.writeFileSync(path.join(repo1, 'a.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo1, 'AGENTS.md'), '# Repo1 Custom Rules\nKeep me.\n', 'utf8');
+    fs.mkdirSync(path.join(repo1, '.git', 'hooks'), { recursive: true });
+    fs.writeFileSync(path.join(repo2, 'b.ts'), 'export const b = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(repo2, 'CLAUDE.md'), '# Repo2 Custom Rules\nKeep me too.\n', 'utf8');
+    fs.mkdirSync(path.join(repo2, '.git', 'hooks'), { recursive: true });
+    fs.writeFileSync(path.join(repo2, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\necho custom-hook\n', 'utf8');
+
+    // Seed global non-besra entries to verify they stay intact.
+    fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.gemini', 'config', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { other: { command: 'x' }, besra: { command: 'node', args: ['old'] } } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(home, '.gemini', 'config', 'hooks.json'),
+      JSON.stringify({ 'keep-hook': { SessionStart: [] }, 'besra-session-start': { SessionStart: [] } }),
+      'utf8',
+    );
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.codex', 'config.toml'), '[other]\nk = "v"\n', 'utf8');
+    fs.mkdirSync(hermesDir, { recursive: true });
+    fs.writeFileSync(path.join(hermesDir, 'config.yaml'), 'mcp_servers:\n  other:\n    command: "echo"\n', 'utf8');
+
+    await runBesraInit(repo1, { client: 'antigravity', hooks: true, gitHook: true, env });
+    await runBesraInit(repo1, { client: 'cursor', skipIndex: true, env });
+    await runBesraInit(repo1, { client: 'gemini-cli', skipIndex: true, env });
+    await runBesraInit(repo1, { client: 'codex', skipIndex: true, env });
+    await runBesraInit(repo1, { client: 'hermes', skipIndex: true, env });
+    await runBesraInit(repo2, { client: 'claude', env });
+
+    // Verify repo_root was stamped into the SQLite DB.
+    const store1 = openRepoStore(repo1, { env });
+    assert.ok(store1.getMeta('repo_root'));
+    closeAllStores();
+
+    // 1. Default uninstall: cleans global apps + BOTH repos, leaves DBs + app dir intact.
+    const res1 = runBesraUninstall({ cwd: repo1, env, skipNpmRm: true });
+    assert.equal(res1.dataPurged, false);
+    assert.equal(res1.appDeleted, false);
+    assert.equal(fs.existsSync(path.join(home, '.gemini', 'config', 'plugins', 'besra')), false);
+    assert.equal('besra' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers, false);
+    assert.ok('other' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers);
+    assert.equal('besra-session-start' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'hooks.json'), 'utf8')), false);
+    assert.ok('keep-hook' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'hooks.json'), 'utf8')));
+    assert.doesNotMatch(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), /besra/);
+    assert.match(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), /\[other\]/);
+    assert.doesNotMatch(fs.readFileSync(path.join(hermesDir, 'config.yaml'), 'utf8'), /besra/);
+    assert.match(fs.readFileSync(path.join(hermesDir, 'config.yaml'), 'utf8'), /other:/);
+
+    // Repo 1 cleaned (user text kept, Besra-only files deleted, Besra pre-commit deleted).
+    const r1Agents = fs.readFileSync(path.join(repo1, 'AGENTS.md'), 'utf8');
+    assert.ok(r1Agents.includes('# Repo1 Custom Rules'));
+    assert.equal(r1Agents.includes('besra:start'), false);
+    assert.equal(fs.existsSync(path.join(repo1, 'GEMINI.md')), false);
+    assert.equal(fs.existsSync(path.join(repo1, '.cursor', 'rules', 'besra.mdc')), false);
+    assert.equal(fs.existsSync(path.join(repo1, '.cursor', 'mcp.json')), false);
+    assert.equal(fs.existsSync(path.join(repo1, '.cursor', 'hooks.json')), false);
+    assert.equal(fs.existsSync(path.join(repo1, '.claude', 'settings.local.json')), false);
+    assert.equal(fs.existsSync(path.join(repo1, '.git', 'hooks', 'pre-commit')), false);
+
+    // Repo 2 cleaned automatically via recorded repos / meta.repo_root (non-Besra pre-commit preserved).
+    const r2Claude = fs.readFileSync(path.join(repo2, 'CLAUDE.md'), 'utf8');
+    assert.ok(r2Claude.includes('# Repo2 Custom Rules'));
+    assert.equal(r2Claude.includes('besra:start'), false);
+    assert.equal(fs.existsSync(path.join(repo2, '.mcp.json')), false);
+    assert.equal(fs.existsSync(path.join(repo2, '.git', 'hooks', 'pre-commit')), true);
+
+    // Databases and app dir are preserved by default.
+    assert.equal(fs.existsSync(path.join(dataDir, 'repos')), true);
+    assert.equal(fs.existsSync(appDir), true);
+
+    // 2. --purge-data deletes repos/undo/kernel/config.json but leaves app dir intact.
+    const res2 = runBesraUninstall({ cwd: repo1, purgeData: true, env, skipNpmRm: true });
+    assert.equal(res2.dataPurged, true);
+    assert.equal(res2.appDeleted, false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'repos')), false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'undo')), false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'kernel')), false);
+    assert.equal(fs.existsSync(path.join(dataDir, 'config.json')), false);
+    assert.equal(fs.existsSync(appDir), true);
+
+    // 3. --force-delete removes app dir itself (and empty dataDir).
+    const res3 = runBesraUninstall({ cwd: repo1, purgeData: true, forceDelete: true, env, skipNpmRm: true });
+    assert.equal(res3.appDeleted, true);
+    assert.equal(fs.existsSync(appDir), false);
+    assert.equal(fs.existsSync(dataDir), false);
   });
 });
