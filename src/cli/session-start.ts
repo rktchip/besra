@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { getRepoDbPath, normalizeRepoRoot } from '../core/paths.js';
+import { isBesraMcpDisabledForClient } from './client-state.js';
 import { extractRuntimeManifest, formatSessionManifestLine } from '../extractors/manifest-extractor.js';
 
 export interface SessionStartPayload {
@@ -326,11 +327,12 @@ export async function runSessionStartFromPayload(
   const env = opts?.env ?? process.env;
   const workspaceRoot = resolvePayloadWorkspace(payload, env);
   if (!workspaceRoot) return '{}\n';
-  const snapshot = await buildTurnZeroSnapshot(workspaceRoot, { env });
-  if (!snapshot) return '{}\n';
   const inferredFormat: SessionStartFormat =
     opts?.format ??
     (typeof payload.hook_event_name === 'string' && !payload.workspacePaths ? 'claude' : 'antigravity');
+  if (isBesraMcpDisabledForClient(inferredFormat, workspaceRoot, env)) return '{}\n';
+  const snapshot = await buildTurnZeroSnapshot(workspaceRoot, { env });
+  if (!snapshot) return '{}\n';
   return formatSessionStartEnvelope(snapshot, inferredFormat);
 }
 

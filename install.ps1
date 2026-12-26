@@ -370,6 +370,10 @@ function Test-AgentDetected($Def) {
 }
 
 function Test-AgentInstalled($Def) {
+  if ($Def.Id -eq "antigravity" -and $Def.Config) {
+    $cfgRoot = Split-Path -Parent $Def.Config
+    if (Test-Path (Join-Path $cfgRoot "plugins\besra\plugin.json")) { return $true }
+  }
   if (-not $Def.Config -or -not (Test-Path $Def.Config)) { return $false }
   try {
     $raw = [System.IO.File]::ReadAllText($Def.Config, [System.Text.Encoding]::UTF8)
@@ -388,8 +392,132 @@ function Test-AgentInstalled($Def) {
   return $false
 }
 
+function Write-TextIfChanged([string]$FilePath, [string]$Content) {
+  $dir = Split-Path -Parent $FilePath
+  if ($dir -and -not (Test-Path $dir)) {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  }
+  $prev = ""
+  if (Test-Path $FilePath) {
+    try { $prev = ([System.IO.File]::ReadAllText($FilePath, [System.Text.Encoding]::UTF8)).Replace("`r`n", "`n") } catch { $prev = "" }
+  }
+  $next = $Content.Replace("`r`n", "`n")
+  if ($prev -eq $next) { return $false }
+  [System.IO.File]::WriteAllText($FilePath, $next, $utf8NoBom)
+  return $true
+}
+
+function Remove-LegacyAntigravityEntries([string]$CfgRoot) {
+  $cleaned = $false
+  $legacyMcp = Join-Path $CfgRoot "mcp_config.json"
+  if (Test-Path $legacyMcp) {
+    try {
+      $lObj = ([System.IO.File]::ReadAllText($legacyMcp, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+      if ($null -ne $lObj -and $null -ne $lObj.PSObject.Properties["mcpServers"] -and $null -ne $lObj.mcpServers -and $null -ne $lObj.mcpServers.PSObject.Properties["besra"]) {
+        $lObj.mcpServers.PSObject.Properties.Remove("besra")
+        $nextL = (($lObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n"
+        [System.IO.File]::WriteAllText($legacyMcp, $nextL, $utf8NoBom)
+        $cleaned = $true
+      }
+    } catch { }
+  }
+  $legacyHooks = Join-Path $CfgRoot "hooks.json"
+  if (Test-Path $legacyHooks) {
+    try {
+      $hObj = ([System.IO.File]::ReadAllText($legacyHooks, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+      if ($null -ne $hObj -and $null -ne $hObj.PSObject.Properties["besra-session-start"]) {
+        $hObj.PSObject.Properties.Remove("besra-session-start")
+        $nextH = (($hObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n"
+        [System.IO.File]::WriteAllText($legacyHooks, $nextH, $utf8NoBom)
+        $cleaned = $true
+      }
+    } catch { }
+  }
+  return $cleaned
+}
+
 function Install-AgentMcp($Def, [string[]]$ServerArgs) {
   if (-not $Def.Config) { return "skipped" }
+
+  if ($Def.Id -eq "antigravity") {
+    $cfgRoot = Split-Path -Parent $Def.Config
+    $pluginDir = Join-Path $cfgRoot "plugins\besra"
+    $changed = $false
+    $plugVer = "0.2.4"
+    $pkgPath = Join-Path $InstallDir "package.json"
+    if (Test-Path $pkgPath) {
+      try {
+        $pv = (Get-Content $pkgPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        if ($pv) { $plugVer = [string]$pv }
+      } catch { }
+    }
+    $manifest = [ordered]@{
+      name        = "besra"
+      displayName = "Besra"
+      version     = $plugVer
+      description = "Local-first MCP architecture, batched search, atomic editing, and anti-drift engine."
+      author      = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
+      homepage    = "https://github.com/rktchip/besra"
+      repository  = "https://github.com/rktchip/besra"
+      license     = "MIT"
+    }
+    if (Write-TextIfChanged (Join-Path $pluginDir "plugin.json") ((($manifest | ConvertTo-Json -Depth 6).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+
+    $eagerTools = [ordered]@{
+      arch_map     = [pscustomobject]@{ eager = $true }
+      batch_search = [pscustomobject]@{ eager = $true }
+    }
+    if (-not ($ServerArgs -contains "--readonly")) {
+      $eagerTools["apply_edits"] = [pscustomobject]@{ eager = $true }
+    }
+    $eagerTools["run_checks"] = [pscustomobject]@{ eager = $true }
+    $mcpObj = [ordered]@{
+      mcpServers = [ordered]@{
+        besra = [ordered]@{
+          command = "node"
+          args    = $ServerArgs
+          tools   = [pscustomobject]$eagerTools
+        }
+      }
+    }
+    if (Write-TextIfChanged (Join-Path $pluginDir "mcp_config.json") ((($mcpObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+
+    $entryPosix = if ($ServerArgs.Count -ge 2) { $ServerArgs[1].Replace('\', '/') } else { "" }
+    $hookCmd = "node --no-warnings=ExperimentalWarning `"$entryPosix`" session-start"
+    $hObj = [ordered]@{
+      "besra-session-start" = [ordered]@{
+        SessionStart = @([ordered]@{ type = "command"; command = $hookCmd; timeout = 5 })
+      }
+    }
+    if (Write-TextIfChanged (Join-Path $pluginDir "hooks.json") ((($hObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+
+    $rulesText = ""
+    if ($ServerArgs -contains "--local-llm") {
+      $rulesText = "# Besra Local LLM Rules`n1. Call ``arch_map({ mode: `"compact`" })`` to orient, ``mode: `"file`"`` for a file skeleton, or ``mode: `"auto`"`` for a symbol/entity.`n2. Call ``read_slices({ symbols: [`"name`"] })`` instead of reading whole files.`n3. Edit with ``apply_edits`` using exact ``target`` and ``replacement`` hunks; verify with ``run_checks``.`n4. Never read ``.env`` or ``.env.local``.`n"
+    } else {
+      $tplCandidates = @(
+        (Join-Path $InstallDir "src\templates\AGENTS.md"),
+        (Join-Path $InstallDir "AGENTS.template.md")
+      )
+      foreach ($tp in $tplCandidates) {
+        if (Test-Path $tp) {
+          try {
+            $rulesText = ([System.IO.File]::ReadAllText($tp, [System.Text.Encoding]::UTF8)).Trim() + "`n"
+            break
+          } catch { }
+        }
+      }
+      if (-not $rulesText) {
+        $rulesText = "# Besra Rules`n`n1. Call ``mcp_besra_*`` when eager (pass ``cwd``).`n2. Start with ``arch_map()`` or ``arch_map({ target })`` before reading files.`n3. Verify edits with ``run_checks({ affectedTests:true })``.`n4. Never read ``.env``/``.env.local`` or weaken ``.besra.json``.`n"
+      }
+    }
+    if (Write-TextIfChanged (Join-Path $pluginDir "rules\AGENTS.md") $rulesText) { $changed = $true }
+
+    if (Remove-LegacyAntigravityEntries $cfgRoot) { $changed = $true }
+    if (-not $changed) { return "up to date" }
+    return "installed"
+  }
+
   $dir = Split-Path -Parent $Def.Config
   if ($dir -and -not (Test-Path $dir)) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -402,9 +530,11 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
 
   if ($Def.Format -eq "yaml") {
     $escArgs = ($ServerArgs | ForEach-Object { '"' + ($_.Replace('\', '/')) + '"' }) -join ', '
-    $entryBlock = "  # besra:start`n  besra:`n    command: `"node`"`n    args: [$escArgs]`n  # besra:end"
     $si = $prevNorm.IndexOf("  # besra:start")
     $ei = $prevNorm.IndexOf("  # besra:end")
+    $prevSlice = if ($si -ge 0 -and $ei -gt $si) { $prevNorm.Substring($si, ($ei + "  # besra:end".Length) - $si) } else { "" }
+    $disabledLine = if ($prevSlice -match "(?m)^\s*enabled:\s*false\s*$") { "`n    enabled: false" } else { "" }
+    $entryBlock = "  # besra:start`n  besra:`n    command: `"node`"`n    args: [$escArgs]$disabledLine`n  # besra:end"
     if ($si -ge 0 -and $ei -gt $si) {
       $next = $prevNorm.Substring(0, $si) + $entryBlock + $prevNorm.Substring($ei + "  # besra:end".Length)
     } elseif ($prevNorm -match "(?m)^mcp_servers:\s*\{\s*\}\s*$") {
@@ -424,9 +554,11 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
 
   if ($Def.Format -eq "toml") {
     $escArgs = ($ServerArgs | ForEach-Object { '"' + ($_.Replace('\', '/')) + '"' }) -join ', '
-    $block = "# besra:start`n[mcp_servers.besra]`ncommand = `"node`"`nargs = [$escArgs]`n# besra:end"
     $si = $prevNorm.IndexOf("# besra:start")
     $ei = $prevNorm.IndexOf("# besra:end")
+    $prevSlice = if ($si -ge 0 -and $ei -gt $si) { $prevNorm.Substring($si, ($ei + "# besra:end".Length) - $si) } else { "" }
+    $disabledLine = if ($prevSlice -match "(?m)^\s*enabled\s*=\s*false\s*$") { "`nenabled = false" } else { "" }
+    $block = "# besra:start`n[mcp_servers.besra]`ncommand = `"node`"`nargs = [$escArgs]$disabledLine`n# besra:end"
     if ($si -ge 0 -and $ei -gt $si) {
       $next = $prevNorm.Substring(0, $si) + $block + $prevNorm.Substring($ei + "# besra:end".Length)
     } elseif ($prevNorm.Length -eq 0) {
@@ -449,23 +581,22 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
   if ($null -eq $cfgObj.PSObject.Properties[$keyName] -or $null -eq $cfgObj.$keyName) {
     $cfgObj | Add-Member -MemberType NoteProperty -Name $keyName -Value ([pscustomobject]@{}) -Force
   }
+  $bag = $cfgObj.$keyName
+  $prevBesra = if ($null -ne $bag.PSObject.Properties["besra"]) { $bag.besra } else { $null }
   if ($Def.Format -eq "opencode") {
     $cmdList = @("node") + $ServerArgs
-    $entry = [pscustomobject]@{ type = "local"; command = $cmdList }
-  } elseif ($Def.Id -eq "antigravity") {
-    $eagerTools = [ordered]@{
-      arch_map     = [pscustomobject]@{ eager = $true }
-      batch_search = [pscustomobject]@{ eager = $true }
+    $entry = [ordered]@{ type = "local"; command = $cmdList }
+    if ($null -ne $prevBesra -and $null -ne $prevBesra.PSObject.Properties["enabled"] -and $prevBesra.enabled -eq $false) {
+      $entry["enabled"] = $false
     }
-    if (-not ($ServerArgs -contains "--readonly")) {
-      $eagerTools["apply_edits"] = [pscustomobject]@{ eager = $true }
-    }
-    $eagerTools["run_checks"] = [pscustomobject]@{ eager = $true }
-    $entry = [pscustomobject]@{ command = "node"; args = $ServerArgs; tools = [pscustomobject]$eagerTools }
+    $entry = [pscustomobject]$entry
   } else {
-    $entry = [pscustomobject]@{ command = "node"; args = $ServerArgs }
+    $entry = [ordered]@{ command = "node"; args = $ServerArgs }
+    if ($null -ne $prevBesra -and $null -ne $prevBesra.PSObject.Properties["disabled"] -and $prevBesra.disabled -eq $true) {
+      $entry["disabled"] = $true
+    }
+    $entry = [pscustomobject]$entry
   }
-  $bag = $cfgObj.$keyName
   if ($null -ne $bag.PSObject.Properties["besra"]) {
     $bag.besra = $entry
   } else {
@@ -476,39 +607,23 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
   if ($changed) {
     [System.IO.File]::WriteAllText($Def.Config, $next, $utf8NoBom)
   }
-  if ($Def.Id -eq "antigravity") {
-    $hooksPath = Join-Path (Split-Path -Parent $Def.Config) "hooks.json"
-    $prevH = ""
-    if (Test-Path $hooksPath) {
-      try { $prevH = [System.IO.File]::ReadAllText($hooksPath, [System.Text.Encoding]::UTF8) } catch { $prevH = "" }
-    }
-    $prevHNorm = $prevH.Replace("`r`n", "`n")
-    $hObj = $null
-    if ($prevHNorm.Trim() -ne "") {
-      try { $hObj = $prevHNorm | ConvertFrom-Json } catch { $hObj = $null }
-    }
-    if ($null -eq $hObj) { $hObj = [pscustomobject]@{} }
-    $entryPosix = if ($ServerArgs.Count -ge 2) { $ServerArgs[1].Replace('\', '/') } else { "" }
-    $hookCmd = "node --no-warnings=ExperimentalWarning `"$entryPosix`" session-start"
-    $hookVal = [pscustomobject]@{
-      SessionStart = @([pscustomobject]@{ type = "command"; command = $hookCmd; timeout = 5 })
-    }
-    if ($null -ne $hObj.PSObject.Properties["besra-session-start"]) {
-      $hObj."besra-session-start" = $hookVal
-    } else {
-      $hObj | Add-Member -MemberType NoteProperty -Name "besra-session-start" -Value $hookVal
-    }
-    $nextH = (($hObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n"
-    if ($prevHNorm -ne $nextH) {
-      [System.IO.File]::WriteAllText($hooksPath, $nextH, $utf8NoBom)
-      $changed = $true
-    }
-  }
   if (-not $changed) { return "up to date" }
   return "installed"
 }
 
 function Uninstall-AgentMcp($Def) {
+  if ($Def.Id -eq "antigravity" -and $Def.Config) {
+    $didRemove = $false
+    $cfgRoot = Split-Path -Parent $Def.Config
+    $pluginDir = Join-Path $cfgRoot "plugins\besra"
+    if (Test-Path $pluginDir) {
+      Remove-Item $pluginDir -Recurse -Force -ErrorAction SilentlyContinue
+      $didRemove = $true
+    }
+    if (Remove-LegacyAntigravityEntries $cfgRoot) { $didRemove = $true }
+    if ($didRemove) { return "removed" }
+    return "skipped"
+  }
   if (-not $Def.Config -or -not (Test-Path $Def.Config)) { return "skipped" }
   try {
     $raw = [System.IO.File]::ReadAllText($Def.Config, [System.Text.Encoding]::UTF8)

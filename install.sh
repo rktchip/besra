@@ -161,14 +161,107 @@ function resolveSelected() {
   return out;
 }
 
+function writeIfChanged(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const prev = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null;
+  if (prev === content) return false;
+  fs.writeFileSync(filePath, content, 'utf8');
+  return true;
+}
+
+function removeLegacyAntigravityEntries(cfgRoot) {
+  let cleaned = false;
+  const legacyMcp = path.join(cfgRoot, 'mcp_config.json');
+  if (fs.existsSync(legacyMcp)) {
+    try {
+      const obj = JSON.parse(fs.readFileSync(legacyMcp, 'utf8'));
+      if (obj && obj.mcpServers && typeof obj.mcpServers === 'object' && Object.prototype.hasOwnProperty.call(obj.mcpServers, 'besra')) {
+        delete obj.mcpServers.besra;
+        fs.writeFileSync(legacyMcp, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+        cleaned = true;
+      }
+    } catch { /* ignore malformed config */ }
+  }
+  const legacyHooks = path.join(cfgRoot, 'hooks.json');
+  if (fs.existsSync(legacyHooks)) {
+    try {
+      const hObj = JSON.parse(fs.readFileSync(legacyHooks, 'utf8'));
+      if (hObj && typeof hObj === 'object' && Object.prototype.hasOwnProperty.call(hObj, 'besra-session-start')) {
+        delete hObj['besra-session-start'];
+        fs.writeFileSync(legacyHooks, JSON.stringify(hObj, null, 2) + '\n', 'utf8');
+        cleaned = true;
+      }
+    } catch { /* ignore malformed hooks.json */ }
+  }
+  return cleaned;
+}
+
 function installAgent(d, serverArgs) {
+  if (d.id === 'antigravity') {
+    const cfgRoot = path.dirname(d.cfg);
+    const pluginDir = path.join(cfgRoot, 'plugins', 'besra');
+    const installDir = path.resolve(path.dirname(entry), '..', '..');
+    let plugVer = '0.2.4';
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(installDir, 'package.json'), 'utf8'));
+      if (pkg && pkg.version) plugVer = String(pkg.version);
+    } catch { /* fallback */ }
+    let changed = false;
+    const manifest = {
+      name: 'besra',
+      displayName: 'Besra',
+      version: plugVer,
+      description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+      author: { name: 'rktchip', url: 'https://github.com/rktchip' },
+      homepage: 'https://github.com/rktchip/besra',
+      repository: 'https://github.com/rktchip/besra',
+      license: 'MIT',
+    };
+    if (writeIfChanged(path.join(pluginDir, 'plugin.json'), JSON.stringify(manifest, null, 2) + '\n')) changed = true;
+
+    const eagerTools = {
+      arch_map: { eager: true },
+      batch_search: { eager: true },
+      ...(readOnly ? {} : { apply_edits: { eager: true } }),
+      run_checks: { eager: true },
+    };
+    const mcpObj = { mcpServers: { besra: { command: 'node', args: serverArgs, tools: eagerTools } } };
+    if (writeIfChanged(path.join(pluginDir, 'mcp_config.json'), JSON.stringify(mcpObj, null, 2) + '\n')) changed = true;
+
+    const hooksObj = {
+      'besra-session-start': {
+        SessionStart: [{ type: 'command', command: `node --no-warnings=ExperimentalWarning "${entry}" session-start`, timeout: 5 }],
+      },
+    };
+    if (writeIfChanged(path.join(pluginDir, 'hooks.json'), JSON.stringify(hooksObj, null, 2) + '\n')) changed = true;
+
+    let rulesText = '';
+    if (localLlm) {
+      rulesText = '# Besra Local LLM Rules\n1. Call `arch_map({ mode: "compact" })` to orient, `mode: "file"` for a file skeleton, or `mode: "auto"` for a symbol/entity.\n2. Call `read_slices({ symbols: ["name"] })` instead of reading whole files.\n3. Edit with `apply_edits` using exact `target` and `replacement` hunks; verify with `run_checks`.\n4. Never read `.env` or `.env.local`.\n';
+    } else {
+      for (const tp of [path.join(installDir, 'src', 'templates', 'AGENTS.md'), path.join(installDir, 'AGENTS.template.md')]) {
+        if (fs.existsSync(tp)) {
+          try { rulesText = fs.readFileSync(tp, 'utf8').trim() + '\n'; break; } catch { /* ignore */ }
+        }
+      }
+      if (!rulesText) {
+        rulesText = '# Besra Rules\n\n1. Call `mcp_besra_*` when eager (pass `cwd`).\n2. Start with `arch_map()` or `arch_map({ target })` before reading files.\n3. Verify edits with `run_checks({ affectedTests:true })`.\n4. Never read `.env`/`.env.local` or weaken `.besra.json`.\n';
+      }
+    }
+    if (writeIfChanged(path.join(pluginDir, 'rules', 'AGENTS.md'), rulesText)) changed = true;
+    if (removeLegacyAntigravityEntries(cfgRoot)) changed = true;
+    return changed ? 'installed' : 'up to date';
+  }
+
   fs.mkdirSync(path.dirname(d.cfg), { recursive: true });
   const prev = fs.existsSync(d.cfg) ? fs.readFileSync(d.cfg, 'utf8') : '';
   if (d.format === 'yaml') {
     const escArgs = serverArgs.map((s) => JSON.stringify(s.replaceAll('\\', '/'))).join(', ');
-    const block = `  # besra:start\n  besra:\n    command: "node"\n    args: [${escArgs}]\n  # besra:end`;
     const si = prev.indexOf('  # besra:start');
     const ei = prev.indexOf('  # besra:end');
+    const prevSlice = si >= 0 && ei > si ? prev.slice(si, ei + '  # besra:end'.length) : '';
+    const keepDisabled = /^\s*enabled:\s*false\s*$/m.test(prevSlice);
+    const block = `  # besra:start\n  besra:\n    command: "node"\n    args: [${escArgs}]${keepDisabled ? '\n    enabled: false' : ''}\n  # besra:end`;
     let next;
     if (si >= 0 && ei > si) {
       next = prev.slice(0, si) + block + prev.slice(ei + '  # besra:end'.length);
@@ -186,15 +279,18 @@ function installAgent(d, serverArgs) {
     return 'installed';
   }
   if (d.format === 'toml') {
+    const si = prev.indexOf('# besra:start');
+    const ei = prev.indexOf('# besra:end');
+    const prevSlice = si >= 0 && ei > si ? prev.slice(si, ei + '# besra:end'.length) : '';
+    const keepDisabled = /^\s*enabled\s*=\s*false\s*$/m.test(prevSlice);
     const block = [
       '# besra:start',
       '[mcp_servers.besra]',
       'command = "node"',
       `args = [${serverArgs.map((s) => JSON.stringify(s)).join(', ')}]`,
+      ...(keepDisabled ? ['enabled = false'] : []),
       '# besra:end',
     ].join('\n');
-    const si = prev.indexOf('# besra:start');
-    const ei = prev.indexOf('# besra:end');
     const next = si >= 0 && ei > si
       ? prev.slice(0, si) + block + prev.slice(ei + '# besra:end'.length)
       : prev.length === 0 ? block + '\n' : prev + (prev.endsWith('\n') ? '\n' : '\n\n') + block + '\n';
@@ -208,42 +304,29 @@ function installAgent(d, serverArgs) {
   }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) obj = {};
   const bag = obj[d.key] && typeof obj[d.key] === 'object' && !Array.isArray(obj[d.key]) ? { ...obj[d.key] } : {};
-  const eagerTools = {
-    arch_map: { eager: true },
-    batch_search: { eager: true },
-    ...(readOnly ? {} : { apply_edits: { eager: true } }),
-    run_checks: { eager: true },
-  };
+  const prevBesra = bag.besra && typeof bag.besra === 'object' && !Array.isArray(bag.besra) ? bag.besra : null;
   bag.besra = d.format === 'opencode'
-    ? { type: 'local', command: ['node', ...serverArgs] }
-    : d.id === 'antigravity'
-      ? { command: 'node', args: serverArgs, tools: eagerTools }
-      : { command: 'node', args: serverArgs };
+    ? { type: 'local', command: ['node', ...serverArgs], ...(prevBesra && prevBesra.enabled === false ? { enabled: false } : {}) }
+    : { command: 'node', args: serverArgs, ...(prevBesra && prevBesra.disabled === true ? { disabled: true } : {}) };
   obj[d.key] = bag;
   const next = JSON.stringify(obj, null, 2) + '\n';
-  let changed = prev !== next;
-  if (changed) fs.writeFileSync(d.cfg, next, 'utf8');
-  if (d.id === 'antigravity') {
-    const hooksPath = path.join(path.dirname(d.cfg), 'hooks.json');
-    const prevH = fs.existsSync(hooksPath) ? fs.readFileSync(hooksPath, 'utf8') : '';
-    let hObj = {};
-    if (prevH.trim()) {
-      try { hObj = JSON.parse(prevH); } catch { hObj = {}; }
-    }
-    if (!hObj || typeof hObj !== 'object' || Array.isArray(hObj)) hObj = {};
-    hObj['besra-session-start'] = {
-      SessionStart: [{ type: 'command', command: `node --no-warnings=ExperimentalWarning "${entry}" session-start`, timeout: 5 }],
-    };
-    const nextH = JSON.stringify(hObj, null, 2) + '\n';
-    if (prevH !== nextH) {
-      fs.writeFileSync(hooksPath, nextH, 'utf8');
-      changed = true;
-    }
-  }
-  return changed ? 'installed' : 'up to date';
+  if (prev === next) return 'up to date';
+  fs.writeFileSync(d.cfg, next, 'utf8');
+  return 'installed';
 }
 
 function uninstallAgent(d) {
+  if (d.id === 'antigravity') {
+    const cfgRoot = path.dirname(d.cfg);
+    let didRemove = false;
+    const pluginDir = path.join(cfgRoot, 'plugins', 'besra');
+    if (fs.existsSync(pluginDir)) {
+      fs.rmSync(pluginDir, { recursive: true, force: true });
+      didRemove = true;
+    }
+    if (removeLegacyAntigravityEntries(cfgRoot)) didRemove = true;
+    return didRemove ? 'removed' : 'skipped';
+  }
   if (!fs.existsSync(d.cfg)) return 'skipped';
   try {
     const prev = fs.readFileSync(d.cfg, 'utf8');
@@ -272,27 +355,11 @@ function uninstallAgent(d) {
       }
       return 'skipped';
     }
-    const obj = JSON.parse(prev);
-    let didRemove = false;
     if (obj && obj[d.key] && typeof obj[d.key] === 'object' && Object.prototype.hasOwnProperty.call(obj[d.key], 'besra')) {
       delete obj[d.key].besra;
       fs.writeFileSync(d.cfg, JSON.stringify(obj, null, 2) + '\n', 'utf8');
-      didRemove = true;
+      return 'removed';
     }
-    if (d.id === 'antigravity') {
-      const hooksPath = path.join(path.dirname(d.cfg), 'hooks.json');
-      if (fs.existsSync(hooksPath)) {
-        try {
-          const hObj = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
-          if (hObj && typeof hObj === 'object' && Object.prototype.hasOwnProperty.call(hObj, 'besra-session-start')) {
-            delete hObj['besra-session-start'];
-            fs.writeFileSync(hooksPath, JSON.stringify(hObj, null, 2) + '\n', 'utf8');
-            didRemove = true;
-          }
-        } catch { /* ignore malformed hooks.json */ }
-      }
-    }
-    if (didRemove) return 'removed';
   } catch { /* ignore malformed user config */ }
   return 'skipped';
 }

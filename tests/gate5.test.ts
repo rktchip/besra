@@ -370,7 +370,7 @@ describe('Gate 5C — Cross-OS Paths, Rust Kernel Fallback, Multi-Host Init & In
       assert.ok(claudeMd.includes('# Existing Claude Rules'));
       assert.ok(claudeMd.includes('<!-- besra:start -->'));
 
-      const agyCfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+      const agyCfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'plugins', 'besra', 'mcp_config.json'), 'utf8'));
       assert.equal(agyCfg.mcpServers.besra.command, 'node');
       assert.ok(agyCfg.mcpServers.besra.args.includes('--no-warnings=ExperimentalWarning'));
 

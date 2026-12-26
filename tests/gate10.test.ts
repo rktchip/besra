@@ -307,14 +307,18 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.ok(rgRes.text.includes('ts/src/dto/deal.ts'), rgRes.text);
   });
 
-  it('wires Antigravity eager tools (4 core, no read_slices) and global SessionStart hook', async () => {
+  it('installs Antigravity as a native plugin bundle (4 eager core tools, SessionStart hook, rules) without repo AGENTS.md', async () => {
     const repo = makeTempDir('besra-g10-agy-');
     const home = makeTempDir('besra-g10-agy-home-');
     const env = { ...process.env, BESRA_HOME_OVERRIDE: home, BESRA_DATA_DIR: makeTempDir('besra-g10-agy-data-') };
     fs.writeFileSync(path.join(repo, 'index.ts'), 'export const x = 1;\n', 'utf8');
 
     await runBesraInit(repo, { client: 'antigravity', skipIndex: true, env });
-    const mcpCfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    assert.equal(fs.existsSync(path.join(repo, 'AGENTS.md')), false, 'Antigravity plugin mode must not stamp repo AGENTS.md');
+    const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'besra');
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, 'plugin.json'), 'utf8'));
+    assert.equal(manifest.name, 'besra');
+    const mcpCfg = JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp_config.json'), 'utf8'));
     const tools = mcpCfg.mcpServers.besra.tools as Record<string, { eager?: boolean }>;
     assert.equal(tools.arch_map?.eager, true);
     assert.equal(tools.batch_search?.eager, true);
@@ -322,10 +326,11 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.equal(tools.run_checks?.eager, true);
     assert.equal('read_slices' in tools, false, 'read_slices must stay lazy on Antigravity');
 
-    const hooksCfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'hooks.json'), 'utf8'));
+    const hooksCfg = JSON.parse(fs.readFileSync(path.join(pluginDir, 'hooks.json'), 'utf8'));
     const ss = hooksCfg['besra-session-start']?.SessionStart;
     assert.ok(Array.isArray(ss) && ss.length === 1);
     assert.ok(String(ss[0].command).includes('session-start'));
+    assert.ok(fs.readFileSync(path.join(pluginDir, 'rules', 'AGENTS.md'), 'utf8').includes('Besra Rules'));
   });
 
   it('produces valid Antigravity and Claude SessionStart envelopes, hides .env, and fails open for subagents/roots', async () => {
@@ -486,20 +491,112 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.equal(check.findings.some((f) => f.rule === 'type_duplicate'), false, `Small vs wide DTO false positive:\n${check.formatted}`);
     assert.equal(check.findings.some((f) => f.rule === 'doc_drift'), false, `Balanced-paren doc link false positive:\n${check.formatted}`);
 
-    // syncGlobalAgentConfigs refreshes mcp_config.json + hooks.json while preserving --readonly
+    // syncGlobalAgentConfigs migrates legacy loose mcp_config.json + hooks.json into plugins/besra while preserving --readonly
     fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ clients: ['antigravity'] }), 'utf8');
     const agyDir = path.join(home, '.gemini', 'config');
     fs.mkdirSync(agyDir, { recursive: true });
     fs.writeFileSync(
       path.join(agyDir, 'mcp_config.json'),
-      JSON.stringify({ mcpServers: { besra: { command: 'node', args: ['old.js', 'serve', '--readonly'] } } }),
+      JSON.stringify({ mcpServers: { other: { command: 'x' }, besra: { command: 'node', args: ['old.js', 'serve', '--readonly'] } } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(agyDir, 'hooks.json'),
+      JSON.stringify({
+        'user-hook': { SessionStart: [{ type: 'command', command: 'echo ok' }] },
+        'besra-session-start': { SessionStart: [{ type: 'command', command: 'node old.js session-start' }] },
+      }),
       'utf8',
     );
     const synced = syncGlobalAgentConfigs('/app/dist/bin/besra.js', env);
-    assert.ok(synced.some((a) => a.path.endsWith('mcp_config.json') && a.action === 'updated'));
-    assert.ok(synced.some((a) => a.path.endsWith('hooks.json') && a.action === 'created'));
-    const nextMcp = JSON.parse(fs.readFileSync(path.join(agyDir, 'mcp_config.json'), 'utf8'));
-    assert.ok(nextMcp.mcpServers.besra.args.includes('--readonly'));
-    assert.equal('read_slices' in nextMcp.mcpServers.besra.tools, false);
+    const pluginDir = path.join(agyDir, 'plugins', 'besra');
+    assert.ok(synced.some((a) => a.path === path.join(pluginDir, 'plugin.json') && a.action === 'created'));
+    assert.ok(synced.some((a) => a.path === path.join(pluginDir, 'mcp_config.json') && a.action === 'created'));
+    assert.ok(synced.some((a) => a.path === path.join(pluginDir, 'hooks.json') && a.action === 'created'));
+    assert.ok(synced.some((a) => a.path === path.join(pluginDir, 'rules', 'AGENTS.md') && a.action === 'created'));
+    const nextPluginMcp = JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp_config.json'), 'utf8'));
+    assert.ok(nextPluginMcp.mcpServers.besra.args.includes('--readonly'));
+    assert.equal('read_slices' in nextPluginMcp.mcpServers.besra.tools, false);
+    const legacyMcp = JSON.parse(fs.readFileSync(path.join(agyDir, 'mcp_config.json'), 'utf8'));
+    assert.equal('besra' in legacyMcp.mcpServers, false);
+    assert.ok('other' in legacyMcp.mcpServers);
+    const legacyHooks = JSON.parse(fs.readFileSync(path.join(agyDir, 'hooks.json'), 'utf8'));
+    assert.equal('besra-session-start' in legacyHooks, false);
+    assert.ok('user-hook' in legacyHooks);
+  });
+
+  it('preserves disabled flags across JSON/OPENCODE/TOML/YAML clients and silences hooks when disabled', async () => {
+    const repo = makeTempDir('besra-g10-dis-');
+    const home = makeTempDir('besra-g10-dis-home-');
+    const dataDir = makeTempDir('besra-g10-dis-data-');
+    const env = { ...process.env, BESRA_HOME_OVERRIDE: home, BESRA_DATA_DIR: dataDir };
+    fs.writeFileSync(path.join(repo, 'index.ts'), 'export const v = 1;\n', 'utf8');
+
+    // Seed explicit disable flags in Claude, Cursor, OpenCode, Codex (TOML), and Hermes (YAML).
+    fs.writeFileSync(
+      path.join(repo, '.mcp.json'),
+      JSON.stringify({ mcpServers: { besra: { command: 'node', args: ['old.js', 'serve'], disabled: true } } }),
+      'utf8',
+    );
+    fs.mkdirSync(path.join(repo, '.cursor'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, '.cursor', 'mcp.json'),
+      JSON.stringify({ mcpServers: { besra: { command: 'node', args: ['old.js', 'serve'], disabled: true } } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'opencode.json'),
+      JSON.stringify({ mcp: { besra: { type: 'local', command: ['node', 'old.js', 'serve'], enabled: false } } }),
+      'utf8',
+    );
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.codex', 'config.toml'),
+      '# besra:start\n[mcp_servers.besra]\ncommand = "node"\nargs = ["old.js", "serve"]\nenabled = false\n# besra:end\n',
+      'utf8',
+    );
+    fs.mkdirSync(path.join(home, '.hermes'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.hermes', 'config.yaml'),
+      'mcp_servers:\n  # besra:start\n  besra:\n    command: "node"\n    args: ["old.js", "serve"]\n    enabled: false\n  # besra:end\n',
+      'utf8',
+    );
+
+    await runBesraInit(repo, { client: 'claude', skipIndex: true, env });
+    await runBesraInit(repo, { client: 'cursor', skipIndex: true, env });
+    await runBesraInit(repo, { client: 'opencode', skipIndex: true, env });
+    await runBesraInit(repo, { client: 'codex', skipIndex: true, env });
+    await runBesraInit(repo, { client: 'hermes', skipIndex: true, env: { ...env, HERMES_HOME: path.join(home, '.hermes') } });
+
+    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, '.mcp.json'), 'utf8')).mcpServers.besra.disabled, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, '.cursor', 'mcp.json'), 'utf8')).mcpServers.besra.disabled, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, 'opencode.json'), 'utf8')).mcp.besra.enabled, false);
+    assert.match(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), /^\s*enabled = false$/m);
+    assert.match(fs.readFileSync(path.join(home, '.hermes', 'config.yaml'), 'utf8'), /^\s*enabled: false$/m);
+
+    // SessionStart & PreToolUse stay silent when Claude or Cursor disables Besra.
+    const ssOut = await runSessionStartFromPayload(
+      { cwd: repo, hook_event_name: 'SessionStart' },
+      { format: 'claude', env },
+    );
+    assert.equal(ssOut, '{}\n');
+
+    const guardRes = evaluatePreToolGuard(
+      { tool_name: 'Bash', tool_input: { command: 'cat .env' } },
+      repo,
+      { strict: true, env },
+    );
+    assert.equal(guardRes.decision, 'allow');
+
+    // Also verify Claude's disabledMcpjsonServers array silences SessionStart.
+    const repo2 = makeTempDir('besra-g10-dis2-');
+    fs.mkdirSync(path.join(repo2, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(repo2, 'index.ts'), 'export const w = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(repo2, '.claude', 'settings.local.json'), JSON.stringify({ disabledMcpjsonServers: ['besra'] }), 'utf8');
+    const ssOut2 = await runSessionStartFromPayload(
+      { cwd: repo2, hook_event_name: 'SessionStart' },
+      { format: 'claude', env },
+    );
+    assert.equal(ssOut2, '{}\n');
   });
 });

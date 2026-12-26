@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { runArchCheck } from '../checks/engine.js';
 import { isSecretEnvFile, normalizeRepoRoot, toPosixRelPath } from '../core/paths.js';
 import { syncTouchedFiles } from '../core/sync.js';
+import { isBesraMcpDisabledForClient } from './client-state.js';
 
 export interface GuardDecision {
   decision: 'allow' | 'deny';
@@ -138,8 +139,15 @@ function countLinesFast(filePath: string): number {
 export function evaluatePreToolGuard(
   payload: HookPayload,
   repoRoot: string = process.cwd(),
-  opts?: { strict?: boolean },
+  opts?: { strict?: boolean; env?: NodeJS.ProcessEnv },
 ): GuardDecision {
+  const env = opts?.env ?? process.env;
+  if (
+    isBesraMcpDisabledForClient('claude', repoRoot, env) ||
+    isBesraMcpDisabledForClient('cursor', repoRoot, env)
+  ) {
+    return { decision: 'allow' };
+  }
   const tool = payload.tool_name ?? payload.toolName ?? '';
   const args = payload.tool_input ?? payload.input ?? payload.args ?? {};
   const rawTarget = extractTargetPath(args);
@@ -244,6 +252,13 @@ export async function runPostEditGuard(
   opts?: { env?: NodeJS.ProcessEnv },
 ): Promise<{ ok: boolean; line: string }> {
   const repoRoot = normalizeRepoRoot(repoRootRaw);
+  const env = opts?.env ?? process.env;
+  if (
+    isBesraMcpDisabledForClient('claude', repoRoot, env) ||
+    isBesraMcpDisabledForClient('cursor', repoRoot, env)
+  ) {
+    return { ok: true, line: '' };
+  }
   const abs = path.isAbsolute(editedPath) ? editedPath : path.resolve(repoRoot, editedPath);
   if (!fs.existsSync(abs)) return { ok: true, line: '' };
   let rel: string;

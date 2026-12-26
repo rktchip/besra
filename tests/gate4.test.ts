@@ -86,17 +86,25 @@ describe('Gate 4 — install.ps1 validation', () => {
 });
 
 describe('Gate 4 — besra init & besra doctor', () => {
-  it('init scaffolds AGENTS.md, warms index, and leaves .git/config untouched', async () => {
+  it('init scaffolds Antigravity plugin bundle, warms index, and leaves .git/config untouched', async () => {
     const base = makeTempDir('besra-g4-init-');
     const dataDir = path.join(base, 'data');
+    const homeDir = path.join(base, 'home');
     const repo = path.join(base, 'repo');
     copyDir(MINI_CRM, repo);
     execFileSync('git', ['-C', repo, 'init', '-q']);
     const gitCfgBefore = fs.readFileSync(path.join(repo, '.git', 'config'), 'utf8');
 
-    const res = await runBesraInit(repo, { env: { ...process.env, BESRA_DATA_DIR: dataDir } });
+    const res = await runBesraInit(repo, {
+      client: 'antigravity',
+      env: { ...process.env, BESRA_DATA_DIR: dataDir, BESRA_HOME_OVERRIDE: homeDir },
+    });
     assert.equal(res.agentsAction, 'created');
-    assert.equal(fs.existsSync(path.join(repo, 'AGENTS.md')), true);
+    const pluginDir = path.join(homeDir, '.gemini', 'config', 'plugins', 'besra');
+    assert.equal(fs.existsSync(path.join(pluginDir, 'plugin.json')), true);
+    assert.equal(fs.existsSync(path.join(pluginDir, 'mcp_config.json')), true);
+    assert.equal(fs.existsSync(path.join(pluginDir, 'hooks.json')), true);
+    assert.equal(fs.existsSync(path.join(pluginDir, 'rules', 'AGENTS.md')), true);
     assert.ok(res.indexedFiles >= 10);
     assert.ok(res.providers.includes('sql-ddl'));
     assert.ok(res.providers.includes('laravel'));

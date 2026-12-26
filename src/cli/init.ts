@@ -12,7 +12,7 @@ import {
 import { getBesraDataDir, normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
 import { ensureRepoSynced, type SyncProgressEvent } from '../core/sync.js';
 import { detectActiveProviders } from '../extractors/entities/registry.js';
-import { loadAgentsTemplate } from '../mcp/server.js';
+import { BESRA_VERSION, loadAgentsTemplate } from '../mcp/server.js';
 
 export type BesraClient =
   | 'auto'
@@ -98,7 +98,7 @@ interface ClientSpec {
 }
 
 export const CLIENT_SPECS: Readonly<Record<ConcreteBesraClient, ClientSpec>> = {
-  antigravity: { rulePath: 'AGENTS.md', mcpScope: 'home', mcpPath: '.gemini/config/mcp_config.json', mcpFormat: 'json', detectHome: ['.gemini'] },
+  antigravity: { rulePath: 'AGENTS.md', mcpScope: 'home', mcpPath: '.gemini/config/plugins/besra/mcp_config.json', mcpFormat: 'json', detectHome: ['.gemini'] },
   claude: { rulePath: 'CLAUDE.md', mcpScope: 'repo', mcpPath: '.mcp.json', mcpFormat: 'json', detectHome: ['.claude'], detectRepo: ['CLAUDE.md', '.claude'] },
   cursor: { rulePath: '.cursor/rules/besra.mdc', rulePrefix: '---\ndescription: Besra architecture and editing rules\nalwaysApply: true\n---\n\n', mcpScope: 'repo', mcpPath: '.cursor/mcp.json', mcpFormat: 'json', detectHome: ['.cursor'], detectRepo: ['.cursor'] },
   codex: { rulePath: 'AGENTS.md', mcpScope: 'home', mcpPath: '.codex/config.toml', mcpFormat: 'toml', detectHome: ['.codex'], detectRepo: ['.codex'] },
@@ -198,6 +198,10 @@ function writeMcpJson(
       ? (obj[key] as Record<string, unknown>)
       : {};
   const isReadOnly = entry.args.includes('--readonly');
+  const existingBesra =
+    existingServers.besra && typeof existingServers.besra === 'object' && !Array.isArray(existingServers.besra)
+      ? (existingServers.besra as Record<string, unknown>)
+      : null;
   const antigravityEntry = {
     ...entry,
     tools: {
@@ -207,14 +211,22 @@ function writeMcpJson(
       run_checks: { eager: true },
     },
   };
+  const nextBesra =
+    format === 'opencode'
+      ? {
+          type: 'local',
+          command: [entry.command, ...entry.args],
+          ...(existingBesra?.enabled === false ? { enabled: false } : {}),
+        }
+      : client === 'antigravity'
+        ? antigravityEntry
+        : {
+            ...entry,
+            ...(existingBesra?.disabled === true ? { disabled: true } : {}),
+          };
   obj[key] = {
     ...existingServers,
-    besra:
-      format === 'opencode'
-        ? { type: 'local', command: [entry.command, ...entry.args] }
-        : client === 'antigravity'
-          ? antigravityEntry
-          : entry,
+    besra: nextBesra,
   };
   const next = `${JSON.stringify(obj, null, 2)}\n`;
   if (prevRaw === next) {
@@ -224,31 +236,105 @@ function writeMcpJson(
   return { client, path: cfgPath, action: existed ? 'updated' : 'created' };
 }
 
-function writeAntigravitySessionHook(hooksPath: string, entryScript: string): InitFileAction {
-  fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
-  const existed = fs.existsSync(hooksPath);
-  const prevRaw = existed ? fs.readFileSync(hooksPath, 'utf8') : null;
-  let obj: Record<string, unknown> = {};
-  if (prevRaw) {
+function writeFileIfChanged(
+  filePath: string,
+  next: string,
+  client: ConcreteBesraClient,
+): InitFileAction {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const existed = fs.existsSync(filePath);
+  const prev = existed ? fs.readFileSync(filePath, 'utf8') : null;
+  if (prev === next) {
+    return { client, path: filePath, action: 'kept' };
+  }
+  fs.writeFileSync(filePath, next, 'utf8');
+  return { client, path: filePath, action: existed ? 'updated' : 'created' };
+}
+
+function writeAntigravityPlugin(
+  homeDir: string,
+  entryScript: string,
+  entry: { command: string; args: string[] },
+  rulesBody: string,
+): InitFileAction[] {
+  const actions: InitFileAction[] = [];
+  const cfgRoot = path.join(homeDir, '.gemini', 'config');
+  const pluginDir = path.join(cfgRoot, 'plugins', 'besra');
+  const isReadOnly = entry.args.includes('--readonly');
+  const entryPosix = entryScript.replaceAll('\\', '/');
+
+  const manifest = {
+    name: 'besra',
+    displayName: 'Besra',
+    version: BESRA_VERSION,
+    description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+    author: { name: 'rktchip', url: 'https://github.com/rktchip' },
+    homepage: 'https://github.com/rktchip/besra',
+    repository: 'https://github.com/rktchip/besra',
+    license: 'MIT',
+  };
+  actions.push(writeFileIfChanged(path.join(pluginDir, 'plugin.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'antigravity'));
+
+  const mcpCfg = {
+    mcpServers: {
+      besra: {
+        ...entry,
+        tools: {
+          arch_map: { eager: true },
+          batch_search: { eager: true },
+          ...(isReadOnly ? {} : { apply_edits: { eager: true } }),
+          run_checks: { eager: true },
+        },
+      },
+    },
+  };
+  actions.push(writeFileIfChanged(path.join(pluginDir, 'mcp_config.json'), `${JSON.stringify(mcpCfg, null, 2)}\n`, 'antigravity'));
+
+  const hooksCfg = {
+    'besra-session-start': {
+      SessionStart: [
+        {
+          type: 'command',
+          command: `node --no-warnings=ExperimentalWarning "${entryPosix}" session-start`,
+          timeout: 5,
+        },
+      ],
+    },
+  };
+  actions.push(writeFileIfChanged(path.join(pluginDir, 'hooks.json'), `${JSON.stringify(hooksCfg, null, 2)}\n`, 'antigravity'));
+
+  actions.push(writeFileIfChanged(path.join(pluginDir, 'rules', 'AGENTS.md'), `${rulesBody.trim()}\n`, 'antigravity'));
+
+  // Clean up legacy loose global mcp_config.json / hooks.json entries (migrated into the plugin).
+  const legacyMcpPath = path.join(cfgRoot, 'mcp_config.json');
+  if (fs.existsSync(legacyMcpPath)) {
     try {
-      const parsed = JSON.parse(prevRaw) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        obj = parsed as Record<string, unknown>;
+      const legacyObj = JSON.parse(fs.readFileSync(legacyMcpPath, 'utf8')) as Record<string, unknown>;
+      const servers = legacyObj?.mcpServers;
+      if (servers && typeof servers === 'object' && !Array.isArray(servers) && 'besra' in (servers as Record<string, unknown>)) {
+        delete (servers as Record<string, unknown>).besra;
+        fs.writeFileSync(legacyMcpPath, `${JSON.stringify(legacyObj, null, 2)}\n`, 'utf8');
+        actions.push({ client: 'antigravity', path: legacyMcpPath, action: 'updated' });
       }
     } catch {
-      obj = {};
+      // ignore malformed legacy config
     }
   }
-  const cmd = `node --no-warnings=ExperimentalWarning "${entryScript.replaceAll('\\', '/')}" session-start`;
-  obj['besra-session-start'] = {
-    SessionStart: [{ type: 'command', command: cmd, timeout: 5 }],
-  };
-  const next = `${JSON.stringify(obj, null, 2)}\n`;
-  if (prevRaw === next) {
-    return { client: 'antigravity', path: hooksPath, action: 'kept' };
+  const legacyHooksPath = path.join(cfgRoot, 'hooks.json');
+  if (fs.existsSync(legacyHooksPath)) {
+    try {
+      const legacyHooks = JSON.parse(fs.readFileSync(legacyHooksPath, 'utf8')) as Record<string, unknown>;
+      if (legacyHooks && typeof legacyHooks === 'object' && !Array.isArray(legacyHooks) && 'besra-session-start' in legacyHooks) {
+        delete legacyHooks['besra-session-start'];
+        fs.writeFileSync(legacyHooksPath, `${JSON.stringify(legacyHooks, null, 2)}\n`, 'utf8');
+        actions.push({ client: 'antigravity', path: legacyHooksPath, action: 'updated' });
+      }
+    } catch {
+      // ignore malformed legacy hooks
+    }
   }
-  fs.writeFileSync(hooksPath, next, 'utf8');
-  return { client: 'antigravity', path: hooksPath, action: existed ? 'updated' : 'created' };
+
+  return actions;
 }
 
 function tomlEscapeString(val: string): string {
@@ -262,16 +348,19 @@ function writeCodexToml(
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
   const existed = fs.existsSync(cfgPath);
   const prev = existed ? fs.readFileSync(cfgPath, 'utf8') : '';
+  const startIdx = prev.indexOf(TOML_START);
+  const endIdx = prev.indexOf(TOML_END);
+  const existingSlice = startIdx >= 0 && endIdx > startIdx ? prev.slice(startIdx, endIdx + TOML_END.length) : '';
+  const keepDisabled = /^\s*enabled\s*=\s*false\s*$/m.test(existingSlice);
   const block = [
     TOML_START,
     '[mcp_servers.besra]',
     `command = ${tomlEscapeString(entry.command)}`,
     `args = [${entry.args.map(tomlEscapeString).join(', ')}]`,
+    ...(keepDisabled ? ['enabled = false'] : []),
     TOML_END,
   ].join('\n');
 
-  const startIdx = prev.indexOf(TOML_START);
-  const endIdx = prev.indexOf(TOML_END);
   let next: string;
   if (startIdx >= 0 && endIdx > startIdx) {
     next = `${prev.slice(0, startIdx)}${block}${prev.slice(endIdx + TOML_END.length)}`;
@@ -293,13 +382,18 @@ function writeHermesYaml(
   entry: { command: string; args: string[] },
 ): InitFileAction {
   const escArgs = entry.args.map((s) => JSON.stringify(s.replaceAll('\\', '/'))).join(', ');
-  const block = `  # besra:start\n  besra:\n    command: ${JSON.stringify(entry.command)}\n    args: [${escArgs}]\n  # besra:end`;
   const existed = fs.existsSync(filePath);
   const prev = existed ? fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n') : '';
   // Indentation-tolerant markers: a comment-preserving rewrite may re-indent, and the
   // old exact 2-space indexOf missed that, falling through to the duplicate-append path.
   const siM = prev.match(/^[ \t]*# besra:start[ \t]*$/m);
   const eiM = prev.match(/^[ \t]*# besra:end[ \t]*$/m);
+  const existingSlice =
+    siM && eiM && siM.index !== undefined && eiM.index !== undefined && eiM.index > siM.index
+      ? prev.slice(siM.index, eiM.index + eiM[0].length)
+      : '';
+  const keepDisabled = /^\s*enabled:\s*false\s*$/m.test(existingSlice);
+  const block = `  # besra:start\n  besra:\n    command: ${JSON.stringify(entry.command)}\n    args: [${escArgs}]${keepDisabled ? '\n    enabled: false' : ''}\n  # besra:end`;
   let next: string;
   if (siM && eiM && siM.index !== undefined && eiM.index !== undefined && eiM.index > siM.index) {
     next = prev.slice(0, siM.index) + block + prev.slice(eiM.index + eiM[0].length);
@@ -361,7 +455,14 @@ export function syncGlobalAgentConfigs(
   for (const client of new Set(chosen)) {
     const spec = CLIENT_SPECS[client];
     if (spec.mcpScope !== 'home' || !spec.mcpPath) continue;
-    const targetCfg = client === 'hermes' ? resolveHermesConfigPath(homeDir, env) : path.join(homeDir, spec.mcpPath);
+    const pluginMcpPath = path.join(homeDir, '.gemini', 'config', 'plugins', 'besra', 'mcp_config.json');
+    const legacyAgyMcpPath = path.join(homeDir, '.gemini', 'config', 'mcp_config.json');
+    const targetCfg =
+      client === 'hermes'
+        ? resolveHermesConfigPath(homeDir, env)
+        : client === 'antigravity'
+          ? (fs.existsSync(pluginMcpPath) ? pluginMcpPath : legacyAgyMcpPath)
+          : path.join(homeDir, spec.mcpPath);
     // Preserve existing user server flags (--readonly, --fast-kernel, --local-llm, --no-native-binary).
     let readOnly = false;
     let fastKernel = false;
@@ -379,15 +480,14 @@ export function syncGlobalAgentConfigs(
       }
     }
     const mcpEntry = buildBesraMcpEntry(entryScript, { readOnly, fastKernel, localLlm, allowNativeBinary });
-    if (spec.mcpFormat === 'toml') {
+    if (client === 'antigravity') {
+      actions.push(...writeAntigravityPlugin(homeDir, entryScript, mcpEntry, localLlm ? LOCAL_LLM_TEMPLATE : loadAgentsTemplate()));
+    } else if (spec.mcpFormat === 'toml') {
       actions.push(writeCodexToml(targetCfg, mcpEntry));
     } else if (spec.mcpFormat === 'yaml') {
       actions.push(writeHermesYaml(targetCfg, mcpEntry));
     } else {
       actions.push(writeMcpJson(targetCfg, mcpEntry, client, spec.mcpFormat ?? 'json'));
-      if (client === 'antigravity') {
-        actions.push(writeAntigravitySessionHook(path.join(homeDir, '.gemini', 'config', 'hooks.json'), entryScript));
-      }
     }
   }
   return actions;
@@ -487,6 +587,10 @@ export async function runBesraInit(
     const spec = CLIENT_SPECS[client];
     const clientMode = opts?.mode ?? spec.defaultMode ?? 'mcp';
     const clientTpl = clientMode === 'cli' ? CLI_MODE_TEMPLATE : client === 'local' || isLocalLlm ? LOCAL_LLM_TEMPLATE : template;
+    if (client === 'antigravity' && clientMode === 'mcp') {
+      files.push(...writeAntigravityPlugin(homeDir, entryScript, mcpEntry, clientTpl));
+      continue;
+    }
     files.push(writeFencedMarkdown(path.join(repoRoot, spec.rulePath), clientTpl, client, spec.rulePrefix ?? ''));
     if (clientMode === 'mcp' && spec.mcpPath) {
       const baseDir = spec.mcpScope === 'home' ? homeDir : repoRoot;
@@ -497,9 +601,6 @@ export async function runBesraInit(
         files.push(writeHermesYaml(cfgPath, mcpEntry));
       } else {
         files.push(writeMcpJson(cfgPath, mcpEntry, client, spec.mcpFormat ?? 'json'));
-        if (client === 'antigravity') {
-          files.push(writeAntigravitySessionHook(path.join(homeDir, '.gemini', 'config', 'hooks.json'), entryScript));
-        }
       }
     }
   }
