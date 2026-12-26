@@ -42,7 +42,7 @@ function printHelp(version: string): void {
       '  besra bench <path...> | --compare <baseline> <trial> [--json]',
       '  besra undo <undoId>',
       '  besra install [flags...]',
-      '  besra uninstall [--cwd <dir>] [--purge-data] [--force-delete]',
+      '  besra uninstall [--purge-data] [--force-delete]',
       '  besra upgrade [--force]',
       '  besra session-start [--format antigravity|claude]',
       '  besra doctor [--cwd <dir>] [--fast-kernel]',
@@ -595,7 +595,7 @@ async function main(): Promise<void> {
     }
 
     if (cmd === 'uninstall') {
-      const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+      const cwd = process.cwd();
       const purgeData = args.includes('--purge-data');
       const forceDelete = args.includes('--force-delete');
       const res = runBesraUninstall({ cwd, purgeData, forceDelete });

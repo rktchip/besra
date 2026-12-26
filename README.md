@@ -328,7 +328,7 @@ besra diff-verify [--base <ref>] [--strict] [--cwd <dir>]
 besra report [--md] [--html] [--out <dir>] [--cwd <dir>]
 besra audit [--profile solo|strict] [--cwd <dir>]
 besra guard pre-tool [--strict] | post-edit [--file <path>] [--cwd <dir>]
-besra uninstall [--cwd <dir>] [--purge-data] [--force-delete]
+besra uninstall [--purge-data] [--force-delete]
 besra schema diff [--cwd <dir>] [--provider <id>] [--remote-url <url>] [--remote-file <path>]
 besra bench <path...> | --compare <baseline> <trial> [--json]
 besra undo <undoId>
