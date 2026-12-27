@@ -45,7 +45,12 @@ const TREE_SKIP_DIRS = new Set([
   'test-results',
   'playwright-report',
   'screenshots',
+  'backups',
+  'release-packages',
   '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
   '.venv',
   'venv',
   'target',
@@ -56,11 +61,21 @@ const TREE_SKIP_DIRS = new Set([
 const TREE_SKIP_FILES = new Set([
   '.mcp.json',
   '.gitignore',
+  '.gitattributes',
   '.dockerignore',
   'AGENTS.md',
   'CLAUDE.md',
   'GEMINI.md',
   'next-env.d.ts',
+  'tsconfig.tsbuildinfo',
+  'package-lock.json',
+  'yarn.lock',
+  'pnpm-lock.yaml',
+  'Cargo.lock',
+  'uv.lock',
+  'poetry.lock',
+  'composer.lock',
+  'go.sum',
 ]);
 
 function readId(a: unknown, b: unknown): string | null {
@@ -185,17 +200,32 @@ async function readExistingIndexSummary(
       const docRows = db
         .prepare("SELECT DISTINCT rel_path FROM files WHERE lang = 'markdown' ORDER BY (rel_path LIKE 'docs/%') DESC, rel_path ASC LIMIT 12")
         .all() as Array<{ rel_path: string }>;
-      const hubRows = db
+      let hubRows = db
         .prepare(
           `SELECT f.rel_path, COUNT(DISTINCT e.from_file_id) AS fan_in
            FROM edges e JOIN files f ON f.id = e.to_file_id
-           WHERE e.to_file_id IS NOT NULL AND f.layer NOT IN ('test', 'doc')
+           WHERE e.kind = 'imports' AND e.to_file_id IS NOT NULL AND e.from_file_id != e.to_file_id
+             AND f.layer NOT IN ('test', 'doc')
            GROUP BY e.to_file_id
            HAVING fan_in >= 2
            ORDER BY fan_in DESC, f.rel_path ASC
            LIMIT 5`,
         )
         .all() as Array<{ rel_path: string; fan_in: number }>;
+      if (hubRows.length === 0) {
+        hubRows = db
+          .prepare(
+            `SELECT f.rel_path, COUNT(DISTINCT e.from_file_id) AS fan_in
+             FROM edges e JOIN files f ON f.id = e.to_file_id
+             WHERE e.to_file_id IS NOT NULL AND e.from_file_id != e.to_file_id
+               AND f.layer NOT IN ('test', 'doc')
+             GROUP BY e.to_file_id
+             HAVING fan_in >= 2
+             ORDER BY fan_in DESC, f.rel_path ASC
+             LIMIT 5`,
+          )
+          .all() as Array<{ rel_path: string; fan_in: number }>;
+      }
       const allDocs = docRows.map((r) => r.rel_path);
       const nonReadme = allDocs.filter((p) => !/^readme\.md$/i.test(p));
       const docFiles = (nonReadme.length > 0 ? nonReadme : allDocs).slice(0, 6);

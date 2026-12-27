@@ -13,7 +13,7 @@ import { runBatchSearchTool } from '../tools/batch-search.js';
 import { runReadSlicesTool } from '../tools/read-slices.js';
 import { runChecksTool, type BesraRunChecksInput } from '../tools/run-checks.js';
 
-export const BESRA_VERSION = '0.2.5';
+export const BESRA_VERSION = '0.2.6';
 
 export interface BesraServerOptions {
   readOnly?: boolean;
@@ -42,7 +42,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
       },
       {
         name: 'batch_search',
-        description: 'Search text/glob (<=4KB).',
+        description: 'Search text|regex|glob|packet|intent|callers_of|fills_of ({type,pattern}; <=4KB).',
         inputSchema: { type: 'object', required: ['queries'], properties: { queries: { type: 'array', items: { type: 'object' } }, cwd: { type: 'string' } } },
       },
       {

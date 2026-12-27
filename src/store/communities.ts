@@ -57,9 +57,14 @@ export function recomputeCommunities(store: BesraStore, onProgress?: (done: numb
   durationMs: number;
 } {
   const t0 = performance.now();
-  const fileRows = store.db
-    .prepare("SELECT id, rel_path FROM files WHERE layer != 'doc' ORDER BY id")
+  let fileRows = store.db
+    .prepare("SELECT id, rel_path FROM files WHERE layer NOT IN ('doc', 'test') ORDER BY id")
     .all() as Array<{ id: number; rel_path: string }>;
+  if (fileRows.length === 0) {
+    fileRows = store.db
+      .prepare("SELECT id, rel_path FROM files WHERE layer != 'doc' ORDER BY id")
+      .all() as Array<{ id: number; rel_path: string }>;
+  }
 
   if (fileRows.length === 0) {
     store.db.exec('DELETE FROM communities;');
@@ -238,7 +243,7 @@ export function queryCommunitiesAndGodNodes(
     .stmt(
       `SELECT c.cluster_id, c.label, COUNT(*) AS cnt,
               (SELECT f2.rel_path FROM communities c2 JOIN files f2 ON f2.id = c2.file_id
-               WHERE c2.cluster_id = c.cluster_id ORDER BY c2.degree DESC, f2.rel_path ASC LIMIT 1) AS hub,
+               WHERE c2.cluster_id = c.cluster_id ORDER BY (f2.layer NOT IN ('doc', 'test')) DESC, c2.degree DESC, f2.rel_path ASC LIMIT 1) AS hub,
               MAX(c.degree) AS hub_deg
        FROM communities c
        GROUP BY c.cluster_id, c.label
@@ -257,7 +262,7 @@ export function queryCommunitiesAndGodNodes(
     .stmt(
       `SELECT f.rel_path, c.label, c.degree, c.bridge_score
        FROM communities c JOIN files f ON f.id = c.file_id
-       WHERE c.degree >= 2
+       WHERE c.degree >= 2 AND f.layer NOT IN ('doc', 'test')
        ORDER BY c.bridge_score DESC, c.degree DESC, f.rel_path ASC
        LIMIT ?`,
     )

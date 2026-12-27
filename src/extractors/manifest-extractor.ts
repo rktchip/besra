@@ -25,7 +25,8 @@ const TOP_DEP_NAMES = new Set([
   'prisma', 'drizzle-orm', 'pocketbase', 'tailwindcss', 'vite', 'vitest', 'jest',
   'laravel/framework', 'symfony/framework-bundle', 'guzzlehttp/guzzle',
   'fastapi', 'django', 'flask', 'sqlalchemy', 'pydantic', 'httpx', 'requests', 'pytest',
-  'axum', 'actix-web', 'tokio', 'sqlx', 'serde', 'reqwest',
+  'tauri', 'axum', 'actix-web', 'tokio', 'sqlx', 'serde', 'reqwest',
+  'rusqlite', 'clap', 'windows', 'tracing', 'eframe', 'iced',
   'gin-gonic/gin', 'echo', 'gorm.io/gorm',
 ]);
 
@@ -59,6 +60,7 @@ function computeManifestFingerprint(dirs: readonly string[]): string {
     'pyproject.toml',
     'go.mod',
     'Cargo.toml',
+    'CMakeLists.txt',
     ...ALLOWED_ENV_EXAMPLE_NAMES,
   ];
   const parts: string[] = [];
@@ -177,10 +179,26 @@ export function extractRuntimeManifest(repoRoot: string): RuntimeManifest {
     if (fs.existsSync(cargoPath)) {
       try {
         const raw = fs.readFileSync(cargoPath, 'utf8');
-        for (const dep of ['axum', 'actix-web', 'tokio', 'sqlx', 'serde', 'reqwest']) {
+        for (const dep of ['tauri', 'axum', 'actix-web', 'tokio', 'sqlx', 'serde', 'reqwest', 'rusqlite', 'clap', 'windows', 'tracing', 'eframe', 'iced']) {
           const m = new RegExp(`^\\s*${dep}\\s*=\\s*(?:["']([^"']+)["']|\\{[^}]*version\\s*=\\s*["']([^"']+)["'])`, 'm').exec(raw);
           if (m) pushFw(dep, m[1] ?? m[2] ?? '');
         }
+      } catch {
+        // ignore
+      }
+    }
+
+    const cmakePath = path.join(dir, 'CMakeLists.txt');
+    if (fs.existsSync(cmakePath)) {
+      try {
+        const raw = fs.readFileSync(cmakePath, 'utf8');
+        const cxxStd = /CMAKE_CXX_STANDARD\s+(\d+)/.exec(raw);
+        if (cxxStd?.[1]) pushFw('c++', cxxStd[1]);
+        if (/enable_language\([^)]*\bCUDA\b|project\([^)]*\bCUDA\b|find_package\(\s*CUDAToolkit/i.test(raw)) {
+          pushFw('cuda', '');
+        }
+        const cmakeVer = /cmake_minimum_required\([^)]*VERSION\s+(\d+\.\d+)/i.exec(raw);
+        if (cmakeVer?.[1]) pushFw('cmake', cmakeVer[1]);
       } catch {
         // ignore
       }

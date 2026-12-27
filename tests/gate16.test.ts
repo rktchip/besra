@@ -4,7 +4,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { runBatchSearchTool } from '../src/tools/batch-search.js';
-import { allocateDocsBucket, queryTokens, renderDocsBlock, scoreDoc } from '../src/tools/rank-budget.js';
+import { allocateDocsBucket, classifyPathRank, queryTokens, renderDocsBlock, scoreDoc } from '../src/tools/rank-budget.js';
+import { openRepoStore, closeAllStores } from '../src/adapters/sqlite-store.js';
+import { buildTurnZeroSnapshot } from '../src/cli/session-start.js';
+import { inferLayer } from '../src/core/paths.js';
+import { extractRuntimeManifest } from '../src/extractors/manifest-extractor.js';
+import { queryCommunitiesAndGodNodes, recomputeCommunities } from '../src/store/communities.js';
+import { queryArea, queryAuto } from '../src/store/queries.js';
 
 const tmpDirs: string[] = [];
 function mkTmp(prefix: string): string {
@@ -188,5 +194,192 @@ describe('Gate 16 — Stratified rank budget: reserved non-starved Docs bucket',
     const res = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'text', pattern: 'widgetScore' }], maxChars: 8000 });
     assert.equal(res.isError, false);
     assert.equal(res.text.includes('### Docs'), false, 'code-only query must not emit a Docs bucket');
+  });
+});
+
+describe('Gate 16 — Pre-benchmark audit fixes', () => {
+  after(() => {
+    closeAllStores();
+  });
+
+  it('isolates bare-name calls by language family across full and incremental link resolution', () => {
+    const repo = mkTmp('besra-g16-lang-');
+    const dataDir = mkTmp('besra-g16-lang-data-');
+    const store = openRepoStore(repo, { env: { ...process.env, BESRA_DATA_DIR: dataDir } });
+
+    const makeFile = (relPath: string, lang: string, layer: string, symName: string, callTo: string) => ({
+      relPath,
+      lang: lang as 'cpp' | 'js',
+      mtimeMs: 1,
+      byteSize: 100,
+      contentHash: relPath,
+      loc: 10,
+      layer,
+      parseError: null,
+      symbols: [
+        { fqn: `${relPath}#${symName}`, name: symName, kind: 'function' as const, signature: `${symName}()`, startLine: 1, endLine: 5, isExported: true, loc: 5 },
+      ],
+      edges: [
+        { fromSymbolFqn: `${relPath}#${symName}`, toFqn: callTo, kind: 'calls' as const, line: 3 },
+      ],
+      entities: [],
+      entityRelations: [],
+      loopIoSites: [],
+      hygieneIssues: [],
+      reexports: [],
+      callSites: [],
+    });
+
+    store.upsertFiles([
+      makeFile('serve/web/topbar.js', 'js', 'ui', 'view', 'noop'),
+      makeFile('src/core/engine.cpp', 'cpp', 'core', 'runEngine', 'view'),
+      makeFile('src/core/helper.cpp', 'cpp', 'core', 'cppHelper', 'noop'),
+      makeFile('src/core/caller.cpp', 'cpp', 'core', 'callHelper', 'cppHelper'),
+    ]);
+
+    store.resolveCrossFileLinks();
+
+    const cppToJs = store.db
+      .prepare("SELECT e.to_file_id FROM edges e JOIN files f ON f.id = e.from_file_id WHERE f.rel_path = 'src/core/engine.cpp' AND e.to_fqn = 'view'")
+      .get() as { to_file_id: number | null };
+    const cppToCpp = store.db
+      .prepare("SELECT f2.rel_path FROM edges e JOIN files f1 ON f1.id = e.from_file_id LEFT JOIN files f2 ON f2.id = e.to_file_id WHERE f1.rel_path = 'src/core/caller.cpp' AND e.to_fqn = 'cppHelper'")
+      .get() as { rel_path: string | null };
+    assert.equal(cppToJs.to_file_id, null, 'C++ call to view() must not link to JS topbar.js');
+    assert.equal(cppToCpp.rel_path, 'src/core/helper.cpp', 'C++ call to cppHelper() must link within C/C++ family');
+
+    // Incremental branch must apply the exact same language-family filter.
+    store.db.prepare('UPDATE edges SET to_file_id = NULL, to_symbol_id = NULL').run();
+    const cppFileId = (store.db.prepare("SELECT id FROM files WHERE rel_path = 'src/core/engine.cpp'").get() as { id: number }).id;
+    const callerFileId = (store.db.prepare("SELECT id FROM files WHERE rel_path = 'src/core/caller.cpp'").get() as { id: number }).id;
+    store.resolveCrossFileLinks([cppFileId, callerFileId]);
+
+    const incCppToJs = store.db
+      .prepare("SELECT e.to_file_id FROM edges e JOIN files f ON f.id = e.from_file_id WHERE f.rel_path = 'src/core/engine.cpp' AND e.to_fqn = 'view'")
+      .get() as { to_file_id: number | null };
+    const incCppToCpp = store.db
+      .prepare("SELECT f2.rel_path FROM edges e JOIN files f1 ON f1.id = e.from_file_id LEFT JOIN files f2 ON f2.id = e.to_file_id WHERE f1.rel_path = 'src/core/caller.cpp' AND e.to_fqn = 'cppHelper'")
+      .get() as { rel_path: string | null };
+    assert.equal(incCppToJs.to_file_id, null, 'incremental link must not cross C++ -> JS');
+    assert.equal(incCppToCpp.rel_path, 'src/core/helper.cpp', 'incremental link must preserve C++ -> C++');
+    store.close();
+  });
+
+  it('excludes test files from God Nodes, picks prod symbols over test mocks, and normalizes hyphen/underscore', () => {
+    assert.equal(inferLayer('src/model_test.cpp'), 'test');
+    assert.equal(inferLayer('crates/core/foo_test.rs'), 'test');
+
+    const repo = mkTmp('besra-g16-comm-');
+    const dataDir = mkTmp('besra-g16-comm-data-');
+    const store = openRepoStore(repo, { env: { ...process.env, BESRA_DATA_DIR: dataDir } });
+
+    const rec = (relPath: string, lang: 'cpp' | 'ts', layer: string, symName: string, edgeTo?: string, edgeKind: 'imports' | 'calls' = 'imports') => ({
+      relPath,
+      lang,
+      mtimeMs: 1,
+      byteSize: 50,
+      contentHash: relPath,
+      loc: 10,
+      layer,
+      parseError: null,
+      symbols: [{ fqn: `${relPath}#${symName}`, name: symName, kind: 'struct' as const, signature: `struct ${symName}`, startLine: 1, endLine: 5, isExported: true, loc: 5 }],
+      edges: edgeTo ? [{ fromSymbolFqn: `${relPath}#${symName}`, toFqn: edgeTo, kind: edgeKind, line: 2 }] : [],
+      entities: [],
+      entityRelations: [],
+      loopIoSites: [],
+      hygieneIssues: [],
+      reexports: [],
+      callSites: [],
+    });
+
+    store.upsertFiles([
+      rec('tests/model_test.cpp', 'cpp', 'test', 'Model', 'src/model.cpp'),
+      rec('src/model.cpp', 'cpp', 'core', 'Model', 'src/engine.cpp'),
+      rec('src/engine.cpp', 'cpp', 'core', 'Engine', 'src/model.cpp'),
+      rec('src/tools/arch-map.ts', 'ts', 'core', 'runArchMap', undefined),
+    ]);
+    store.resolveCrossFileLinks();
+
+    recomputeCommunities(store);
+    const { godNodes } = queryCommunitiesAndGodNodes(store, 5, 5);
+    assert.equal(godNodes.some((g) => g.relPath.startsWith('tests/')), false, 'God Nodes must exclude test files');
+
+    const autoModel = queryAuto(store, repo, 'Model', 2048);
+    assert.ok(autoModel.includes('src/model.cpp'), `expected prod src/model.cpp, got:\n${autoModel}`);
+    assert.equal(autoModel.includes('Model (struct @ tests/'), false, 'must not pick test mock over prod symbol');
+
+    const autoSlug = queryAuto(store, repo, 'arch_map', 2048);
+    assert.ok(autoSlug.includes('src/tools/arch-map.ts'), `expected hyphen/underscore match for arch_map, got:\n${autoSlug}`);
+
+    const areaSlug = queryArea(store, 'arch_map', 2048);
+    assert.ok(areaSlug.includes('src/tools/arch-map.ts'), `expected queryArea hyphen/underscore match, got:\n${areaSlug}`);
+    store.close();
+  });
+
+  it('ranks active code above secondary build/config/style/legacy paths', () => {
+    assert.equal(classifyPathRank('include/basalt/model.hpp'), 0);
+    assert.equal(classifyPathRank('src/deal.ts'), 0);
+    assert.equal(classifyPathRank('cmake/models.cmake'), 1);
+    assert.equal(classifyPathRank('Dockerfile'), 1);
+    assert.equal(classifyPathRank('legacy/css/main.less'), 1);
+    assert.equal(classifyPathRank('legacy/Deal.php'), 1);
+    assert.equal(classifyPathRank('tests/foo_test.cpp'), 2);
+    assert.equal(classifyPathRank('docs/guide.md'), 3);
+  });
+
+  it('detects tauri and cmake/c++/cuda manifests, omits lockfiles from tree, and prefers imports hubs', async () => {
+    const repo = mkTmp('besra-g16-snap-');
+    const dataDir = mkTmp('besra-g16-snap-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src-tauri'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.pytest_cache'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'Cargo.lock'), '# lock\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src-tauri', 'Cargo.toml'), '[dependencies]\ntauri = "2.1"\nserde = "1.0"\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'CMakeLists.txt'),
+      'cmake_minimum_required(VERSION 3.24)\nset(CMAKE_CXX_STANDARD 20)\nenable_language(CUDA)\n',
+      'utf8',
+    );
+
+    const manifest = extractRuntimeManifest(repo);
+    assert.ok(manifest.frameworks.some((f) => f.startsWith('tauri 2')), `expected tauri 2 in ${manifest.frameworks.join(', ')}`);
+    assert.ok(manifest.frameworks.some((f) => f.startsWith('c++ 20')), `expected c++ 20 in ${manifest.frameworks.join(', ')}`);
+    assert.ok(manifest.frameworks.some((f) => f === 'cuda'), `expected cuda in ${manifest.frameworks.join(', ')}`);
+    assert.ok(manifest.frameworks.some((f) => f.startsWith('cmake 3.24')), `expected cmake 3.24 in ${manifest.frameworks.join(', ')}`);
+
+    const store = openRepoStore(repo, { env });
+    const f = (relPath: string, edges: Array<{ toFqn: string; kind: 'imports' | 'calls' }>) => ({
+      relPath,
+      lang: 'ts' as const,
+      mtimeMs: 1,
+      byteSize: 20,
+      contentHash: relPath,
+      loc: 5,
+      layer: 'core',
+      parseError: null,
+      symbols: [],
+      edges: edges.map((e, i) => ({ toFqn: e.toFqn, kind: e.kind, line: i + 1 })),
+      entities: [],
+      entityRelations: [],
+      loopIoSites: [],
+      hygieneIssues: [],
+      reexports: [],
+      callSites: [],
+    });
+    store.upsertFiles([
+      f('src/imp-hub.ts', []),
+      f('src/call-hub.ts', []),
+      f('src/a.ts', [{ toFqn: 'src/imp-hub.ts', kind: 'imports' }, { toFqn: 'src/call-hub.ts', kind: 'calls' }]),
+      f('src/b.ts', [{ toFqn: 'src/imp-hub.ts', kind: 'imports' }, { toFqn: 'src/call-hub.ts', kind: 'calls' }]),
+      f('src/c.ts', [{ toFqn: 'src/call-hub.ts', kind: 'calls' }]),
+    ]);
+    store.resolveCrossFileLinks();
+    store.close();
+
+    const snap = await buildTurnZeroSnapshot(repo, { env });
+    assert.equal(snap.includes('Cargo.lock'), false, 'snapshot tree must skip Cargo.lock');
+    assert.equal(snap.includes('.pytest_cache'), false, 'snapshot tree must skip .pytest_cache');
+    assert.ok(snap.includes('hubs: imp-hub.ts (2)'), `expected import hub to win, got:\n${snap}`);
+    assert.equal(snap.includes('call-hub.ts'), false, 'call-only hub must not appear when import hubs exist');
   });
 });

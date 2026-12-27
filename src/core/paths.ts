@@ -322,7 +322,7 @@ export function inferLayer(relPath: string): string {
   if (isAllowedDocPath(lower)) return 'doc';
   if (/(?:^|\/)(?:openapi\.(?:ya?ml|json)|swagger\.json)$|\.(?:graphql|gql)$/.test(lower)) return 'api';
   if (
-    /(^|\/)(tests?|__tests__|spec)(\/|$)|\.(test|spec)\.[cm]?[tj]sx?$|_test\.go$|(^|\/)test_[^/]+\.py$|_test\.py$|test\.(?:php|kt|java)$/.test(
+    /(^|\/)(tests?|__tests__|spec)(\/|$)|\.(test|spec)\.[cm]?[tj]sx?$|_test\.go$|(^|\/)test_[^/]+\.py$|_test\.(?:py|cpp|cc|cxx|c|h|hpp|cu|rs|cs|kt|java|php)$|test\.(?:php|kt|java)$/.test(
       lower,
     )
   ) {

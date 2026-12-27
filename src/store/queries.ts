@@ -215,13 +215,23 @@ export function queryArea(store: BesraStore, target: string, maxBytes: number): 
     fan_in: number;
   }>;
 
+  const normSlug = norm.replace(/[-_]/g, '');
   const matched = files
     .filter((f) => {
       if (!norm) return true;
       const p = f.rel_path.toLowerCase();
-      return p.includes(norm) || f.layer.toLowerCase() === norm;
+      return (
+        p.includes(norm) ||
+        f.layer.toLowerCase() === norm ||
+        (normSlug.length >= 3 && p.replace(/[-_]/g, '').includes(normSlug))
+      );
     })
-    .sort((a, b) => Number(b.fan_in) - Number(a.fan_in) || a.rel_path.localeCompare(b.rel_path));
+    .sort(
+      (a, b) =>
+        (a.layer === 'test' ? 1 : 0) - (b.layer === 'test' ? 1 : 0) ||
+        Number(b.fan_in) - Number(a.fan_in) ||
+        a.rel_path.localeCompare(b.rel_path),
+    );
 
   if (matched.length === 0) {
     return `# Besra Area: ${target}\nNo indexed files matched "${target}".`;
@@ -2061,7 +2071,7 @@ export function queryAuto(
   if (q.includes('->')) return queryPath(store, q, Math.min(maxBytes, 1536));
 
   const lower = q.toLowerCase().replaceAll('\\', '/').replace(/^\.\//, '');
-  const fRow = store.db
+  let fRow = store.db
     .prepare(
       `SELECT id, rel_path, lang, loc, layer, parse_error FROM files
        WHERE lower(rel_path) = ? OR lower(rel_path) LIKE ?
@@ -2070,6 +2080,38 @@ export function queryAuto(
     .get(lower, `%/${lower}`, lower) as
     | { id: number; rel_path: string; lang: string; loc: number; layer: string; parse_error: string | null }
     | undefined;
+  if (!fRow && (lower.includes('-') || lower.includes('_'))) {
+    const normSlug = lower.replace(/[-_]/g, '');
+    if (normSlug.length >= 3) {
+      const candidates = store.db
+        .prepare(
+          `SELECT id, rel_path, lang, loc, layer, parse_error FROM files
+           WHERE replace(replace(lower(rel_path), '-', ''), '_', '') LIKE ?
+              OR replace(replace(lower(rel_path), '-', ''), '_', '') = ?
+           ORDER BY (layer != 'test') DESC, (layer != 'doc') DESC, length(rel_path) ASC
+           LIMIT 12`,
+        )
+        .all(`%/${normSlug}.%`, normSlug) as Array<{
+        id: number;
+        rel_path: string;
+        lang: string;
+        loc: number;
+        layer: string;
+        parse_error: string | null;
+      }>;
+      fRow = candidates.find((c) => {
+        const base = path.posix.basename(c.rel_path.toLowerCase());
+        const dot = base.indexOf('.');
+        const stem = (dot >= 0 ? base.slice(0, dot) : base).replace(/[-_]/g, '');
+        return stem === normSlug && c.layer !== 'test' && c.layer !== 'doc';
+      }) ?? candidates.find((c) => {
+        const base = path.posix.basename(c.rel_path.toLowerCase());
+        const dot = base.indexOf('.');
+        const stem = (dot >= 0 ? base.slice(0, dot) : base).replace(/[-_]/g, '');
+        return stem === normSlug;
+      });
+    }
+  }
 
   if (fRow) {
     const syms = store
@@ -2108,7 +2150,7 @@ export function queryAuto(
       `SELECT s.id, s.file_id, f.rel_path, s.name, s.kind, s.signature, s.start_line, s.end_line
        FROM symbols s JOIN files f ON f.id = s.file_id
        WHERE lower(s.fqn) = lower(?) OR lower(s.name) = lower(?)
-       ORDER BY (lower(s.fqn) = lower(?)) DESC, s.is_exported DESC LIMIT 1`,
+       ORDER BY (f.layer != 'test') DESC, (f.layer != 'doc') DESC, (lower(s.fqn) = lower(?)) DESC, s.is_exported DESC, f.rel_path ASC LIMIT 1`,
     )
     .get(q, q, q) as
     | { id: number; file_id: number; rel_path: string; name: string; kind: string; signature: string; start_line: number; end_line: number }

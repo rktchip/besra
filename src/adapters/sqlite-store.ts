@@ -504,18 +504,32 @@ export class BesraStore {
    */
   resolveCrossFileLinks(dirtyFileIds?: readonly number[], onProgress?: (done: number, total: number) => void): void {
     const updStmt = this.db.prepare('UPDATE edges SET to_file_id = ?, to_symbol_id = ? WHERE id = ?');
+    const langFamily = (lang: string): string => {
+      const l = lang.toLowerCase();
+      if (l === 'ts' || l === 'tsx' || l === 'js' || l === 'jsx' || l === 'vue' || l === 'svelte') return 'js';
+      if (l === 'c' || l === 'cpp') return 'c';
+      if (l === 'java' || l === 'kotlin') return 'jvm';
+      return l;
+    };
+    const isSameLangEdgeKind = (kind: string): boolean =>
+      kind === 'calls' || kind === 'extends' || kind === 'implements';
 
     if (dirtyFileIds && dirtyFileIds.length > 0) {
+      const fileLangById = new Map<number, string>();
+      for (const r of this.db.prepare('SELECT id, lang FROM files').all() as Array<{ id: number; lang: string }>) {
+        fileLangById.set(Number(r.id), r.lang);
+      }
       const ph = dirtyFileIds.map(() => '?').join(',');
       const edges = this.db
         .prepare(
-          `SELECT id, to_fqn, kind, to_file_id, to_symbol_id
+          `SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id
            FROM edges
            WHERE kind NOT IN ('queries_entity', 'mutates_entity')
              AND (from_file_id IN (${ph}) OR to_file_id IN (${ph}) OR to_file_id IS NULL)`,
         )
         .all(...dirtyFileIds, ...dirtyFileIds) as Array<{
         id: number;
+        from_file_id: number;
         to_fqn: string;
         kind: string;
         to_file_id: number | null;
@@ -524,8 +538,12 @@ export class BesraStore {
       if (edges.length === 0) return;
 
       const fileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
-      const symFqnStmt = this.db.prepare('SELECT id, file_id FROM symbols WHERE fqn = ? LIMIT 1');
-      const symNameStmt = this.db.prepare('SELECT id, file_id FROM symbols WHERE name = ? LIMIT 2');
+      const symFqnStmt = this.db.prepare(
+        'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.fqn = ? LIMIT 8',
+      );
+      const symNameStmt = this.db.prepare(
+        'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? LIMIT 12',
+      );
       const symNameInFileStmt = this.db.prepare('SELECT id FROM symbols WHERE file_id = ? AND name = ? LIMIT 1');
 
       const fileCache = new Map<string, number | null>();
@@ -538,19 +556,19 @@ export class BesraStore {
       };
       // Memoized lookups: the same callee/target recurs across edges; the statements
       // are indexed, but repeated round-trips still dominate on 300k+ edge repos.
-      const fqnCache = new Map<string, { id: number; file_id: number } | null>();
-      const getFqn = (fqn: string): { id: number; file_id: number } | null => {
+      const fqnCache = new Map<string, Array<{ id: number; file_id: number; lang: string }>>();
+      const getFqnHits = (fqn: string): Array<{ id: number; file_id: number; lang: string }> => {
         if (fqnCache.has(fqn)) return fqnCache.get(fqn)!;
-        const row = symFqnStmt.get(fqn) as { id: number; file_id: number } | undefined;
-        const hit = row ? { id: Number(row.id), file_id: Number(row.file_id) } : null;
-        fqnCache.set(fqn, hit);
-        return hit;
+        const rows = symFqnStmt.all(fqn) as Array<{ id: number; file_id: number; lang: string }>;
+        const hits = rows.map((r) => ({ id: Number(r.id), file_id: Number(r.file_id), lang: r.lang }));
+        fqnCache.set(fqn, hits);
+        return hits;
       };
-      const nameHitsCache = new Map<string, Array<{ id: number; file_id: number }>>();
-      const getNameHits = (name: string): Array<{ id: number; file_id: number }> => {
+      const nameHitsCache = new Map<string, Array<{ id: number; file_id: number; lang: string }>>();
+      const getNameHits = (name: string): Array<{ id: number; file_id: number; lang: string }> => {
         if (nameHitsCache.has(name)) return nameHitsCache.get(name)!;
-        const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number }>;
-        const hits = rows.map((r) => ({ id: Number(r.id), file_id: Number(r.file_id) }));
+        const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number; lang: string }>;
+        const hits = rows.map((r) => ({ id: Number(r.id), file_id: Number(r.file_id), lang: r.lang }));
         nameHitsCache.set(name, hits);
         return hits;
       };
@@ -584,15 +602,21 @@ export class BesraStore {
               if (anchorId !== null) toSymId = anchorId;
             }
           } else {
-            const byFqn = getFqn(rawTarget);
-            if (byFqn) {
-              toFileId = byFqn.file_id;
-              toSymId = byFqn.id;
+            const restrictLang = isSameLangEdgeKind(e.kind);
+            const srcFam = restrictLang ? langFamily(fileLangById.get(Number(e.from_file_id)) ?? '') : '';
+            const fqnHits = getFqnHits(rawTarget);
+            const compatFqn =
+              restrictLang && srcFam ? fqnHits.filter((h) => langFamily(h.lang) === srcFam) : fqnHits;
+            if (compatFqn.length > 0) {
+              toFileId = compatFqn[0]!.file_id;
+              toSymId = compatFqn[0]!.id;
             } else {
-              const byName = getNameHits(pathPart);
-              if (byName.length === 1) {
-                toFileId = byName[0]!.file_id;
-                toSymId = byName[0]!.id;
+              const nameHits = getNameHits(pathPart);
+              const compatName =
+                restrictLang && srcFam ? nameHits.filter((h) => langFamily(h.lang) === srcFam) : nameHits;
+              if (compatName.length === 1) {
+                toFileId = compatName[0]!.file_id;
+                toSymId = compatName[0]!.id;
               }
             }
           }
@@ -605,35 +629,45 @@ export class BesraStore {
       return;
     }
 
-    const fileRows = this.db.prepare('SELECT id, rel_path FROM files').all() as Array<{
+    const fileRows = this.db.prepare('SELECT id, rel_path, lang FROM files').all() as Array<{
       id: number;
       rel_path: string;
+      lang: string;
     }>;
     const fileIdByPath = new Map<string, number>();
+    const fileLangById = new Map<number, string>();
     for (const r of fileRows) {
-      fileIdByPath.set(r.rel_path, Number(r.id));
+      const id = Number(r.id);
+      fileIdByPath.set(r.rel_path, id);
+      fileLangById.set(id, r.lang);
     }
 
-    const symRows = this.db.prepare('SELECT id, file_id, fqn, name FROM symbols').all() as Array<{
+    const symRows = this.db
+      .prepare('SELECT s.id, s.file_id, s.fqn, s.name, f.lang FROM symbols s JOIN files f ON f.id = s.file_id')
+      .all() as Array<{
       id: number;
       file_id: number;
       fqn: string;
       name: string;
+      lang: string;
     }>;
-    const symByFqn = new Map<string, { id: number; fileId: number }>();
-    const symByName = new Map<string, { id: number; fileId: number }[]>();
+    const symByFqn = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
+    const symByName = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
     for (const r of symRows) {
-      const entry = { id: Number(r.id), fileId: Number(r.file_id) };
-      symByFqn.set(r.fqn, entry);
+      const entry = { id: Number(r.id), fileId: Number(r.file_id), lang: r.lang };
+      const fqnList = symByFqn.get(r.fqn) ?? [];
+      fqnList.push(entry);
+      symByFqn.set(r.fqn, fqnList);
       const list = symByName.get(r.name) ?? [];
       list.push(entry);
       symByName.set(r.name, list);
     }
 
     const edges = this.db
-      .prepare('SELECT id, to_fqn, kind, to_file_id, to_symbol_id FROM edges')
+      .prepare('SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id FROM edges')
       .all() as Array<{
       id: number;
+      from_file_id: number;
       to_fqn: string;
       kind: string;
       to_file_id: number | null;
@@ -662,15 +696,21 @@ export class BesraStore {
             if (symHit) toSymId = symHit.id;
           }
         } else {
-          const byFqn = symByFqn.get(rawTarget);
-          if (byFqn) {
-            toFileId = byFqn.fileId;
-            toSymId = byFqn.id;
+          const restrictLang = isSameLangEdgeKind(e.kind);
+          const srcFam = restrictLang ? langFamily(fileLangById.get(Number(e.from_file_id)) ?? '') : '';
+          const fqnHits = symByFqn.get(rawTarget) ?? [];
+          const compatFqn =
+            restrictLang && srcFam ? fqnHits.filter((h) => langFamily(h.lang) === srcFam) : fqnHits;
+          if (compatFqn.length > 0) {
+            toFileId = compatFqn[0]!.fileId;
+            toSymId = compatFqn[0]!.id;
           } else {
-            const byName = symByName.get(pathPart);
-            if (byName && byName.length === 1) {
-              toFileId = byName[0]!.fileId;
-              toSymId = byName[0]!.id;
+            const nameHits = symByName.get(pathPart) ?? [];
+            const compatName =
+              restrictLang && srcFam ? nameHits.filter((h) => langFamily(h.lang) === srcFam) : nameHits;
+            if (compatName.length === 1) {
+              toFileId = compatName[0]!.fileId;
+              toSymId = compatName[0]!.id;
             }
           }
         }

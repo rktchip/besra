@@ -198,7 +198,7 @@ function readPackageVersion(installDir) {
     const pkg = JSON.parse(fs.readFileSync(path.join(installDir, 'package.json'), 'utf8'));
     if (pkg && pkg.version) return String(pkg.version);
   } catch { /* fallback */ }
-  return '0.2.5';
+  return '0.2.6';
 }
 
 function readRulesText(installDir) {

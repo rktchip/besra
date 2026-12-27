@@ -445,7 +445,7 @@ function Remove-LegacyAntigravityEntries([string]$CfgRoot) {
 }
 
 function Read-BesraPackageVersion {
-  $plugVer = "0.2.5"
+  $plugVer = "0.2.6"
   $pkgPath = Join-Path $InstallDir "package.json"
   if (Test-Path $pkgPath) {
     try {

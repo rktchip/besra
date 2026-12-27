@@ -11,12 +11,25 @@ import * as fs from 'node:fs';
  */
 
 /** Path-type rank. Single source shared by the text (batch-search) and packet
- *  (search-packet) pathways so the two cannot drift. 0=code, 1=bench, 2=test, 3=doc. */
+ *  (search-packet) pathways so the two cannot drift. 0=active code, 1=secondary (bench/build/config/style/legacy), 2=test, 3=doc. */
 export function classifyPathRank(relPath: string): number {
   const p = relPath.replaceAll('\\', '/').toLowerCase();
   if (/(?:^|\/)(?:docs?|changelog|adr)\/|\.md$/i.test(p)) return 3;
-  if (/(?:^|\/)(?:tests?|__tests__|e2e|fixtures?)\/|\.(?:test|spec)\.[^.]+$/i.test(p) || /(?:^|\/)test_[^/]+$/i.test(p)) return 2;
-  if (/bench/i.test(p)) return 1;
+  if (
+    /(?:^|\/)(?:tests?|__tests__|e2e|fixtures?)\/|\.(?:test|spec)\.[^.]+$/i.test(p) ||
+    /(?:^|\/)test_[^/]+$/i.test(p) ||
+    /_test\.[^.]+$/i.test(p)
+  ) {
+    return 2;
+  }
+  if (
+    /bench/i.test(p) ||
+    /(?:^|\/)(?:cmake|docker|deploy|infra|ci|\.github|legacy)\//i.test(p) ||
+    /(?:^|\/)(?:dockerfile|makefile|cmakelists\.txt|justfile|rakefile|vagrantfile)$/i.test(p) ||
+    /\.(?:cmake|less|scss|sass|css|toml|ya?ml|json|ini|cfg|conf|xml|plist|properties|lock|txt|csv|svg)$/i.test(p)
+  ) {
+    return 1;
+  }
   return 0;
 }
 
