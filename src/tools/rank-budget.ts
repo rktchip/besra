@@ -17,6 +17,7 @@ export function classifyPathRank(relPath: string): number {
   if (/(?:^|\/)(?:docs?|changelog|adr)\/|\.md$/i.test(p)) return 3;
   if (
     /(?:^|\/)(?:tests?|__tests__|e2e|fixtures?)\/|\.(?:test|spec)\.[^.]+$/i.test(p) ||
+    /(?:^|\/)(?:tools|scripts)\/(?:checks?|tests?)\//i.test(p) ||
     /(?:^|\/)test_[^/]+$/i.test(p) ||
     /_test\.[^.]+$/i.test(p)
   ) {
@@ -24,7 +25,7 @@ export function classifyPathRank(relPath: string): number {
   }
   if (
     /bench/i.test(p) ||
-    /(?:^|\/)(?:cmake|docker|deploy|infra|ci|\.github|legacy|trash|stash|scratch)\//i.test(p) ||
+    /(?:^|\/)(?:cmake|docker|deploy|infra|ci|\.github|legacy|tools|trash|stash|scratch)\//i.test(p) ||
     /(?:^|\/)(?:dockerfile|makefile|cmakelists\.txt|justfile|rakefile|vagrantfile)$/i.test(p) ||
     /\.(?:cmake|less|scss|sass|css|toml|ya?ml|json|ini|cfg|conf|xml|plist|properties|lock|txt|csv|svg)$/i.test(p)
   ) {
@@ -58,7 +59,7 @@ export function queryTokens(pattern: string): string[] {
 }
 
 const ARCHIVE_BASE_RE = /changelog|archive|history/i;
-const ARCHIVE_PATH_RE = /(?:^|\/)(?:changelog|archive|history)(?:\/|\.)/i;
+const ARCHIVE_PATH_RE = /(?:^|\/)(?:changelog|archive|history|scratch|stash|trash)(?:\/|\.)/i;
 
 /**
  * Fast path-and-count score for pre-ranking truncated doc candidates discovered via

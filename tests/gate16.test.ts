@@ -10,7 +10,7 @@ import { buildTurnZeroSnapshot } from '../src/cli/session-start.js';
 import { execFileSync } from 'node:child_process';
 import { runBesraBench } from '../src/cli/bench.js';
 import { DEFAULT_IGNORE_DIRS, inferLayer } from '../src/core/paths.js';
-import { extractRuntimeManifest, formatRuntimeManifestLines } from '../src/extractors/manifest-extractor.js';
+import { extractRuntimeManifest, formatRuntimeManifestLines, formatSessionManifestLine } from '../src/extractors/manifest-extractor.js';
 import { queryCommunitiesAndGodNodes, recomputeCommunities } from '../src/store/communities.js';
 import { queryArea, queryAuto } from '../src/store/queries.js';
 
@@ -531,5 +531,71 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
     assert.equal(benchRes.exitCode, 0);
     assert.ok(benchRes.text.includes('arch_map:1') && benchRes.text.includes('batch_search:1'), benchRes.text);
     assert.equal(benchRes.text.includes('besra_arch_map'), false, benchRes.text);
+  });
+
+  it('nudges Turn-0 on mixed deploy, ranks tools/checks & scratch docs cleanly, strips agy-fast spills, and backfills rank-0 code in text search', async () => {
+    // 1. formatSessionManifestLine mixedDeploy vs non-mixed
+    const mixedLine = formatSessionManifestLine({
+      frameworks: ['next 15.0'],
+      scripts: { typecheck: 'tsc --noEmit' },
+      envExampleKeys: [],
+      envExampleFile: null,
+      conventions: [],
+      deploySignals: ['docker-compose (app)', 'Dockerfile', 'vercel.json'],
+      mixedDeploy: true,
+    });
+    assert.ok(mixedLine?.includes('deploy: mixed (docker-compose (app), Dockerfile, vercel.json; check git)'), mixedLine ?? '');
+
+    const singleLine = formatSessionManifestLine({
+      frameworks: ['next 15.0'],
+      scripts: { typecheck: 'tsc --noEmit' },
+      envExampleKeys: [],
+      envExampleFile: null,
+      conventions: [],
+      deploySignals: ['Dockerfile'],
+      mixedDeploy: false,
+    });
+    assert.equal(singleLine?.includes('deploy:'), false, singleLine ?? '');
+
+    // 2. tools/checks -> 2, tools/ -> 1, scripts/ -> 0, scratch docs penalized below docs/
+    assert.equal(classifyPathRank('tools/checks/equiv2.cjs'), 2);
+    assert.equal(classifyPathRank('tools/helper.js'), 1);
+    assert.equal(classifyPathRank('scripts/insert_data.py'), 0);
+    assert.ok(
+      scoreDoc('docs/DEVELOPMENT.md', ['vercel deploy'], ['vercel']) >
+        scoreDoc('scratch/notes/open-items.md', ['vercel deploy'], ['vercel']),
+    );
+
+    // 3. batch_search text/regex strips spill/tip lines and backfills rank-0 src/ files behind legacy/
+    const repo = mkTmp('besra-g16-text-bf-');
+    fs.mkdirSync(path.join(repo, 'legacy', 'css'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'app'), { recursive: true });
+    for (let i = 0; i < 4; i++) {
+      fs.writeFileSync(
+        path.join(repo, 'legacy', 'css', `old-${i}.less`),
+        Array.from({ length: 30 }, (_, j) => `.vercel-old-${i}-${j} { color: red; }`).join('\n'),
+        'utf8',
+      );
+    }
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app', 'route.ts'),
+      'export const runtime = "vercel-check";\n',
+      'utf8',
+    );
+    const res = await runBatchSearchTool({
+      cwd: repo,
+      queries: [
+        { type: 'regex', pattern: 'vercel', maxResults: 12 },
+        { type: 'glob', pattern: '*old*' },
+      ],
+    });
+    assert.equal(res.isError, false);
+    assert.equal(res.text.includes('... [Full output saved:'), false, res.text);
+    assert.equal(res.text.includes('... [tip: for broad scans'), false, res.text);
+    assert.ok(res.text.includes('src/app/route.ts'), `expected rank-0 backfill of src/app/route.ts, got:\n${res.text}`);
+    assert.ok(
+      res.text.indexOf('src/app/route.ts') < res.text.indexOf('legacy/css/'),
+      `expected src/app/route.ts before legacy/css/, got:\n${res.text}`,
+    );
   });
 });

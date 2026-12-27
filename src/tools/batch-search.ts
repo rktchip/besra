@@ -344,7 +344,11 @@ export async function runBatchSearchTool(
       withCiPattern.outputMode !== 'files_with_matches';
     // Over-fetch candidates slightly on multi-file content queries so serve paths outrank bench/test hits before slicing.
     const desiredMax = targetMaxPerQuery[idx] ?? 24;
-    const fetchMax = isContent ? Math.min(80, Math.max(48, desiredMax * 3)) : withCiPattern.maxResults ?? defaultBatchMaxResults;
+    const fetchMax = isContent
+      ? batchLen >= 3
+        ? Math.min(48, Math.max(28, desiredMax * 2))
+        : Math.min(80, Math.max(48, desiredMax * 3))
+      : withCiPattern.maxResults ?? defaultBatchMaxResults;
     const withCap =
       fetchMax !== undefined &&
       withCiPattern.outputMode !== 'count' &&
@@ -421,6 +425,11 @@ export async function runBatchSearchTool(
 
   for (const line of rawText.split('\n')) {
     const trimmed = line.trim();
+
+    // Strip upstream agy-fast spill/tip footer lines that leak noise into Besra's ranked output.
+    if (/^\.\.\.\s*\[(?:tip:\s*for broad scans|Full output saved:)/i.test(trimmed)) {
+      continue;
+    }
 
     // Always block secret .env / .env.local lines (never leak secrets).
     const secretHit = isSecretEnvFile(trimmed.split(':')[0] ?? '') || /(?:^|[\s"'\\/])\.env(?:\.(?!example\b|sample\b|template\b)[a-z0-9_-]+)?(?::|\s|$)/i.test(trimmed);
@@ -512,48 +521,21 @@ export async function runBatchSearchTool(
     // x maxLines) and compete only against each other — fixing rank-3 doc starvation.
     const qTokens = queryTokens(origPatterns[qIdx] ?? '');
     const docBlocks = blocks.filter((b) => isDocPath(b.relPath));
-    const rankedBlocks = blocks
-      .filter((b) => !isDocPath(b.relPath))
-      .map((b, i) => ({ b, i, rank: classifyPathRank(b.relPath) }))
-      .sort((a, b) => a.rank - b.rank || a.i - b.i)
-      .map((x) => x.b);
-
-    const targetMax = targetMaxPerQuery[qIdx] ?? 24;
-    const hasExplicitMax = typeof origQ?.maxResults === 'number';
-    const maxPerFile =
-      !hasExplicitMax && rankedBlocks.length > 1
-        ? Math.max(4, Math.ceil(targetMax / Math.min(rankedBlocks.length, 4)))
-        : Number.MAX_SAFE_INTEGER;
-
-    const kept: string[] = [];
-    const shownCounts = new Map<string, number>();
-    const hiddenCounts = new Map<string, number>();
-    let totalShown = 0;
-
-    for (const blk of rankedBlocks) {
-      const avail = targetMax - totalShown;
-      const takeLimit = avail <= 0 ? 0 : Math.min(blk.matchLines.length, avail, maxPerFile);
-      if (takeLimit > 0) {
-        const slice = blk.matchLines.slice(0, takeLimit);
-        kept.push(blk.headerLine, ...slice);
-        totalShown += takeLimit;
-        shownCounts.set(blk.relPath, takeLimit);
-        const rem = blk.matchLines.length - takeLimit + blk.omittedInBlock;
-        if (rem > 0) hiddenCounts.set(blk.relPath, (hiddenCounts.get(blk.relPath) ?? 0) + rem);
-      } else {
-        const rem = blk.matchLines.length + blk.omittedInBlock;
-        if (rem > 0) hiddenCounts.set(blk.relPath, (hiddenCounts.get(blk.relPath) ?? 0) + rem);
-      }
-    }
-
+    const codeBlocks = blocks.filter((b) => !isDocPath(b.relPath));
     const docByPath = new Map<string, ParsedFileBlock>();
     for (const blk of docBlocks) {
       docByPath.set(blk.relPath.replaceAll('\\', '/'), blk);
     }
+    const codeByPath = new Map<string, ParsedFileBlock>();
+    for (const blk of codeBlocks) {
+      codeByPath.set(blk.relPath.replaceAll('\\', '/'), blk);
+    }
 
-    // If ripgrep itself hit the fetch cap, do a single quick `count` query so hidden files
-    // are never silent — and backfill truncated doc candidates so the reserved Docs bucket
-    // cannot be starved by ripgrep's fetch limit.
+    const hiddenCounts = new Map<string, number>();
+    const countFullMap = new Map<string, number>();
+
+    // If ripgrep itself hit the fetch cap, run `count` BEFORE slicing so rank-0 active code
+    // and reserved docs cannot be starved behind alphabetically earlier legacy/tools hits.
     if (sawTruncated && safeQ && (safeQ.type === 'text' || safeQ.type === 'regex')) {
       try {
         const countRes = await runBatchSearch(
@@ -565,6 +547,7 @@ export async function runBatchSearchTool(
           allowNativeBinary ? undefined : { forceNodeFallback: true },
         );
         const missedDocCandidates: Array<{ relPath: string; count: number }> = [];
+        const missedCodeCandidates: Array<{ relPath: string; count: number }> = [];
         for (const cl of countRes.text.split('\n')) {
           const trimmed = cl.trim();
           if (!trimmed || trimmed.startsWith('##') || trimmed.startsWith('...') || trimmed.startsWith('[')) continue;
@@ -586,18 +569,36 @@ export async function runBatchSearchTool(
             }
             continue;
           }
-          const alreadyShown = shownCounts.get(rel) ?? 0;
-          if (fullCnt > alreadyShown) {
-            hiddenCounts.set(rel, fullCnt - alreadyShown);
+          countFullMap.set(rel, fullCnt);
+          if (classifyPathRank(rel) === 0 && !codeByPath.has(rel)) {
+            missedCodeCandidates.push({ relPath: rel, count: fullCnt });
+          }
+        }
+        const rawPattern = origQ?.pattern ?? origPatterns[qIdx] ?? '';
+        const isRegexQ = origQ?.type !== 'text';
+        const caseSensQ = Boolean(origQ?.caseSensitive);
+        if (missedCodeCandidates.length > 0) {
+          missedCodeCandidates.sort((a, b) => b.count - a.count || a.relPath.localeCompare(b.relPath));
+          const CODE_BACKFILL_CAP = 6;
+          for (let i = 0; i < Math.min(missedCodeCandidates.length, CODE_BACKFILL_CAP); i++) {
+            const cand = missedCodeCandidates[i]!;
+            const hits = scanDocFileMatches(path.join(cwd, cand.relPath), rawPattern, isRegexQ, caseSensQ, 10, false);
+            if (hits.length > 0) {
+              const blk: ParsedFileBlock = {
+                relPath: cand.relPath,
+                headerLine: cand.relPath,
+                matchLines: hits.map((h) => `  ${h.line}: ${h.text}`),
+                omittedInBlock: Math.max(0, cand.count - hits.length),
+              };
+              codeBlocks.push(blk);
+              codeByPath.set(cand.relPath, blk);
+            }
           }
         }
         if (missedDocCandidates.length > 0) {
           missedDocCandidates.sort(
             (a, b) => scoreDocPath(b.relPath, b.count, qTokens) - scoreDocPath(a.relPath, a.count, qTokens) || a.relPath.localeCompare(b.relPath),
           );
-          const rawPattern = origQ?.pattern ?? origPatterns[qIdx] ?? '';
-          const isRegexQ = origQ?.type !== 'text';
-          const caseSensQ = Boolean(origQ?.caseSensitive);
           const BACKFILL_CAP = 8;
           for (let i = 0; i < missedDocCandidates.length; i++) {
             const cand = missedDocCandidates[i]!;
@@ -621,6 +622,45 @@ export async function runBatchSearchTool(
         }
       } catch {
         // ignore secondary count failure
+      }
+    }
+
+    const rankedBlocks = codeBlocks
+      .map((b, i) => ({ b, i, rank: classifyPathRank(b.relPath) }))
+      .sort((a, b) => a.rank - b.rank || a.i - b.i)
+      .map((x) => x.b);
+
+    const targetMax = targetMaxPerQuery[qIdx] ?? 24;
+    const hasExplicitMax = typeof origQ?.maxResults === 'number';
+    const maxPerFile =
+      !hasExplicitMax && rankedBlocks.length > 1
+        ? Math.max(4, Math.ceil(targetMax / Math.min(rankedBlocks.length, 4)))
+        : Number.MAX_SAFE_INTEGER;
+
+    const kept: string[] = [];
+    const shownCounts = new Map<string, number>();
+    let totalShown = 0;
+
+    for (const blk of rankedBlocks) {
+      const avail = targetMax - totalShown;
+      const takeLimit = avail <= 0 ? 0 : Math.min(blk.matchLines.length, avail, maxPerFile);
+      if (takeLimit > 0) {
+        const slice = blk.matchLines.slice(0, takeLimit);
+        kept.push(blk.headerLine, ...slice);
+        totalShown += takeLimit;
+        shownCounts.set(blk.relPath, takeLimit);
+        const rem = blk.matchLines.length - takeLimit + blk.omittedInBlock;
+        if (rem > 0) hiddenCounts.set(blk.relPath, (hiddenCounts.get(blk.relPath) ?? 0) + rem);
+      } else {
+        const rem = blk.matchLines.length + blk.omittedInBlock;
+        if (rem > 0) hiddenCounts.set(blk.relPath, (hiddenCounts.get(blk.relPath) ?? 0) + rem);
+      }
+    }
+
+    for (const [rel, fullCnt] of countFullMap.entries()) {
+      const alreadyShown = shownCounts.get(rel) ?? 0;
+      if (fullCnt > alreadyShown) {
+        hiddenCounts.set(rel, fullCnt - alreadyShown);
       }
     }
 

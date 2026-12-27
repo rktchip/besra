@@ -326,6 +326,9 @@ export function formatSessionManifestLine(m: RuntimeManifest): string | null {
   if (m.frameworks.length > 0) parts.push(`deps: ${m.frameworks.slice(0, 4).join(', ')}`);
   if (m.scripts.test) parts.push(`test: ${m.scripts.test}`);
   else if (m.scripts.typecheck) parts.push(`typecheck: ${m.scripts.typecheck}`);
+  if (m.mixedDeploy && m.deploySignals.length > 0) {
+    parts.push(`deploy: mixed (${m.deploySignals.join(', ')}; check git)`);
+  }
   return parts.length > 0 ? parts.join(' | ') : null;
 }
 
