@@ -7,8 +7,10 @@ import { runBatchSearchTool } from '../src/tools/batch-search.js';
 import { allocateDocsBucket, classifyPathRank, queryTokens, renderDocsBlock, scoreDoc } from '../src/tools/rank-budget.js';
 import { openRepoStore, closeAllStores } from '../src/adapters/sqlite-store.js';
 import { buildTurnZeroSnapshot } from '../src/cli/session-start.js';
-import { inferLayer } from '../src/core/paths.js';
-import { extractRuntimeManifest } from '../src/extractors/manifest-extractor.js';
+import { execFileSync } from 'node:child_process';
+import { runBesraBench } from '../src/cli/bench.js';
+import { DEFAULT_IGNORE_DIRS, inferLayer } from '../src/core/paths.js';
+import { extractRuntimeManifest, formatRuntimeManifestLines } from '../src/extractors/manifest-extractor.js';
 import { queryCommunitiesAndGodNodes, recomputeCommunities } from '../src/store/communities.js';
 import { queryArea, queryAuto } from '../src/store/queries.js';
 
@@ -453,5 +455,81 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
     assert.ok(card.includes('src/dense/internal.hpp'), `expected C++ class Model, got:\n${card}`);
     assert.equal(card.includes('topbar.js'), false, `must not pick unexported JS helper over exported C++ class:\n${card}`);
     store.close();
+  });
+
+  it('promotes kind->type, rewrites bare git search, ignores trash/.pbdev, falls back on unindexed config files, and detects mixed deploy signals', async () => {
+    // 1. Ignore dirs & secondary rank
+    assert.equal(DEFAULT_IGNORE_DIRS.has('trash'), true);
+    assert.equal(DEFAULT_IGNORE_DIRS.has('.pbdev'), true);
+    assert.equal(classifyPathRank('stash/old.ts'), 1);
+    assert.equal(classifyPathRank('scratch/note.ts'), 1);
+
+    // 2. Temp git repo with unindexed vercel.json + Dockerfile + docker-compose.yml + secret .env
+    const repo = mkTmp('besra-g16-benchfixes-');
+    const dataDir = mkTmp('besra-g16-benchfixes-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const hello = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'vercel.json'), '{"framework":"nextjs"}\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'Dockerfile'), 'FROM node:22-slim\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'docker-compose.yml'), 'services:\n  pocketbase:\n    image: pb\n  app:\n    build: .\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.env'), 'SECRET=topsecret\n', 'utf8');
+
+    execFileSync('git', ['-C', repo, 'init'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repo, 'add', 'vercel.json', 'Dockerfile', 'docker-compose.yml', 'src/app.ts'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repo, 'commit', '-m', 'Add Dockerfile for coolify deploy'], { stdio: 'ignore' });
+
+    // kind->type promotion
+    const kindRes = await runBatchSearchTool({
+      cwd: repo,
+      queries: [{ kind: 'glob', pattern: '*.ts' } as unknown as { type: 'glob'; pattern: string }],
+    });
+    assert.equal(kindRes.isError, false);
+    assert.ok(kindRes.text.includes('src/app.ts'), kindRes.text);
+
+    // bare git search rewrite + mutating rejection
+    const gitSearch = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'git', pattern: 'coolify' }] });
+    assert.equal(gitSearch.text.includes('ERROR:'), false, gitSearch.text);
+    assert.ok(gitSearch.text.includes('Add Dockerfile for coolify deploy'), gitSearch.text);
+
+    const gitMut = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'git', pattern: 'reset --hard' }] });
+    assert.ok(gitMut.text.includes('ERROR:'), `mutating git command must be rejected:\n${gitMut.text}`);
+
+    // Unindexed config file card & secret .env refusal
+    const store = openRepoStore(repo, { env });
+    const cfgCard = queryAuto(store, repo, 'vercel.json', 2048);
+    assert.ok(cfgCard.includes('config/unindexed'), cfgCard);
+    assert.ok(cfgCard.includes('"framework":"nextjs"'), cfgCard);
+    assert.ok(cfgCard.includes('Add Dockerfile for coolify deploy'), cfgCard);
+    const envCard = queryAuto(store, repo, '.env', 2048);
+    assert.equal(envCard.includes('topsecret'), false, '.env must never be previewed');
+    store.close();
+
+    // Mixed deploy signals
+    const manifest = extractRuntimeManifest(repo);
+    const mLines = formatRuntimeManifestLines(manifest).join('\n');
+    assert.equal(manifest.mixedDeploy, true);
+    assert.ok(
+      mLines.includes('Deploy: docker-compose (pocketbase, app), Dockerfile, vercel.json (mixed deploy configs — check git log to confirm active target)'),
+      mLines,
+    );
+
+    // Double-prefix bench normalization (mcp_besra_besra_arch_map -> arch_map)
+    const txDir = mkTmp('besra-g16-bench-tx-');
+    const logDir = path.join(txDir, '.system_generated', 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 0, output_tokens: 10, tool_calls: [{ name: 'mcp_besra_besra_arch_map', args: { cwd: repo } }, { name: 'mcp_besra_besra_batch_search', args: { cwd: repo, queries: [] } }] }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const benchRes = await runBesraBench(['--compare', txDir, txDir]);
+    assert.equal(benchRes.exitCode, 0);
+    assert.ok(benchRes.text.includes('arch_map:1') && benchRes.text.includes('batch_search:1'), benchRes.text);
+    assert.equal(benchRes.text.includes('besra_arch_map'), false, benchRes.text);
   });
 });

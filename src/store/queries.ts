@@ -5,6 +5,7 @@ import type { BesraStore } from '../adapters/sqlite-store.js';
 import { computeRepoTreeStamp } from '../checks/engine.js';
 import { packCardSections, type CardSection } from '../core/budget.js';
 import { detectRepoStacks } from '../core/config.js';
+import { isSecretEnvFile, resolveSafeRepoPath } from '../core/paths.js';
 import { getCachedActiveProviders } from '../extractors/entities/registry.js';
 import { extractRuntimeManifest, formatRuntimeManifestLines } from '../extractors/manifest-extractor.js';
 import { normalizeEntityName, type ExtractedEntityField } from '../extractors/protocol.js';
@@ -2056,6 +2057,66 @@ function queryDirectCallers(
     .all(fileId, fileId, limit) as Array<{ rel_path: string; kind: string }>;
 }
 
+const SECRET_KEY_EXT_RE = /\.(?:pem|key|p12|pfx|jks|keystore)$/i;
+
+function queryUnindexedFileCard(repoRoot: string, rawTarget: string, maxBytes: number): string | null {
+  let absPath: string;
+  try {
+    absPath = resolveSafeRepoPath(repoRoot, rawTarget);
+  } catch {
+    return null;
+  }
+  const relPath = path.relative(repoRoot, absPath).replaceAll('\\', '/');
+  if (!relPath || relPath.startsWith('..') || isSecretEnvFile(relPath) || SECRET_KEY_EXT_RE.test(relPath)) {
+    return null;
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(absPath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size > 512 * 1024) return null;
+  let buf: Buffer;
+  try {
+    buf = fs.readFileSync(absPath);
+  } catch {
+    return null;
+  }
+  if (buf.includes(0)) return null;
+  const lines = buf.toString('utf8').split(/\r?\n/);
+  const preview: string[] = [];
+  for (let i = 0; i < lines.length && preview.length < 25; i++) {
+    const t = lines[i]!.trimEnd();
+    if (!t.trim()) continue;
+    preview.push(`L${i + 1}: ${t.slice(0, 120)}`);
+  }
+  const gitLines: string[] = [];
+  if (fs.existsSync(path.join(repoRoot, '.git'))) {
+    try {
+      const logOut = execFileSync(
+        'git',
+        ['-C', repoRoot, 'log', '-n', '5', '--format=%h %cs %s', '--', relPath],
+        { encoding: 'utf8', timeout: 800, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      for (const ln of logOut.split(/\r?\n/)) {
+        const trimmed = ln.trim();
+        if (trimmed) gitLines.push(`- ${trimmed.slice(0, 120)}`);
+      }
+    } catch {
+      // ignore git errors
+    }
+  }
+  return packCardSections(
+    `# Besra Auto: ${relPath} (config/unindexed, ${lines.length}L)`,
+    [
+      { heading: 'Preview', priority: 1, minLines: Math.min(preview.length, 6), lines: preview },
+      { heading: 'Recent Git History', priority: 2, minLines: Math.min(gitLines.length, 2), lines: gitLines },
+    ],
+    maxBytes,
+  );
+}
+
 /**
  * Smart zero-choice composite card: resolves path (`A -> B`), file, entity, symbol, or area/docs
  * into a single <= 2.5 KB view with 1-hop impact, docs, and linked tests.
@@ -2134,6 +2195,10 @@ export function queryAuto(
       maxBytes,
     );
   }
+
+  // Non-code config/data file fallback (e.g. vercel.json, Dockerfile, adapters/chatgpt.toml)
+  const unindexedCard = queryUnindexedFileCard(repoRoot, q, maxBytes);
+  if (unindexedCard) return unindexedCard;
 
   // Entity match (only when DB/ORM providers detected)
   if (getCachedActiveProviders(store, repoRoot).length > 0) {

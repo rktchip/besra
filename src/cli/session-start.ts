@@ -28,6 +28,8 @@ const MAX_SNAPSHOT_BYTES = 1380;
 const TREE_SKIP_DIRS = new Set([
   '.git',
   '.besra',
+  '.pbdev',
+  'trash',
   '.cursor',
   '.gemini',
   '.claude',

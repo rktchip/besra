@@ -38,7 +38,7 @@ interface AdoptionMetrics {
   toolCounts: Record<string, number>;
 }
 
-const BESRA_TOOL_RE = /^(?:mcp__besra__)?(?:arch_map|batch_search|read_slices|apply_edits|run_checks)$/i;
+const BESRA_TOOL_RE = /^(?:mcp_+(?:besra_+)+)?(?:arch_map|batch_search|read_slices|apply_edits|run_checks)$/i;
 const RAW_FALLBACK_RE = /^(?:read|read_file|view_file|grep|grep_search|glob|bash|run_command)$/i;
 
 function unquoteArg(val: unknown): string {
@@ -203,7 +203,7 @@ function scanAntigravityAdoption(paths: readonly string[]): AdoptionMetrics {
             toolCounts[tn] = (toolCounts[tn] ?? 0) + 1;
           } else {
             eagerBesraCalls++;
-            const tn = name.replace(/^mcp_besra_/i, '');
+            const tn = name.replace(/^mcp_(?:besra_)+/i, '');
             toolCounts[tn] = (toolCounts[tn] ?? 0) + 1;
           }
         } else if (kind === 'fallback') {

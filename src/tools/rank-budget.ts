@@ -24,7 +24,7 @@ export function classifyPathRank(relPath: string): number {
   }
   if (
     /bench/i.test(p) ||
-    /(?:^|\/)(?:cmake|docker|deploy|infra|ci|\.github|legacy)\//i.test(p) ||
+    /(?:^|\/)(?:cmake|docker|deploy|infra|ci|\.github|legacy|trash|stash|scratch)\//i.test(p) ||
     /(?:^|\/)(?:dockerfile|makefile|cmakelists\.txt|justfile|rakefile|vagrantfile)$/i.test(p) ||
     /\.(?:cmake|less|scss|sass|css|toml|ya?ml|json|ini|cfg|conf|xml|plist|properties|lock|txt|csv|svg)$/i.test(p)
   ) {

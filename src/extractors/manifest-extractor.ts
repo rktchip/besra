@@ -17,6 +17,8 @@ export interface RuntimeManifest {
   envExampleKeys: string[];
   envExampleFile: string | null;
   conventions: string[];
+  deploySignals: string[];
+  mixedDeploy: boolean;
 }
 
 const MAJOR_MINOR_RE = /(\d+)\.(\d+)/;
@@ -53,6 +55,9 @@ function collectManifestDirs(repoRoot: string): string[] {
 
 const manifestCache = new Map<string, { fingerprint: string; value: RuntimeManifest }>();
 
+const DEPLOY_CONTAINER_COMPOSE_FILES = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'] as const;
+const DEPLOY_PAAS_FILES = ['vercel.json', 'netlify.toml', 'fly.toml', 'render.yaml', 'railway.json', 'wrangler.toml'] as const;
+
 function computeManifestFingerprint(dirs: readonly string[]): string {
   const probeFiles = [
     'package.json',
@@ -61,6 +66,9 @@ function computeManifestFingerprint(dirs: readonly string[]): string {
     'go.mod',
     'Cargo.toml',
     'CMakeLists.txt',
+    'Dockerfile',
+    ...DEPLOY_CONTAINER_COMPOSE_FILES,
+    ...DEPLOY_PAAS_FILES,
     ...ALLOWED_ENV_EXAMPLE_NAMES,
   ];
   const parts: string[] = [];
@@ -243,7 +251,47 @@ export function extractRuntimeManifest(repoRoot: string): RuntimeManifest {
     conventions.push('test=node:test');
   }
 
-  const result: RuntimeManifest = { frameworks, scripts, envExampleKeys, envExampleFile, conventions };
+  const deploySignals: string[] = [];
+  let hasContainer = false;
+  let hasPaas = false;
+  for (const cf of DEPLOY_CONTAINER_COMPOSE_FILES) {
+    const p = path.join(repoRoot, cf);
+    if (!fs.existsSync(p)) continue;
+    hasContainer = true;
+    const svcs: string[] = [];
+    try {
+      const lines = fs.readFileSync(p, 'utf8').split(/\r?\n/);
+      let inServices = false;
+      for (const ln of lines) {
+        if (/^services:\s*$/.test(ln)) {
+          inServices = true;
+          continue;
+        }
+        if (inServices) {
+          if (/^[A-Za-z0-9_-]+:/.test(ln)) break;
+          const m = /^  ([A-Za-z0-9_.-]+):\s*$/.exec(ln);
+          if (m?.[1] && svcs.length < 6) svcs.push(m[1]);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    deploySignals.push(svcs.length > 0 ? `docker-compose (${svcs.join(', ')})` : 'docker-compose');
+    break;
+  }
+  if (fs.existsSync(path.join(repoRoot, 'Dockerfile'))) {
+    hasContainer = true;
+    deploySignals.push('Dockerfile');
+  }
+  for (const pf of DEPLOY_PAAS_FILES) {
+    if (fs.existsSync(path.join(repoRoot, pf))) {
+      hasPaas = true;
+      deploySignals.push(pf);
+    }
+  }
+  const mixedDeploy = hasContainer && hasPaas;
+
+  const result: RuntimeManifest = { frameworks, scripts, envExampleKeys, envExampleFile, conventions, deploySignals, mixedDeploy };
   manifestCache.set(repoRoot, { fingerprint, value: result });
   return result;
 }
@@ -264,6 +312,11 @@ export function formatRuntimeManifestLines(m: RuntimeManifest): string[] {
   }
   if (m.conventions.length > 0) {
     lines.push(`- Conventions: ${m.conventions.join(', ')}`);
+  }
+  if (m.deploySignals.length > 0) {
+    lines.push(
+      `- Deploy: ${m.deploySignals.join(', ')}${m.mixedDeploy ? ' (mixed deploy configs — check git log to confirm active target)' : ''}`,
+    );
   }
   return lines;
 }

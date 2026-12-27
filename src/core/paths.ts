@@ -71,6 +71,8 @@ export const DEFAULT_IGNORE_DIRS: ReadonlySet<string> = new Set([
   '.nuxt',
   'coverage',
   '.besra',
+  '.pbdev',
+  'trash',
   '__pycache__',
   '.venv',
   'target',

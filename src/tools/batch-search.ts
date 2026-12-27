@@ -92,7 +92,25 @@ function extractLinePath(line: string, cwd: string): string | null {
 }
 
 const DEFAULT_RG_EXCLUDE_GLOB =
-  '!{pb_data/**,.env,.env.local,.env.production,.env.development,*.min.js,*.min.css,*.bundle.js,package-lock.json,yarn.lock,pnpm-lock.yaml,composer.lock,Cargo.lock,poetry.lock,uv.lock,go.sum,Podfile.lock,*.png,*.jpg,*.jpeg,*.gif,*.ico,*.webp,*.woff,*.woff2,*.ttf,*.eot,*.pdf,*.zip,*.mp4,*.mp3}';
+  '!{pb_data/**,trash/**,.pbdev/**,tsconfig.tsbuildinfo,.env,.env.local,.env.production,.env.development,*.min.js,*.min.css,*.bundle.js,package-lock.json,yarn.lock,pnpm-lock.yaml,composer.lock,Cargo.lock,poetry.lock,uv.lock,go.sum,Podfile.lock,*.png,*.jpg,*.jpeg,*.gif,*.ico,*.webp,*.woff,*.woff2,*.ttf,*.eot,*.pdf,*.zip,*.mp4,*.mp3}';
+
+const PROMOTABLE_QUERY_TYPES = new Set([
+  'text', 'regex', 'rg', 'grep', 'ripgrep', 'glob', 'git',
+  'packet', 'intent', 'definition_of', 'callers_of', 'callees_of',
+  'writers_of', 'readers_of', 'fills_of',
+]);
+
+const READONLY_GIT_SUBCOMMANDS = new Set([
+  'status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'ls-files', 'ls-tree',
+  'blame', 'shortlog', 'describe', 'tag', 'remote', 'grep', 'rev-list', 'cat-file',
+]);
+
+const MUTATING_GIT_SUBCOMMANDS = new Set([
+  'add', 'am', 'apply', 'bisect', 'checkout', 'cherry-pick', 'clean', 'clone',
+  'commit', 'config', 'fetch', 'gc', 'init', 'merge', 'mv', 'pull', 'push',
+  'rebase', 'reflog', 'reset', 'restore', 'revert', 'rm', 'stash', 'submodule',
+  'switch', 'worktree',
+]);
 
 const BINARY_MEDIA_RE = /\.(?:png|jpe?g|gif|ico|webp|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
 
@@ -206,10 +224,20 @@ export async function runBatchSearchTool(
   };
 
   for (let i = 0; i < rawList.length; i++) {
-    const q = rawList[i] as BesraQueryInput | undefined;
-    if (!q || typeof q !== 'object') {
+    const rawQ = rawList[i] as BesraQueryInput | undefined;
+    if (!rawQ || typeof rawQ !== 'object') {
       rgIndices.push(i);
       continue;
+    }
+    let q: BesraQueryInput = rawQ;
+    if (
+      (!q.type || (typeof q.type === 'string' && !q.type.trim())) &&
+      typeof q.kind === 'string' &&
+      PROMOTABLE_QUERY_TYPES.has(q.kind.trim().toLowerCase())
+    ) {
+      const { kind: promotedKind, ...rest } = q;
+      q = { ...rest, type: promotedKind.trim().toLowerCase() as BesraQueryType };
+      rawList[i] = q;
     }
     const rawT = typeof q.type === 'string' ? q.type.toLowerCase() : '';
     const effectiveType = input.packet && (rawT === 'text' || rawT === 'regex' || rawT === 'rg' || !rawT)
@@ -281,6 +309,14 @@ export async function runBatchSearchTool(
       nextQ.type === 'glob' && isPlaceholderPat && rawGlob && rawGlob !== '*' && rawGlob !== '**/*'
         ? { ...nextQ, pattern: rawGlob, glob: undefined }
         : nextQ;
+    if (withPattern.type === 'git' && rawPat && !rawPat.startsWith('-') && !/&&|\|\||[;|]/.test(rawPat)) {
+      const tokens = rawPat.split(/\s+/);
+      const firstTok = (tokens[0] === 'git' ? tokens[1] : tokens[0])?.toLowerCase() ?? '';
+      if (firstTok && !READONLY_GIT_SUBCOMMANDS.has(firstTok) && !MUTATING_GIT_SUBCOMMANDS.has(firstTok)) {
+        const quotedTerm = rawPat.includes(' ') ? `"${rawPat.replaceAll('"', '\\"')}"` : rawPat;
+        return { ...withPattern, pattern: `log --oneline -n 15 -i --grep=${quotedTerm}` };
+      }
+    }
     return withPattern.type === 'glob' && withPattern.caseSensitive === undefined
       ? { ...withPattern, caseSensitive: false }
       : withPattern;
