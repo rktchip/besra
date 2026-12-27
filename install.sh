@@ -213,8 +213,29 @@ function readRulesText(installDir) {
   return '# Besra Rules\n\n1. Call `mcp_besra_*` when eager (pass `cwd`).\n2. Start with `arch_map()` or `arch_map({ target })` before reading files.\n3. Verify edits with `run_checks({ affectedTests:true })`.\n4. Never read `.env`/`.env.local` or weaken `.besra.json`.\n';
 }
 
+function resolveLogoPath(installDir) {
+  for (const p of [path.join(installDir, 'assets', 'logo.png'), path.join(installDir, 'dist', 'assets', 'logo.png')]) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function copyLogoIfChanged(logoSrc, dstPath) {
+  if (!logoSrc) return false;
+  fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+  const next = fs.readFileSync(logoSrc);
+  if (fs.existsSync(dstPath)) {
+    try {
+      if (fs.readFileSync(dstPath).equals(next)) return false;
+    } catch { /* overwrite */ }
+  }
+  fs.writeFileSync(dstPath, next);
+  return true;
+}
+
 function installAgent(d, serverArgs) {
   const installDir = path.resolve(path.dirname(entry), '..', '..');
+  const logoSrc = resolveLogoPath(installDir);
   if (d.id === 'antigravity') {
     const cfgRoot = path.dirname(d.cfg);
     const pluginDir = path.join(cfgRoot, 'plugins', 'besra');
@@ -224,12 +245,14 @@ function installAgent(d, serverArgs) {
       displayName: 'Besra',
       version: readPackageVersion(installDir),
       description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+      ...(logoSrc ? { logo: 'assets/logo.png' } : {}),
       author: { name: 'rktchip', url: 'https://github.com/rktchip' },
       homepage: 'https://github.com/rktchip/besra',
       repository: 'https://github.com/rktchip/besra',
       license: 'MIT',
     };
     if (writeIfChanged(path.join(pluginDir, 'plugin.json'), JSON.stringify(manifest, null, 2) + '\n')) changed = true;
+    if (copyLogoIfChanged(logoSrc, path.join(pluginDir, 'assets', 'logo.png'))) changed = true;
     const eagerTools = {
       arch_map: { eager: true },
       batch_search: { eager: true },
@@ -270,12 +293,14 @@ function installAgent(d, serverArgs) {
       name: 'besra',
       version: readPackageVersion(installDir),
       description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+      ...(logoSrc ? { icon: 'assets/logo.png' } : {}),
       author: { name: 'rktchip', url: 'https://github.com/rktchip' },
       homepage: 'https://github.com/rktchip/besra',
       repository: 'https://github.com/rktchip/besra',
       license: 'MIT',
     };
     if (writeIfChanged(path.join(pluginDir, '.claude-plugin', 'plugin.json'), JSON.stringify(manifest, null, 2) + '\n')) changed = true;
+    if (copyLogoIfChanged(logoSrc, path.join(pluginDir, 'assets', 'logo.png'))) changed = true;
     if (writeIfChanged(path.join(pluginDir, '.mcp.json'), JSON.stringify({ mcpServers: { besra: { command: 'node', args: serverArgs } } }, null, 2) + '\n')) changed = true;
     const hooksObj = { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `node --no-warnings=ExperimentalWarning "${entry}" session-start --format claude` }] }] } };
     if (writeIfChanged(path.join(pluginDir, 'hooks', 'hooks.json'), JSON.stringify(hooksObj, null, 2) + '\n')) changed = true;
@@ -292,12 +317,14 @@ function installAgent(d, serverArgs) {
       displayName: 'Besra',
       version: readPackageVersion(installDir),
       description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+      ...(logoSrc ? { logo: './assets/logo.png' } : {}),
       author: { name: 'rktchip', url: 'https://github.com/rktchip' },
       homepage: 'https://github.com/rktchip/besra',
       repository: 'https://github.com/rktchip/besra',
       license: 'MIT',
     };
     if (writeIfChanged(path.join(pluginDir, '.cursor-plugin', 'plugin.json'), JSON.stringify(manifest, null, 2) + '\n')) changed = true;
+    if (copyLogoIfChanged(logoSrc, path.join(pluginDir, 'assets', 'logo.png'))) changed = true;
     if (writeIfChanged(path.join(pluginDir, 'mcp.json'), JSON.stringify({ mcpServers: { besra: { command: 'node', args: serverArgs } } }, null, 2) + '\n')) changed = true;
     const ruleMd = `---\ndescription: Besra architecture and editing rules\nalwaysApply: true\n---\n\n${readRulesText(installDir)}`;
     if (writeIfChanged(path.join(pluginDir, 'rules', 'besra.mdc'), ruleMd)) changed = true;

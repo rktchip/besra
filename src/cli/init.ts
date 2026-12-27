@@ -271,12 +271,45 @@ function removeLegacyJsonServer(
   }
 }
 
-function basePluginManifest(displayName?: string): Record<string, unknown> {
+function resolveLogoSourcePath(): string | null {
+  const candidates = [
+    path.resolve(import.meta.dirname, '..', '..', 'assets', 'logo.png'),
+    path.resolve(import.meta.dirname, '..', '..', '..', 'assets', 'logo.png'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function copyBinaryIfChanged(
+  srcPath: string,
+  dstPath: string,
+  client: ConcreteBesraClient,
+): InitFileAction {
+  fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+  const next = fs.readFileSync(srcPath);
+  const existed = fs.existsSync(dstPath);
+  if (existed) {
+    try {
+      const prev = fs.readFileSync(dstPath);
+      if (prev.equals(next)) return { client, path: dstPath, action: 'kept' };
+    } catch {
+      // overwrite unreadable file
+    }
+  }
+  fs.writeFileSync(dstPath, next);
+  return { client, path: dstPath, action: existed ? 'updated' : 'created' };
+}
+
+function basePluginManifest(opts?: { displayName?: string; logo?: string; icon?: string }): Record<string, unknown> {
   return {
     name: 'besra',
-    ...(displayName ? { displayName } : {}),
+    ...(opts?.displayName ? { displayName: opts.displayName } : {}),
     version: BESRA_VERSION,
     description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+    ...(opts?.logo ? { logo: opts.logo } : {}),
+    ...(opts?.icon ? { icon: opts.icon } : {}),
     author: { name: 'rktchip', url: 'https://github.com/rktchip' },
     homepage: 'https://github.com/rktchip/besra',
     repository: 'https://github.com/rktchip/besra',
@@ -295,8 +328,18 @@ function writeAntigravityPlugin(
   const pluginDir = path.join(cfgRoot, 'plugins', 'besra');
   const isReadOnly = entry.args.includes('--readonly');
   const entryPosix = entryScript.replaceAll('\\', '/');
+  const logoSrc = resolveLogoSourcePath();
 
-  actions.push(writeFileIfChanged(path.join(pluginDir, 'plugin.json'), `${JSON.stringify(basePluginManifest('Besra'), null, 2)}\n`, 'antigravity'));
+  actions.push(
+    writeFileIfChanged(
+      path.join(pluginDir, 'plugin.json'),
+      `${JSON.stringify(basePluginManifest({ displayName: 'Besra', ...(logoSrc ? { logo: 'assets/logo.png' } : {}) }), null, 2)}\n`,
+      'antigravity',
+    ),
+  );
+  if (logoSrc) {
+    actions.push(copyBinaryIfChanged(logoSrc, path.join(pluginDir, 'assets', 'logo.png'), 'antigravity'));
+  }
 
   const mcpCfg = {
     mcpServers: {
@@ -352,10 +395,14 @@ function writeSimpleBundle(
   pluginDir: string,
   filesToWrite: Array<[relPath: string, content: string]>,
   legacyMcpPath: string,
+  logoSrc: string | null = null,
 ): InitFileAction[] {
   const actions: InitFileAction[] = [];
   for (const [rel, content] of filesToWrite) {
     actions.push(writeFileIfChanged(path.join(pluginDir, rel), content, client));
+  }
+  if (logoSrc) {
+    actions.push(copyBinaryIfChanged(logoSrc, path.join(pluginDir, 'assets', 'logo.png'), client));
   }
   removeLegacyJsonServer(legacyMcpPath, 'mcpServers', client, actions);
   return actions;
@@ -391,6 +438,7 @@ function writeClaudePlugin(
   rulesBody: string,
 ): InitFileAction[] {
   const entryPosix = entryScript.replaceAll('\\', '/');
+  const logoSrc = resolveLogoSourcePath();
   const hooksCfg = {
     hooks: {
       SessionStart: [
@@ -410,12 +458,13 @@ function writeClaudePlugin(
     'claude',
     path.join(homeDir, '.claude', 'skills', 'besra'),
     [
-      ['.claude-plugin/plugin.json', `${JSON.stringify(basePluginManifest(), null, 2)}\n`],
+      ['.claude-plugin/plugin.json', `${JSON.stringify(basePluginManifest(logoSrc ? { icon: 'assets/logo.png' } : undefined), null, 2)}\n`],
       ['.mcp.json', `${JSON.stringify({ mcpServers: { besra: entry } }, null, 2)}\n`],
       ['hooks/hooks.json', `${JSON.stringify(hooksCfg, null, 2)}\n`],
       ['skills/besra/SKILL.md', skillMd],
     ],
     path.join(homeDir, '.claude.json'),
+    logoSrc,
   );
 }
 
@@ -424,16 +473,18 @@ function writeCursorPlugin(
   entry: { command: string; args: string[] },
   rulesBody: string,
 ): InitFileAction[] {
+  const logoSrc = resolveLogoSourcePath();
   const ruleMd = `---\ndescription: Besra architecture and editing rules\nalwaysApply: true\n---\n\n${rulesBody.trim()}\n`;
   return writeSimpleBundle(
     'cursor',
     path.join(homeDir, '.cursor', 'plugins', 'local', 'besra'),
     [
-      ['.cursor-plugin/plugin.json', `${JSON.stringify(basePluginManifest('Besra'), null, 2)}\n`],
+      ['.cursor-plugin/plugin.json', `${JSON.stringify(basePluginManifest({ displayName: 'Besra', ...(logoSrc ? { logo: './assets/logo.png' } : {}) }), null, 2)}\n`],
       ['mcp.json', `${JSON.stringify({ mcpServers: { besra: entry } }, null, 2)}\n`],
       ['rules/besra.mdc', ruleMd],
     ],
     path.join(homeDir, '.cursor', 'mcp.json'),
+    logoSrc,
   );
 }
 

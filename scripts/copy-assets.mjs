@@ -6,6 +6,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const copies = [
   ['src/store/schema.sql', 'dist/src/store/schema.sql'],
   ['src/templates/AGENTS.md', 'dist/src/templates/AGENTS.md'],
+  ['assets/logo.png', 'dist/assets/logo.png'],
 ];
 
 for (const [srcRel, dstRel] of copies) {

@@ -474,6 +474,31 @@ function Read-BesraRulesText([string[]]$ServerArgs) {
   return "# Besra Rules`n`n1. Call ``mcp_besra_*`` when eager (pass ``cwd``).`n2. Start with ``arch_map()`` or ``arch_map({ target })`` before reading files.`n3. Verify edits with ``run_checks({ affectedTests:true })``.`n4. Never read ``.env``/``.env.local`` or weaken ``.besra.json``.`n"
 }
 
+function Copy-LogoIfChanged([string]$DestPath) {
+  $srcCandidates = @(
+    (Join-Path $InstallDir "assets\logo.png"),
+    (Join-Path $InstallDir "dist\assets\logo.png")
+  )
+  $logoSrc = ""
+  foreach ($sc in $srcCandidates) {
+    if (Test-Path $sc) { $logoSrc = $sc; break }
+  }
+  if (-not $logoSrc) { return $false }
+  $dir = Split-Path -Parent $DestPath
+  if ($dir -and -not (Test-Path $dir)) {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  }
+  if (Test-Path $DestPath) {
+    try {
+      $sh = (Get-FileHash -Algorithm SHA256 $logoSrc).Hash
+      $dh = (Get-FileHash -Algorithm SHA256 $DestPath).Hash
+      if ($sh -eq $dh) { return $false }
+    } catch { }
+  }
+  Copy-Item -Force $logoSrc $DestPath
+  return $true
+}
+
 function Install-AgentMcp($Def, [string[]]$ServerArgs) {
   if (-not $Def.Config) { return "skipped" }
 
@@ -481,17 +506,20 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
     $cfgRoot = Split-Path -Parent $Def.Config
     $pluginDir = Join-Path $cfgRoot "plugins\besra"
     $changed = $false
+    $hasLogo = (Test-Path (Join-Path $InstallDir "assets\logo.png")) -or (Test-Path (Join-Path $InstallDir "dist\assets\logo.png"))
     $manifest = [ordered]@{
       name        = "besra"
       displayName = "Besra"
       version     = (Read-BesraPackageVersion)
       description = "Local-first MCP architecture, batched search, atomic editing, and anti-drift engine."
-      author      = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
-      homepage    = "https://github.com/rktchip/besra"
-      repository  = "https://github.com/rktchip/besra"
-      license     = "MIT"
     }
+    if ($hasLogo) { $manifest["logo"] = "assets/logo.png" }
+    $manifest["author"] = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
+    $manifest["homepage"] = "https://github.com/rktchip/besra"
+    $manifest["repository"] = "https://github.com/rktchip/besra"
+    $manifest["license"] = "MIT"
     if (Write-TextIfChanged (Join-Path $pluginDir "plugin.json") ((($manifest | ConvertTo-Json -Depth 6).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    if (Copy-LogoIfChanged (Join-Path $pluginDir "assets\logo.png")) { $changed = $true }
 
     $eagerTools = [ordered]@{
       arch_map     = [pscustomobject]@{ eager = $true }
@@ -548,16 +576,19 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
   if ($Def.Id -eq "claude") {
     $pluginDir = "$userHome\.claude\skills\besra"
     $changed = $false
+    $hasLogo = (Test-Path (Join-Path $InstallDir "assets\logo.png")) -or (Test-Path (Join-Path $InstallDir "dist\assets\logo.png"))
     $manifest = [ordered]@{
       name        = "besra"
       version     = (Read-BesraPackageVersion)
       description = "Local-first MCP architecture, batched search, atomic editing, and anti-drift engine."
-      author      = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
-      homepage    = "https://github.com/rktchip/besra"
-      repository  = "https://github.com/rktchip/besra"
-      license     = "MIT"
     }
+    if ($hasLogo) { $manifest["icon"] = "assets/logo.png" }
+    $manifest["author"] = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
+    $manifest["homepage"] = "https://github.com/rktchip/besra"
+    $manifest["repository"] = "https://github.com/rktchip/besra"
+    $manifest["license"] = "MIT"
     if (Write-TextIfChanged (Join-Path $pluginDir ".claude-plugin\plugin.json") ((($manifest | ConvertTo-Json -Depth 6).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    if (Copy-LogoIfChanged (Join-Path $pluginDir "assets\logo.png")) { $changed = $true }
     $mcpObj = [ordered]@{ mcpServers = [ordered]@{ besra = [ordered]@{ command = "node"; args = $ServerArgs } } }
     if (Write-TextIfChanged (Join-Path $pluginDir ".mcp.json") ((($mcpObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
     $entryPosix = if ($ServerArgs.Count -ge 2) { $ServerArgs[1].Replace('\', '/') } else { "" }
@@ -582,17 +613,20 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
   if ($Def.Id -eq "cursor") {
     $pluginDir = "$userHome\.cursor\plugins\local\besra"
     $changed = $false
+    $hasLogo = (Test-Path (Join-Path $InstallDir "assets\logo.png")) -or (Test-Path (Join-Path $InstallDir "dist\assets\logo.png"))
     $manifest = [ordered]@{
       name        = "besra"
       displayName = "Besra"
       version     = (Read-BesraPackageVersion)
       description = "Local-first MCP architecture, batched search, atomic editing, and anti-drift engine."
-      author      = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
-      homepage    = "https://github.com/rktchip/besra"
-      repository  = "https://github.com/rktchip/besra"
-      license     = "MIT"
     }
+    if ($hasLogo) { $manifest["logo"] = "./assets/logo.png" }
+    $manifest["author"] = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
+    $manifest["homepage"] = "https://github.com/rktchip/besra"
+    $manifest["repository"] = "https://github.com/rktchip/besra"
+    $manifest["license"] = "MIT"
     if (Write-TextIfChanged (Join-Path $pluginDir ".cursor-plugin\plugin.json") ((($manifest | ConvertTo-Json -Depth 6).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    if (Copy-LogoIfChanged (Join-Path $pluginDir "assets\logo.png")) { $changed = $true }
     $mcpObj = [ordered]@{ mcpServers = [ordered]@{ besra = [ordered]@{ command = "node"; args = $ServerArgs } } }
     if (Write-TextIfChanged (Join-Path $pluginDir "mcp.json") ((($mcpObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
     $ruleMd = "---`ndescription: Besra architecture and editing rules`nalwaysApply: true`n---`n`n" + (Read-BesraRulesText $ServerArgs)

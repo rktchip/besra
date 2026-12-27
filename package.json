@@ -9,6 +9,7 @@
     "dist/src/**/*.js",
     "dist/src/store/schema.sql",
     "dist/src/templates/AGENTS.md",
+    "assets/logo.png",
     "AGENTS.template.md",
     "THIRD_PARTY_NOTICES.md"
   ],
