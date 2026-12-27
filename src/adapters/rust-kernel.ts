@@ -23,6 +23,7 @@ import { resolveGoImport } from '../extractors/go-extractor.js';
 import { resolvePsr4Class } from '../extractors/php-extractor.js';
 import {
   countLines,
+  extractApiCallPathsFromLine,
   normalizeEntityName,
   sha1Hex,
   type BesraTsPrePass,
@@ -590,11 +591,51 @@ function applyPythonPostPass(
   const importedMods = new Map<string, string>();
   const reexports: ExtractedReexport[] = [];
   const seenImports = new Set<string>();
+  let pyTripleQuote: '"""' | "'''" | null = null;
 
   for (let i = 0; i < lines.length; i++) {
     const lineNum = i + 1;
+    const rawLine = lines[i]!;
+    const wasInTriple = pyTripleQuote !== null;
+    // Update Python triple-quoted string state (ignoring `#` comment portions when outside strings).
+    let scanIdx = 0;
+    let openedOrClosedHere = false;
+    while (scanIdx < rawLine.length) {
+      if (pyTripleQuote === null) {
+        if (rawLine[scanIdx] === '#') break;
+        const ch = rawLine[scanIdx]!;
+        if (ch === '"' || ch === "'") {
+          const tri = rawLine.slice(scanIdx, scanIdx + 3);
+          if (tri === '"""' || tri === "'''") {
+            pyTripleQuote = tri;
+            openedOrClosedHere = true;
+            scanIdx += 3;
+            continue;
+          }
+          // Skip single-quoted string so triple quotes inside "..." don't toggle docstring mode.
+          scanIdx++;
+          while (scanIdx < rawLine.length) {
+            if (rawLine[scanIdx] === '\\') { scanIdx += 2; continue; }
+            if (rawLine[scanIdx] === ch) { scanIdx++; break; }
+            scanIdx++;
+          }
+          continue;
+        }
+        scanIdx++;
+      } else {
+        if (rawLine[scanIdx] === '\\') { scanIdx += 2; continue; }
+        if (rawLine.startsWith(pyTripleQuote, scanIdx)) {
+          pyTripleQuote = null;
+          openedOrClosedHere = true;
+          scanIdx += 3;
+          continue;
+        }
+        scanIdx++;
+      }
+    }
+    if (wasInTriple || pyTripleQuote !== null || openedOrClosedHere) continue;
     if (typeCheckLines.has(lineNum)) continue;
-    const t = lines[i]!.trim();
+    const t = rawLine.trim();
     if (!t || t.startsWith('#')) continue;
 
     const impM = /^import\s+([A-Za-z0-9_.]+)(?:\s+as\s+([A-Za-z0-9_]+))?/.exec(t);
@@ -864,10 +905,7 @@ function buildRecordFromNativeResult(
           edges.push({ toFqn: target, kind: 'calls', confidence: 'extracted', line: i + 1 });
         }
       }
-      const apiRe = /\b(?:fetch|axios\.(?:get|post|put|patch|delete))\s*\(\s*['"`](\/api\/[^'"`?\s]+)/g;
-      let am: RegExpExecArray | null;
-      while ((am = apiRe.exec(ln)) !== null) {
-        const normApi = am[1]!.replace(/\$\{[^}]*\}/g, '*').replace(/\/+$/, '') || '/api';
+      for (const normApi of extractApiCallPathsFromLine(ln)) {
         const target = `api:${normApi}`;
         if (!seenSeam.has(target)) {
           seenSeam.add(target);

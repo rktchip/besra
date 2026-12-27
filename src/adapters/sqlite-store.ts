@@ -33,7 +33,8 @@ export function splitIdentifierTokens(raw: string, maxChars = 3072): string {
 
 const NOISE_CALL_PREFIXES: readonly string[] = [
   'std::', 'cuda', 'cublas', 'cudnn', 'nccl', 'nvtx', 'JSON.', 'Math.', 'Object.', 'Array.',
-  'Number.', 'String.', 'console.', 'Vec::', 'String::', 'Option::', 'Result::', 'Box::',
+  'Number.', 'String.', 'Promise.', 'Date.', 'timezone.', 'datetime.', 're.', 'logging.',
+  'logger.', 'console.', 'Vec::', 'String::', 'Option::', 'Result::', 'Box::',
   'Arc::', 'Rc::', 'HashMap::', 'HashSet::', 'BTreeMap::', 'BTreeSet::', 'Path::', 'PathBuf::',
   'fs::', 'std::fs::', 'Yii.', 'Yii::',
 ];
@@ -68,6 +69,10 @@ const NOISE_CALL_TARGETS = new Set<string>([
   'parseInt', 'parseFloat', 'isNaN', 'setTimeout', 'clearTimeout', 'setInterval',
   'clearInterval', 'readFileSync', 'writeFileSync', 'existsSync', 'statSync',
   'stringify', 'parse', 'isArray',
+  'String', 'Number', 'Boolean', 'then', 'catch', 'finally',
+  'useState', 'useEffect', 'useMemo', 'useCallback', 'useRef', 'useContext',
+  'strip', 'lstrip', 'rstrip', 'startswith', 'endswith', 'lower', 'upper',
+  'sorted', 'super', 'sum', 'import',
 ]);
 
 export interface StoredFileStat {
@@ -695,7 +700,7 @@ export class BesraStore {
       return null;
     };
     const normalizeRoutePattern = (raw: string): string => {
-      const noMethod = raw.replace(/^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|PAGE)\s+/i, '').trim();
+      const noMethod = raw.replace(/^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ALL|PAGE)\s+/i, '').trim();
       return noMethod.replace(/\[[^\]]+\]/g, '*').replace(/:[A-Za-z_][A-Za-z0-9_]*/g, '*').replace(/\/+$/, '').toLowerCase();
     };
     const resolveApiRoute = (
@@ -707,6 +712,10 @@ export class BesraStore {
       const wantSegs = want.split('/');
       for (const r of routes) {
         if (r.normPath === want) return { id: r.id, fileId: r.fileId };
+        if (r.normPath.endsWith('/*')) {
+          const prefix = r.normPath.slice(0, -1);
+          if (want.startsWith(prefix)) return { id: r.id, fileId: r.fileId };
+        }
         const rSegs = r.normPath.split('/');
         if (rSegs.length !== wantSegs.length) continue;
         let match = true;

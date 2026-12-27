@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import ts from 'typescript';
-import { normalizeRepoRoot } from './paths.js';
+import { isIgnoredRelPath, normalizeRepoRoot } from './paths.js';
 
 export interface CompilerReferenceHit {
   relPath: string;
@@ -79,7 +79,15 @@ function getOrCreateTsService(repoRoot: string): CachedTsService | null {
     const configFile = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
     if (configFile.error) return null;
     const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, repoRoot);
-    const fileNames = parsed.fileNames.filter((f) => !f.includes('node_modules') && isTsFilePath(f));
+    const isNodeModulesPath = (p: string): boolean => {
+      const norm = p.replaceAll('\\', '/');
+      return norm.includes('/node_modules/') || norm.endsWith('/node_modules');
+    };
+    const fileNames = parsed.fileNames.filter((f) => {
+      if (isNodeModulesPath(f) || !isTsFilePath(f)) return false;
+      const rel = path.relative(repoRoot, f).replaceAll('\\', '/');
+      return rel && !rel.startsWith('..') && !isIgnoredRelPath(rel);
+    });
     if (fileNames.length === 0 || fileNames.length > MAX_TS_FILES) return null;
 
     const fileVersions = new Map<string, string>();
@@ -100,6 +108,7 @@ function getOrCreateTsService(repoRoot: string): CachedTsService | null {
         return '1';
       },
       getScriptSnapshot: (fileName) => {
+        if (isNodeModulesPath(fileName)) return undefined;
         try {
           if (!fs.existsSync(fileName)) return undefined;
           return ts.ScriptSnapshot.fromString(fs.readFileSync(fileName, 'utf8'));
@@ -112,12 +121,16 @@ function getOrCreateTsService(repoRoot: string): CachedTsService | null {
         ...parsed.options,
         noEmit: true,
         skipLibCheck: true,
+        skipDefaultLibCheck: true,
+        noLib: true,
+        types: [],
+        typeRoots: [],
       }),
-      getDefaultLibFileName: (options) => ts.getDefaultLibFilePath(options),
-      fileExists: ts.sys.fileExists,
-      readFile: ts.sys.readFile,
+      getDefaultLibFileName: () => '',
+      fileExists: (fileName) => !isNodeModulesPath(fileName) && ts.sys.fileExists(fileName),
+      readFile: (fileName) => (isNodeModulesPath(fileName) ? undefined : ts.sys.readFile(fileName)),
       readDirectory: ts.sys.readDirectory,
-      directoryExists: ts.sys.directoryExists,
+      directoryExists: (dirName) => !isNodeModulesPath(dirName) && ts.sys.directoryExists(dirName),
       getDirectories: ts.sys.getDirectories,
     };
 

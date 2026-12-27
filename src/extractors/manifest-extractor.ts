@@ -17,6 +17,7 @@ export interface RuntimeManifest {
   scripts: Record<string, string>;
   envExampleKeys: string[];
   envExampleFile: string | null;
+  envExampleByDir: Array<{ dirPrefix: string; file: string; keys: string[] }>;
   conventions: string[];
   deploySignals: string[];
   mixedDeploy: boolean;
@@ -178,6 +179,8 @@ export function extractRuntimeManifest(repoRoot: string): RuntimeManifest {
   const scripts: Record<string, string> = {};
   const envExampleKeys: string[] = [];
   let envExampleFile: string | null = null;
+  const envExampleByDir: Array<{ dirPrefix: string; file: string; keys: string[] }> = [];
+  const seenEnvFiles = new Set<string>();
 
   const pushFw = (name: string, ver: string): void => {
     if (seenFw.size >= 8) return;
@@ -335,21 +338,41 @@ export function extractRuntimeManifest(repoRoot: string): RuntimeManifest {
     }
 
     // ONLY read explicit allowlisted example files (NEVER .env or .env.local).
-    if (envExampleKeys.length === 0) {
+    const envScanDirs = [dir];
+    if (dir !== repoRoot) {
+      for (const sub of ['backend', 'server', 'api', 'web', 'frontend']) {
+        const subDir = path.join(dir, sub);
+        try {
+          if (fs.statSync(subDir).isDirectory()) envScanDirs.push(subDir);
+        } catch {
+          // missing
+        }
+      }
+    }
+    for (const scanDir of envScanDirs) {
       for (const name of ALLOWED_ENV_EXAMPLE_NAMES) {
-        const envPath = path.join(dir, name);
+        const envPath = path.join(scanDir, name);
         if (!fs.existsSync(envPath)) continue;
+        const rel = path.relative(repoRoot, envPath).replaceAll('\\', '/');
+        if (seenEnvFiles.has(rel)) continue;
+        seenEnvFiles.add(rel);
         try {
           const raw = fs.readFileSync(envPath, 'utf8');
-          const rel = path.relative(repoRoot, envPath).replaceAll('\\', '/');
-          envExampleFile = rel;
+          const keys: string[] = [];
           for (const line of raw.split(/\r?\n/)) {
             const trimmed = line.trim();
             if (!trimmed || trimmed.startsWith('#')) continue;
             const m = /^(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=/.exec(trimmed);
-            if (m?.[1] && !envExampleKeys.includes(m[1])) {
-              envExampleKeys.push(m[1]);
+            if (m?.[1] && !keys.includes(m[1])) {
+              keys.push(m[1]);
             }
+          }
+          const dirRel = path.relative(repoRoot, scanDir).replaceAll('\\', '/');
+          const dirPrefix = !dirRel || dirRel === '.' ? '' : `${dirRel}/`;
+          envExampleByDir.push({ dirPrefix, file: rel, keys });
+          if (envExampleKeys.length === 0) {
+            envExampleFile = rel;
+            envExampleKeys.push(...keys);
           }
           break;
         } catch {
@@ -358,6 +381,7 @@ export function extractRuntimeManifest(repoRoot: string): RuntimeManifest {
       }
     }
   }
+  envExampleByDir.sort((a, b) => b.dirPrefix.length - a.dirPrefix.length);
 
   const conventions: string[] = [];
   const fwLower = frameworks.map((f) => f.toLowerCase());
@@ -421,7 +445,7 @@ export function extractRuntimeManifest(repoRoot: string): RuntimeManifest {
     return dt ? `${item.label} [${dt}]` : item.label;
   });
 
-  const result: RuntimeManifest = { frameworks, scripts, envExampleKeys, envExampleFile, conventions, deploySignals, mixedDeploy };
+  const result: RuntimeManifest = { frameworks, scripts, envExampleKeys, envExampleFile, envExampleByDir, conventions, deploySignals, mixedDeploy };
   manifestCache.set(repoRoot, { fingerprint, value: result });
   return result;
 }

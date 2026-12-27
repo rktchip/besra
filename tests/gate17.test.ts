@@ -1,0 +1,214 @@
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { after, describe, it } from 'node:test';
+import { closeAllStores, openRepoStore } from '../src/adapters/sqlite-store.js';
+import { tryExtractWithRustKernel } from '../src/adapters/rust-kernel.js';
+import { runArchCheck } from '../src/checks/engine.js';
+import { buildTurnZeroSnapshot } from '../src/cli/session-start.js';
+import { isAllowedDocPath, walkRepoSourceFiles } from '../src/core/paths.js';
+import { ensureRepoSynced } from '../src/core/sync.js';
+import { extractSqlFile } from '../src/extractors/entities/sql-ddl.js';
+import { extractApiCallPathsFromLine } from '../src/extractors/protocol.js';
+import { extractTsFile } from '../src/extractors/ts-extractor.js';
+import { runBatchSearchTool } from '../src/tools/batch-search.js';
+
+const tmpDirs: string[] = [];
+function mkTmp(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+after(() => {
+  closeAllStores();
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
+  it('ignores build/deploy/archive dirs & lockfiles while allowing root project markdown docs', async () => {
+    const repo = mkTmp('besra-g17-ignore-');
+    const dataDir = mkTmp('besra-g17-ignore-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    for (const d of [
+      '.vercel/output/functions',
+      '.tanstack/start',
+      'archive/old',
+      'data.ARCHIVE',
+      'backend-lib/routes.ARCHIVE',
+      'artifacts',
+      'src',
+    ]) {
+      fs.mkdirSync(path.join(repo, d), { recursive: true });
+    }
+    fs.writeFileSync(path.join(repo, '.vercel/output/functions/runtime.mjs'), 'export const x = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.tanstack/start/entry.ts'), 'export const y = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'archive/old/legacy.ts'), 'export const z = 3;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'data.ARCHIVE/seed.ts'), 'export const w = 4;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'backend-lib/routes.ARCHIVE/old.ts'), 'export const r = 5;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'artifacts/report.md'), '# Artifact\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/index.ts'), 'export const ok = true;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'COOLIFY-DEPLOY.md'), '# Coolify\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'GEMINI.md'), '# Agent\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Agent\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'bun.lock'), '{}\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.node_modules.lock'), '', 'utf8');
+
+    const walked = walkRepoSourceFiles(repo);
+    assert.deepEqual(walked.sort(), ['COOLIFY-DEPLOY.md', 'src/index.ts']);
+    assert.equal(isAllowedDocPath('COOLIFY-DEPLOY.md'), true);
+    assert.equal(isAllowedDocPath('MIGRATION-HANDOFF.md'), true);
+    assert.equal(isAllowedDocPath('GEMINI.md'), false);
+    assert.equal(isAllowedDocPath('AGENTS.md'), false);
+    assert.equal(isAllowedDocPath('archive/notes.md'), false);
+    assert.equal(isAllowedDocPath('artifacts/report.md'), false);
+
+    await ensureRepoSynced(repo, { env });
+    const snap = await buildTurnZeroSnapshot(repo, { env });
+    assert.ok(snap.includes('COOLIFY-DEPLOY.md'), snap);
+    assert.ok(!snap.includes('.vercel/'), snap);
+    assert.ok(!snap.includes('.tanstack/'), snap);
+    assert.ok(!snap.includes('data.ARCHIVE/'), snap);
+    assert.ok(!snap.includes('bun.lock'), snap);
+    assert.ok(!snap.includes('.node_modules.lock'), snap);
+  });
+
+  it('extracts template-literal API paths cleanly, indexes Hono app.all, and matches prefix wildcards', async () => {
+    const repo = mkTmp('besra-g17-api-');
+    const dataDir = mkTmp('besra-g17-api-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+
+    const calls = [
+      "fetch(`/api/dashboard/stats${params.size ? `?${params}` : ''}`)",
+      'fetch(`/api/storyforge/stories/${story.id}/history`)',
+      'fetch(`/api/storyforge/stories/${story',
+      "fetch('/api/storyforge/images/chars/hero.png?v=2')",
+      "axios.get(`/api/items${qs}`)",
+    ];
+    assert.deepEqual(calls.flatMap(extractApiCallPathsFromLine), [
+      '/api/dashboard/stats',
+      '/api/storyforge/stories/*/history',
+      '/api/storyforge/stories/*',
+      '/api/storyforge/images/chars/hero.png',
+      '/api/items',
+    ]);
+
+    const serverSrc = [
+      "app.all('/api/storyforge/family-trees', handler);",
+      "app.get('/api/storyforge/images/*', serveImg);",
+      "app.get('/api/dashboard/stats', stats);",
+    ].join('\n');
+    const uiSrc = [
+      "export async function load(params: URLSearchParams) {",
+      "  await fetch(`/api/dashboard/stats${params.size ? `?${params}` : ''}`);",
+      "  await fetch('/api/storyforge/family-trees');",
+      "  await fetch('/api/storyforge/images/chars/hero.png');",
+      "}",
+    ].join('\n');
+    const srvRec = extractTsFile(repo, 'server.ts', serverSrc, { mtimeMs: 1, byteSize: serverSrc.length }, 'ts');
+    assert.ok(srvRec.symbols.some((s) => s.kind === 'route' && s.name === 'ALL /api/storyforge/family-trees'));
+
+    fs.writeFileSync(path.join(repo, 'server.ts'), serverSrc, 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/ui.ts'), uiSrc, 'utf8');
+    const chk = await runArchCheck(repo, { scope: 'all', env });
+    const apiDrift = chk.findings.filter((f) => f.rule === 'api_contract_drift');
+    assert.equal(apiDrift.length, 0, `expected 0 api_contract_drift:\n${chk.formatted}`);
+  });
+
+  it('suppresses SQL parse_error on valid Postgres/Prisma migrations while keeping broken SQL flagged', async () => {
+    const repo = mkTmp('besra-g17-sql-');
+    const pgMig = [
+      'create table if not exists site_settings (id integer primary key default 1, note text not null);',
+      'insert into site_settings (id, note) select 1, \'hi\' where not exists (select 1 from site_settings where id = 1);',
+    ].join('\n');
+    const r1 = await extractSqlFile(repo, 'migrations/0002.sql', pgMig, { mtimeMs: 1, byteSize: pgMig.length });
+    assert.equal(r1.parseError, null, `unexpected parseError: ${r1.parseError}`);
+
+    const prismaMig = [
+      'CREATE TYPE "InstagramProvider" AS ENUM (\'META\', \'ZERNIO\');',
+      'CREATE TABLE "ZernioConnection" ("workspaceId" TEXT NOT NULL, CONSTRAINT "fk" FOREIGN KEY ("workspaceId") REFERENCES "Workspace"("id") ON DELETE CASCADE ON UPDATE CASCADE);',
+      'CREATE UNIQUE INDEX "idx" ON "ZernioConnection"("workspaceId" COLLATE "C");',
+    ].join('\n');
+    const r2 = await extractSqlFile(repo, 'prisma/migrations/001/migration.sql', prismaMig, { mtimeMs: 1, byteSize: prismaMig.length });
+    assert.equal(r2.parseError, null, `unexpected prisma parseError: ${r2.parseError}`);
+
+    const broken = 'CREATE TABLE broken (id INT, ;\n';
+    const r3 = await extractSqlFile(repo, 'migrations/broken.sql', broken, { mtimeMs: 1, byteSize: broken.length });
+    assert.equal(r3.parseError, 'SQL syntax error detected');
+  });
+
+  it('ignores Python docstring imports so __init__.py does not trigger fake cycles', () => {
+    const repo = mkTmp('besra-g17-py-');
+    const pkg = path.join(repo, 'pkg');
+    fs.mkdirSync(pkg, { recursive: true });
+    fs.writeFileSync(path.join(pkg, '__init__.py'), 'from . import audit\n', 'utf8');
+    const auditSrc = [
+      '"""Audit module.',
+      'Usage:',
+      '    from pkg import audit',
+      '    import pkg',
+      '"""',
+      'def record():',
+      '    return True',
+    ].join('\n');
+    fs.writeFileSync(path.join(pkg, 'audit.py'), auditSrc, 'utf8');
+
+    const rec = tryExtractWithRustKernel(repo, 'pkg/audit.py', auditSrc, { mtimeMs: 1, byteSize: auditSrc.length }, 'python', { fastKernel: true });
+    if (rec) {
+      const imps = rec.edges.filter((e) => e.kind === 'imports');
+      assert.equal(imps.length, 0, `expected 0 docstring imports, got ${JSON.stringify(imps)}`);
+    }
+  });
+
+  it('scopes env_drift and schema_drift per sub-project and accepts existing dotfiles in doc_drift', async () => {
+    const repo = mkTmp('besra-g17-mono-');
+    const dataDir = mkTmp('besra-g17-mono-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'app-a'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'app-b'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Repo\nSee `.gitignore` for ignored files.\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'app-a', 'package.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(repo, 'app-a', '.env.example'), 'APP_A_KEY=\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'app-a', 'schema.sql'), 'CREATE TABLE item (id INT PRIMARY KEY, title TEXT);\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'app-a', 'index.ts'), 'export const k = process.env.APP_A_KEY;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'app-b', 'package.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(repo, 'app-b', 'models.py'), 'from django.db import models\nclass Item(models.Model):\n    only_in_b = models.TextField()\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'app-b', 'index.ts'), 'export const k = process.env.APP_B_ONLY;\n', 'utf8');
+
+    const chk = await runArchCheck(repo, { scope: 'all', env });
+    assert.equal(chk.findings.some((f) => f.rule === 'doc_drift' && f.message.includes('.gitignore')), false, chk.formatted);
+    assert.equal(chk.findings.some((f) => f.rule === 'env_drift' && f.file.startsWith('app-b/')), false, chk.formatted);
+    assert.equal(chk.findings.some((f) => f.rule === 'schema_drift' && f.file.startsWith('app-b/')), false, chk.formatted);
+  });
+
+  it('matches JSX component callers in callers_of and auto-honors existing Rust kernel signatures', async () => {
+    const repo = mkTmp('besra-g17-jsx-');
+    const dataDir = mkTmp('besra-g17-jsx-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'QuizStudio.tsx'), 'export function QuizStudio() { return <div />; }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'Page.tsx'), "import { QuizStudio } from './QuizStudio';\nexport function Page() { return <QuizStudio />; }\n", 'utf8');
+
+    const res = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'callers_of', pattern: 'QuizStudio' }] }, { env });
+    assert.equal(res.isError, false);
+    assert.ok(res.text.includes('Page.tsx:2'), res.text);
+
+    // Seed an index with a Rust kernel signature and confirm ensureRepoSynced keeps it without warning.
+    const rRepo = mkTmp('besra-g17-rk-');
+    const rData = mkTmp('besra-g17-rk-data-');
+    const rEnv = { ...process.env, BESRA_DATA_DIR: rData };
+    fs.writeFileSync(path.join(rRepo, 'main.cpp'), 'int add(int a, int b) { return a + b; }\n', 'utf8');
+    const first = await ensureRepoSynced(rRepo, { fastKernel: true, env: rEnv });
+    closeAllStores();
+    const second = await ensureRepoSynced(rRepo, { env: rEnv });
+    if (first.engine.startsWith('Rust kernel')) {
+      assert.equal(second.engine, first.engine);
+      assert.equal(second.kernelChanged, undefined);
+    }
+    const store = openRepoStore(rRepo, { env: rEnv });
+    assert.ok(store.getFileCount() >= 1);
+    store.close();
+  });
+});

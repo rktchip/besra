@@ -956,7 +956,8 @@ export async function runPacketStyleQuery(opts: {
     const esc = escapeRegex(bare);
     let rgPattern: string;
     if (type === 'callers_of') {
-      rgPattern = `(?:\\.|->|::|\\b)${esc}(?:<[^>]*>)?\\s*(?:<<<[^>]*>>>\\s*)?\\(`;
+      const callRe = `(?:\\.|->|::|\\b)${esc}(?:<[^>]*>)?\\s*(?:<<<[^>]*>>>\\s*)?\\(`;
+      rgPattern = /^[A-Z]/.test(bare) ? `(?:${callRe}|<${esc}(?:\\s|/|>))` : callRe;
     } else if (type === 'writers_of') {
       rgPattern = `(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?:[^=]|$)|(?:->|\\.|\\b)${esc}\\s*[+\\-*/&|^]=|(?:->|\\.|\\b)${esc}(?:\\+\\+|--)|(?:->|\\.|\\b)${esc}(?:\\[[^\\]]*\\])?\\.(?:push_back|emplace_back|assign|fill|zero|reset|clear|append|push|pop|resize|set)\\(`;
     } else {

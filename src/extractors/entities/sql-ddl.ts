@@ -114,10 +114,19 @@ function isOnlyDialectExtensionErrors(root: SyntaxNode, isDumpFile: boolean, ddl
       const stmtText = stmtAround(node.startPosition.row);
       const combined = `${parentText}\n${stmtText}\n${text}`;
       const isSqlite = /\bCREATE\s+VIRTUAL\s+TABLE\b|\bUSING\s+fts\d\b|\bPRAGMA\b/i.test(combined);
+      const isPgMigrationDialect =
+        /\bWHERE\s+NOT\s+EXISTS\s*\(\s*SELECT\b/i.test(combined) ||
+        /\bNOT\s+EXISTS\s*\(\s*SELECT\b/i.test(combined) ||
+        /\bSELECT\s+\d+\s+WHERE\b/i.test(combined) ||
+        /\bCONSTRAINT\s+["'`]?[A-Za-z0-9_]+["'`]?\s+(?:FOREIGN\s+KEY|PRIMARY\s+KEY|UNIQUE|CHECK)\b/i.test(combined) ||
+        /\bCOLLATE\s+["'`]?[A-Za-z0-9_.-]+["'`]?/i.test(combined) ||
+        /\bCREATE\s+TYPE\b[\s\S]*\bAS\s+ENUM\b/i.test(combined) ||
+        /\bON\s+(?:DELETE|UPDATE)\s+(?:CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION)\b|\bON\s+CONFLICT\b/i.test(combined) ||
+        /\bDO\s+\$\$|\bUSING\s+(?:BTREE|GIN|GIST|HASH)\b/i.test(combined);
       const isMysqlDump =
         isDumpFile &&
         /\bENGINE\s*=|\bAUTO_INCREMENT\b|\bDEFAULT\s+CHARSET\b|\bCOLLATE\b|\bKEY\s+`|\bCONSTRAINT\s+`|\bSET\s+@|\/\*!\d+/i.test(combined);
-      if (!isSqlite && !isMysqlDump) {
+      if (!isSqlite && !isPgMigrationDialect && !isMysqlDump) {
         allDialect = false;
       }
       return;
@@ -230,7 +239,7 @@ export async function extractSqlFile(
 
     const isDumpFile = source.length > LARGE_SQL_BYTES || /\/\*!\d+|mysqldump|LOCK\s+TABLES/i.test(source.slice(0, 4096));
     const hasRealError =
-      root.hasError && !(entities.length > 0 && isOnlyDialectExtensionErrors(root, isDumpFile, ddlSource));
+      root.hasError && !isOnlyDialectExtensionErrors(root, isDumpFile, ddlSource);
 
     return {
       relPath,

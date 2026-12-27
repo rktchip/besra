@@ -12,7 +12,7 @@ import {
   tryExtractWithRustKernel,
 } from '../adapters/rust-kernel.js';
 import { resolveGitDir } from './cochange.js';
-import { loadBesraConfig, resolveEffectiveFastKernel } from './config.js';
+import { loadBesraConfig, resolveAllowNativeBinary, resolveEffectiveFastKernel } from './config.js';
 import { beginSyncProbeCache, endSyncProbeCache } from './file-probe-cache.js';
 import {
   detectFileLang,
@@ -416,13 +416,20 @@ async function ensureRepoSyncedImpl(
 ): Promise<SyncResult> {
   const t0 = performance.now();
   const cfg = loadBesraConfig(repoRoot);
-  const useFastKernel = opts?.forceWasm ? false : resolveEffectiveFastKernel(opts?.fastKernel, repoRoot, opts?.env);
+  const store = opts?.store ?? openRepoStore(repoRoot, { env: opts?.env });
+  const prevKernelSig = store.getMeta('kernel_signature');
+  const prevKernelNorm = normalizeKernelSig(prevKernelSig);
+  const useFastKernel = opts?.forceWasm
+    ? false
+    : typeof opts?.fastKernel === 'boolean'
+      ? opts.fastKernel
+      : resolveEffectiveFastKernel(undefined, repoRoot, opts?.env) ||
+        (Boolean(prevKernelSig) && prevKernelNorm.cls === 'r' && resolveAllowNativeBinary(undefined, opts?.env));
   const probe = useFastKernel ? probeRustKernel(opts?.env) : null;
   const kernelAvailable = Boolean(probe?.available);
   const engineLabel = kernelAvailable ? `Rust kernel v${probe!.kernelVersion ?? '0.2.0'}` : 'pure WASM';
   const curKernelSig = kernelAvailable ? `r:besra-kernel@${probe!.kernelVersion ?? '0.2.0'}` : `w:wasm@${WASM_KERNEL_VERSION}`;
 
-  const store = opts?.store ?? openRepoStore(repoRoot, { env: opts?.env });
   const prevSync = lastSyncByDb.get(store.dbPath);
   const indexedCount = store.getFileCount();
 
@@ -453,9 +460,7 @@ async function ensureRepoSyncedImpl(
   let gitHeadToSave: string | null = null;
   let allWalkedFiles: string[] | null = null;
 
-  const prevKernelSig = store.getMeta('kernel_signature');
   const curKernelNorm = normalizeKernelSig(curKernelSig);
-  const prevKernelNorm = normalizeKernelSig(prevKernelSig);
   // Recommend (do not silently auto-rebuild) whenever the kernel differs from the one that
   // built the index — a wasm↔rust class flip OR a new version of the same kernel.
   const kernelChanged =

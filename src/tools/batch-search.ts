@@ -94,7 +94,7 @@ function extractLinePath(line: string, cwd: string): string | null {
 }
 
 const DEFAULT_RG_EXCLUDE_GLOB =
-  '!{pb_data/**,trash/**,.pbdev/**,tsconfig.tsbuildinfo,.env,.env.local,.env.production,.env.development,*.min.js,*.min.css,*.bundle.js,package-lock.json,yarn.lock,pnpm-lock.yaml,composer.lock,Cargo.lock,poetry.lock,uv.lock,go.sum,Podfile.lock,*.png,*.jpg,*.jpeg,*.gif,*.ico,*.webp,*.woff,*.woff2,*.ttf,*.eot,*.pdf,*.zip,*.mp4,*.mp3}';
+  '!{pb_data/**,trash/**,.pbdev/**,.vercel/**,.tanstack/**,.svelte-kit/**,.astro/**,.output/**,.nitro/**,.wrangler/**,archive/**,artifacts/**,*.ARCHIVE/**,bun.lock,bun.lockb,tsconfig.tsbuildinfo,.env,.env.local,.env.production,.env.development,*.min.js,*.min.css,*.bundle.js,package-lock.json,yarn.lock,pnpm-lock.yaml,composer.lock,Cargo.lock,poetry.lock,uv.lock,go.sum,Podfile.lock,*.png,*.jpg,*.jpeg,*.gif,*.ico,*.webp,*.woff,*.woff2,*.ttf,*.eot,*.pdf,*.zip,*.mp4,*.mp3}';
 
 const PROMOTABLE_QUERY_TYPES = new Set([
   'text', 'regex', 'rg', 'grep', 'ripgrep', 'glob', 'git',

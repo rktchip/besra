@@ -30,6 +30,37 @@ function parseFields(json: string): ExtractedEntityField[] {
   }
 }
 
+const STANDARD_LAYER_DIRS = new Set([
+  'src', 'app', 'lib', 'migrations', 'prisma', 'db', 'database', 'sql', 'schema', 'schemas',
+  'server', 'backend', 'frontend', 'client', 'web', 'api', 'core', 'shared', 'common',
+  'packages', 'crates', 'tests', 'scripts', 'docs', 'legacy', 'pb', 'android', 'ios', 'mobile',
+]);
+
+const SUBPROJECT_MARKERS = [
+  'package.json', 'pyproject.toml', 'Cargo.toml', 'composer.json', 'go.mod',
+  'manage.py', 'backend/manage.py', 'prisma/schema.prisma',
+];
+
+function createSubprojectScopeResolver(repoRoot: string): (relPath: string) => string {
+  const cache = new Map<string, string>();
+  return (relPath: string): string => {
+    const slash = relPath.indexOf('/');
+    if (slash < 0) return '';
+    const topDir = relPath.slice(0, slash);
+    const cached = cache.get(topDir);
+    if (cached !== undefined) return cached;
+    let scope = '';
+    if (!STANDARD_LAYER_DIRS.has(topDir.toLowerCase())) {
+      const absTop = path.join(repoRoot, topDir);
+      if (SUBPROJECT_MARKERS.some((m) => fs.existsSync(path.join(absTop, m)))) {
+        scope = topDir;
+      }
+    }
+    cache.set(topDir, scope);
+    return scope;
+  };
+}
+
 export function queryScopedRows<T>(
   store: BesraStore,
   allSql: string,
@@ -525,19 +556,11 @@ export function runDefaultChecks(
     entByNorm.set(e.norm_name, g);
   }
 
+  const getSubprojectScope = createSubprojectScopeResolver(store.repoRoot);
+
   for (const [normName, group] of entByNorm) {
     const auths = group.filter((e) => AUTHORITATIVE_KINDS.has(e.source_kind));
     if (auths.length === 0) continue;
-
-    const authFieldNames = new Set<string>();
-    const authSources: string[] = [];
-    for (const a of auths) {
-      authSources.push(`${a.rel_path}:${a.start_line}`);
-      for (const f of parseFields(a.fields_json)) {
-        authFieldNames.add(f.name.toLowerCase());
-      }
-    }
-    const authRef = authSources[0]!;
 
     // Collect fields referenced across non-AI DTO/model layers so renamed columns
     // propagate into ai_schema drift checks while ignoring AI-only fields (e.g. risk_level).
@@ -555,6 +578,21 @@ export function runDefaultChecks(
 
     for (const consumer of consumers) {
       if (!schemaChanged && !inScope(consumer.rel_path)) continue;
+      const consumerScope = getSubprojectScope(consumer.rel_path);
+      const compatibleAuths = auths.filter((a) => {
+        const authScope = getSubprojectScope(a.rel_path);
+        return authScope === '' || consumerScope === '' || authScope === consumerScope;
+      });
+      if (compatibleAuths.length === 0) continue;
+      const authFieldNames = new Set<string>();
+      const authSources: string[] = [];
+      for (const a of compatibleAuths) {
+        authSources.push(`${a.rel_path}:${a.start_line}`);
+        for (const f of parseFields(a.fields_json)) {
+          authFieldNames.add(f.name.toLowerCase());
+        }
+      }
+      const authRef = authSources[0]!;
       const fields = parseFields(consumer.fields_json);
       const isToolInput = /_TOOL$/i.test(consumer.name);
 
@@ -702,7 +740,7 @@ export function runDefaultChecks(
         continue;
       }
 
-      const looksLikePath = pathPart.includes('/') || /\.[A-Za-z0-9]{1,8}$/.test(pathPart);
+      const looksLikePath = pathPart.includes('/') || pathPart.startsWith('.') || /\.[A-Za-z0-9]{1,16}$/.test(pathPart);
       if (looksLikePath) {
         const exists = fileSet.has(pathPart) || fs.existsSync(path.join(store.repoRoot, pathPart));
         if (!exists) {
@@ -739,6 +777,7 @@ export function runDefaultChecks(
           symNames.has(lower) ||
           entityNames.has(lower) ||
           entityNames.has(stem) ||
+          fs.existsSync(path.join(store.repoRoot, pathPart)) ||
           [...fileSet].some((f) => path.basename(f).toLowerCase() === lower || path.basename(f, path.extname(f)).toLowerCase() === lower);
         if (!found) {
           findings.push({
@@ -763,7 +802,11 @@ export function runDefaultChecks(
   );
   if (webIssues.length > 0) {
     const manifest = extractRuntimeManifest(store.repoRoot);
-    const declaredEnv = new Set(manifest.envExampleKeys);
+    const envByDir = manifest.envExampleByDir.map((entry) => ({
+      dirPrefix: entry.dirPrefix,
+      file: entry.file,
+      keys: new Set(entry.keys),
+    }));
     for (const wi of webIssues) {
       if (wi.kind === 'client_server_leak') {
         findings.push({
@@ -774,15 +817,18 @@ export function runDefaultChecks(
           message: wi.snippet,
           fix: 'Move server/DB access behind a server route or Server Action.',
         });
-      } else if (wi.kind === 'env_key' && declaredEnv.size > 0 && !declaredEnv.has(wi.snippet)) {
-        findings.push({
-          rule: 'env_drift',
-          severity: 'warn',
-          file: wi.rel_path,
-          line: wi.line,
-          message: `Env var "${wi.snippet}" is used in code but missing from ${manifest.envExampleFile ?? '.env.example'}.`,
-          fix: `Add "${wi.snippet}=" to ${manifest.envExampleFile ?? '.env.example'}.`,
-        });
+      } else if (wi.kind === 'env_key') {
+        const governing = envByDir.find((e) => e.dirPrefix === '' || wi.rel_path.startsWith(e.dirPrefix));
+        if (governing && governing.keys.size > 0 && !governing.keys.has(wi.snippet)) {
+          findings.push({
+            rule: 'env_drift',
+            severity: 'warn',
+            file: wi.rel_path,
+            line: wi.line,
+            message: `Env var "${wi.snippet}" is used in code but missing from ${governing.file}.`,
+            fix: `Add "${wi.snippet}=" to ${governing.file}.`,
+          });
+        }
       }
     }
   }

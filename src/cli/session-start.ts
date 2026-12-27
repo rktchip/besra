@@ -40,6 +40,18 @@ const TREE_SKIP_DIRS = new Set([
   'node_modules',
   '.next',
   '.nuxt',
+  '.vercel',
+  '.tanstack',
+  '.svelte-kit',
+  '.astro',
+  '.output',
+  '.nitro',
+  '.wrangler',
+  '.grok',
+  '.agents',
+  'artifacts',
+  'archive',
+  'logs',
   'dist',
   'build',
   'out',
@@ -80,6 +92,15 @@ const TREE_SKIP_FILES = new Set([
   'poetry.lock',
   'composer.lock',
   'go.sum',
+  'bun.lock',
+  'bun.lockb',
+  '.node_modules.lock',
+  '.project_id',
+  '.prettierrc',
+  '.prettierignore',
+  'eslint.config.mjs',
+  'eslint.config.cjs',
+  'components.json',
 ]);
 
 function readId(a: unknown, b: unknown): string | null {
@@ -155,7 +176,7 @@ function readTopLevelTree(repoRoot: string, maxEntries = 24): string {
       continue;
     }
     if (e.isDirectory()) {
-      if (TREE_SKIP_DIRS.has(e.name)) continue;
+      if (TREE_SKIP_DIRS.has(e.name) || /\.(?:archive|bak|backup|old)$/i.test(e.name)) continue;
       dirs.push(`${e.name}/`);
     } else if (e.isFile()) {
       if (TREE_SKIP_FILES.has(e.name)) continue;

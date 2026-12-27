@@ -383,3 +383,84 @@ export interface BesraTsPrePass {
     { bodyHash?: string; normAstHash?: string; shingles?: string[]; lshBands?: string }
   >;
 }
+
+/**
+ * Extracts normalized `/api/...` paths from fetch/axios calls on a single line.
+ * Tracks balanced `${...}` template expressions, cuts off `?`/`#` outside expressions,
+ * and strips query-suffix interpolations like `/api/stats${params.size ? ...}` -> `/api/stats`.
+ */
+export function extractApiCallPathsFromLine(line: string): string[] {
+  const out: string[] = [];
+  const callRe = /\b(?:fetch|axios\.(?:get|post|put|patch|delete))\s*\(\s*(['"`])(\/api\/)/g;
+  let m: RegExpExecArray | null;
+  while ((m = callRe.exec(line)) !== null) {
+    const quote = m[1]!;
+    const startIdx = m.index + m[0].length - m[2]!.length;
+    let i = startIdx;
+    let raw = '';
+    let exprDepth = 0;
+
+    while (i < line.length) {
+      const ch = line[i]!;
+      if (ch === '\\' && i + 1 < line.length) {
+        raw += ch + line[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (quote === '`' && exprDepth === 0 && ch === '$' && line[i + 1] === '{') {
+        raw += '${';
+        exprDepth = 1;
+        i += 2;
+        continue;
+      }
+      if (exprDepth > 0) {
+        raw += ch;
+        if (ch === '{') exprDepth++;
+        else if (ch === '}') exprDepth--;
+        i++;
+        continue;
+      }
+      if (ch === quote || ch === '?' || ch === '#') break;
+      raw += ch;
+      i++;
+    }
+
+    // Replace balanced `${...}` interpolations, and strip trailing unclosed `${...`.
+    let norm = '';
+    let j = 0;
+    while (j < raw.length) {
+      if (raw[j] === '$' && raw[j + 1] === '{') {
+        const prev = norm.length > 0 ? norm[norm.length - 1]! : '';
+        let k = j + 2;
+        let d = 1;
+        while (k < raw.length && d > 0) {
+          if (raw[k] === '{') d++;
+          else if (raw[k] === '}') d--;
+          k++;
+        }
+        const exprBody = raw.slice(j + 2, d === 0 ? k - 1 : raw.length);
+        if (prev === '/') {
+          norm += '*';
+        } else if (prev === '.') {
+          norm += '*';
+        } else if (d === 0 && /\?|query|qs|param|search/i.test(exprBody)) {
+          // Query suffix attached directly after a path segment (e.g. `/api/stats${params.size ? ...}`).
+        } else if (d !== 0) {
+          // Unclosed multiline interpolation (e.g. `/api/stories/${story`).
+          if (prev === '/') norm += '*';
+        } else {
+          // Inline suffix without slash/dot (e.g. `/api/items${suffix}`) -> ignore query suffix.
+        }
+        j = k;
+        continue;
+      }
+      norm += raw[j]!;
+      j++;
+    }
+
+    norm = norm.replace(/\/+$/, '');
+    if (!norm) norm = '/api';
+    if (norm.startsWith('/api')) out.push(norm);
+  }
+  return out;
+}

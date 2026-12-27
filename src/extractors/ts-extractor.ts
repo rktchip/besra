@@ -7,6 +7,7 @@ import {
   computeNormalizedAstHash,
   computeShinglesAndBands,
   countLines,
+  extractApiCallPathsFromLine,
   normalizeEntityName,
   sha1Hex,
   type BesraTsPrePass,
@@ -728,11 +729,11 @@ export function extractTsFile(
     if (ts.isCallExpression(node)) {
       const line = getLine(sf, node.getStart(sf));
 
-      // app.get('/api/...', ...) route pattern (skip test files like page.request.get('/api/...'))
+      // app.get/post/put/patch/delete/all/head/options('/api/...', ...) route pattern (skip test files)
       if (
         !isTestFile &&
         ts.isPropertyAccessExpression(node.expression) &&
-        /^(get|post|put|patch|delete)$/.test(node.expression.name.text.toLowerCase()) &&
+        /^(get|post|put|patch|delete|all|head|options)$/.test(node.expression.name.text.toLowerCase()) &&
         node.arguments.length >= 1 &&
         ts.isStringLiteralLike(node.arguments[0]!) &&
         node.arguments[0]!.text.startsWith('/')
@@ -861,10 +862,7 @@ export function extractTsFile(
           edges.push({ toFqn: target, kind: 'calls', confidence: 'extracted', line: i + 1 });
         }
       }
-      const apiRe = /\b(?:fetch|axios\.(?:get|post|put|patch|delete))\s*\(\s*['"`](\/api\/[^'"`?\s]+)/g;
-      let am: RegExpExecArray | null;
-      while ((am = apiRe.exec(ln)) !== null) {
-        const normApi = am[1]!.replace(/\$\{[^}]*\}/g, '*').replace(/\/+$/, '') || '/api';
+      for (const normApi of extractApiCallPathsFromLine(ln)) {
         const target = `api:${normApi}`;
         if (!seenSeam.has(target)) {
           seenSeam.add(target);
