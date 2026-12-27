@@ -287,7 +287,8 @@ export async function runBatchSearchTool(
   const rgRawList = rgIndices.map((i) => rawList[i]!);
   const origPatterns = rgRawList.map((q) => (q && typeof q === 'object' && typeof q.pattern === 'string' ? q.pattern : ''));
 
-  const normalizedList = rgRawList.map((q) => {
+  const bareGitTerms = new Map<number, string>();
+  const normalizedList = rgRawList.map((q, idx) => {
     if (!q || typeof q !== 'object') return q as unknown as SearchQuery;
     const qRec = q as { type?: string; pattern?: string; glob?: string; path?: string; maxResults?: number; maxMatches?: number };
     const rawType = typeof qRec.type === 'string' ? qRec.type.toLowerCase() : qRec.type;
@@ -313,8 +314,9 @@ export async function runBatchSearchTool(
       const tokens = rawPat.split(/\s+/);
       const firstTok = (tokens[0] === 'git' ? tokens[1] : tokens[0])?.toLowerCase() ?? '';
       if (firstTok && !READONLY_GIT_SUBCOMMANDS.has(firstTok) && !MUTATING_GIT_SUBCOMMANDS.has(firstTok)) {
+        bareGitTerms.set(idx, rawPat);
         const quotedTerm = rawPat.includes(' ') ? `"${rawPat.replaceAll('"', '\\"')}"` : rawPat;
-        return { ...withPattern, pattern: `log --oneline -n 15 -i --grep=${quotedTerm}` };
+        return { ...withPattern, pattern: `log -n 15 --date=short --format="%h %ad %s" -i --grep=${quotedTerm}` };
       }
     }
     return withPattern.type === 'glob' && withPattern.caseSensitive === undefined
@@ -375,14 +377,54 @@ export async function runBatchSearchTool(
   );
   let rawText = res.text;
 
-  // Fallback 1 & 2: explicit .gitignored single-file searches (non-secret) & directory-segment glob matches.
+  // Fallback 1, 2 & 3: explicit .gitignored single-file searches (non-secret),
+  // directory-segment glob matches, and bare-term git path/pickaxe fallback.
   if (Array.isArray(normalizedList)) {
     const sections = rawText.split(/(?=^## Query \d+ )/m);
-    const updated = sections.map((sec) => {
+    const updated = await Promise.all(sections.map(async (sec) => {
       const m = /^## Query (\d+) /.exec(sec);
       if (!m) return sec;
-      const q = normalizedList[Number(m[1]) - 1] as { type?: string; pattern?: string; path?: string; caseSensitive?: boolean } | undefined;
+      const qIdx = Number(m[1]) - 1;
+      const q = normalizedList[qIdx] as { type?: string; pattern?: string; path?: string; caseSensitive?: boolean } | undefined;
       if (!q || !q.pattern) return sec;
+
+      const bareTerm = bareGitTerms.get(qIdx);
+      if (q.type === 'git' && bareTerm && !sec.includes('ERROR:')) {
+        const body = sec.split('\n').slice(1).join('\n').trim();
+        if (!body || body === '(empty output)' || body === '(no output)' || body === '(no matches)') {
+          const absCandidate = path.resolve(cwd, bareTerm);
+          const relCandidate = path.relative(cwd, absCandidate).replaceAll('\\', '/');
+          const isInsideSafeFile =
+            relCandidate &&
+            !relCandidate.startsWith('..') &&
+            !isSecretEnvFile(relCandidate) &&
+            fs.existsSync(absCandidate) &&
+            (() => {
+              try { return fs.statSync(absCandidate).isFile(); } catch { return false; }
+            })();
+          let fallbackPat: string | null = null;
+          if (isInsideSafeFile) {
+            const quotedFile = relCandidate.includes(' ') ? `"${relCandidate.replaceAll('"', '\\"')}"` : relCandidate;
+            fallbackPat = `log -n 10 --date=short --format="%h %ad %s" -- ${quotedFile}`;
+          } else if (!bareTerm.includes(' ') && bareTerm.length >= 3) {
+            fallbackPat = `log -n 10 --date=short --format="%h %ad %s" -S ${bareTerm}`;
+          }
+          if (fallbackPat) {
+            try {
+              const fbRes = await runBatchSearch(
+                { cwd, queries: [{ type: 'git', pattern: fallbackPat }], maxChars: 4096 },
+                allowNativeBinary ? undefined : { forceNodeFallback: true },
+              );
+              const fbLines = fbRes.text.split('\n').slice(1).join('\n').trim();
+              if (fbLines && fbLines !== '(empty output)' && fbLines !== '(no output)' && fbLines !== '(no matches)' && !fbLines.includes('ERROR:')) {
+                return `## Query ${m[1]} [git] ${fallbackPat}\n${fbLines}\n\n`;
+              }
+            } catch {
+              // ignore fallback error
+            }
+          }
+        }
+      }
 
       if ((q.type === 'text' || q.type === 'regex' || q.type === 'rg') && q.path && sec.includes('(no matches)')) {
         const rel = q.path.replaceAll('\\', '/');
@@ -410,7 +452,7 @@ export async function runBatchSearchTool(
       }
 
       return sec;
-    });
+    }));
     rawText = updated.join('');
   }
 
@@ -632,10 +674,24 @@ export async function runBatchSearchTool(
 
     const targetMax = targetMaxPerQuery[qIdx] ?? 24;
     const hasExplicitMax = typeof origQ?.maxResults === 'number';
+    const isSingleFileTarget = Boolean(
+      origQ?.path &&
+        (() => {
+          try {
+            return fs.statSync(path.resolve(cwd, origQ.path)).isFile();
+          } catch {
+            return false;
+          }
+        })(),
+    );
     const maxPerFile =
-      !hasExplicitMax && rankedBlocks.length > 1
-        ? Math.max(4, Math.ceil(targetMax / Math.min(rankedBlocks.length, 4)))
-        : Number.MAX_SAFE_INTEGER;
+      isSingleFileTarget || rankedBlocks.length <= 1
+        ? Number.MAX_SAFE_INTEGER
+        : !hasExplicitMax
+          ? Math.max(4, Math.ceil(targetMax / Math.min(rankedBlocks.length, 4)))
+          : rankedBlocks.length >= 3
+            ? Math.max(4, Math.ceil(targetMax / Math.min(rankedBlocks.length, 5)))
+            : Number.MAX_SAFE_INTEGER;
 
     const kept: string[] = [];
     const shownCounts = new Map<string, number>();

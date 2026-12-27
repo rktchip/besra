@@ -416,6 +416,22 @@ function formatClaudeCompareMarkdown(base: ClaudeBenchMetrics, trial: ClaudeBenc
   ].join('\n');
 }
 
+function brandBenchMarkdown(md: string): string {
+  return md
+    .replaceAll('# agy-fast Transcript Benchmark', '# Besra Transcript Benchmark')
+    .replaceAll('Sessions using agy-fast', 'Sessions using Besra')
+    .replaceAll('agy-fast avg packing', 'Besra batch packing')
+    .replaceAll('(agy-fast:', '(besra:')
+    .replaceAll('agy-fast MCP spills', 'Besra MCP spills')
+    .replaceAll('agy-fast budget truncations', 'Besra budget truncations')
+    .replaceAll('agy-fast maxResults caps', 'Besra maxResults caps')
+    .replaceAll('agy-fast tool errors', 'Besra tool errors')
+    .replaceAll('agy-fast verify failures', 'Besra verify failures')
+    .replaceAll('agy-fast dispatch', 'Besra batch dispatch')
+    .replaceAll('agy-fast tool calls', 'Besra tool calls')
+    .replaceAll('agy-fast health', 'Besra health');
+}
+
 export async function runBesraBench(args: string[]): Promise<{ text: string; exitCode: number }> {
   const jsonMode = args.includes('--json');
   const compareIdx = args.indexOf('--compare');
@@ -460,7 +476,7 @@ export async function runBesraBench(args: string[]): Promise<{ text: string; exi
       return { text: `${JSON.stringify({ baseline: { ...base, besra: baseAdopt }, trial: { ...trial, besra: trialAdopt } }, null, 2)}\n`, exitCode: 0 };
     }
     return {
-      text: `${formatCompareMarkdown(base, trial, { title: '# Besra A/B Comparison', before: 'baseline', after: 'besra' })}${formatBesraCompareSummary(baseAdopt, trialAdopt)}\n`,
+      text: `${brandBenchMarkdown(formatCompareMarkdown(base, trial, { title: '# Besra A/B Comparison', before: 'baseline', after: 'besra' }))}${formatBesraCompareSummary(baseAdopt, trialAdopt)}\n`,
       exitCode: 0,
     };
   }
@@ -520,5 +536,5 @@ export async function runBesraBench(args: string[]): Promise<{ text: string; exi
   const adoptLine =
     `\n- Besra Adoption: ${adoption.adoptionPct}% (besra=${adoption.besraCalls} [eager=${adoption.eagerBesraCalls}, lazy=${adoption.lazyBesraCalls}], raw_fallback=${adoption.rawFallbackCalls}, blind_full_reads=${adoption.blindLargeReads})` +
     `\n- Tokens: uncached_in=${adoption.uncachedInputTokens.toLocaleString('en-US')}, cache_read=${adoption.cacheReadTokens.toLocaleString('en-US')}, output=${adoption.outputTokens.toLocaleString('en-US')}, peak_ctx=${adoption.peakContextTokens.toLocaleString('en-US')}`;
-  return { text: `${formatMetricsMarkdown(metrics)}${adoptLine}\n`, exitCode: 0 };
+  return { text: `${brandBenchMarkdown(formatMetricsMarkdown(metrics))}${adoptLine}\n`, exitCode: 0 };
 }

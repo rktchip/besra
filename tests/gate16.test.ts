@@ -489,10 +489,18 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
     assert.equal(kindRes.isError, false);
     assert.ok(kindRes.text.includes('src/app.ts'), kindRes.text);
 
-    // bare git search rewrite + mutating rejection
+    // bare git search rewrite (dated) + pickaxe fallback + mutating rejection
     const gitSearch = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'git', pattern: 'coolify' }] });
     assert.equal(gitSearch.text.includes('ERROR:'), false, gitSearch.text);
-    assert.ok(gitSearch.text.includes('Add Dockerfile for coolify deploy'), gitSearch.text);
+    assert.match(gitSearch.text, /\b\d{4}-\d{2}-\d{2}\s+Add Dockerfile for coolify deploy/, gitSearch.text);
+
+    const gitPickaxe = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'git', pattern: 'topsecret_never_msg' }] });
+    assert.equal(gitPickaxe.text.includes('ERROR:'), false, gitPickaxe.text);
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const hello = 1;\nexport const PICKAXE_ONLY_TOKEN = 42;\n', 'utf8');
+    execFileSync('git', ['-C', repo, 'add', 'src/app.ts'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repo, 'commit', '-m', 'chore: misc update'], { stdio: 'ignore' });
+    const gitPickHit = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'git', pattern: 'PICKAXE_ONLY_TOKEN' }] });
+    assert.match(gitPickHit.text, /\b\d{4}-\d{2}-\d{2}\s+chore: misc update/, gitPickHit.text);
 
     const gitMut = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'git', pattern: 'reset --hard' }] });
     assert.ok(gitMut.text.includes('ERROR:'), `mutating git command must be rejected:\n${gitMut.text}`);
@@ -507,16 +515,17 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
     assert.equal(envCard.includes('topsecret'), false, '.env must never be previewed');
     store.close();
 
-    // Mixed deploy signals
+    // Mixed deploy signals (with last-commit dates)
     const manifest = extractRuntimeManifest(repo);
     const mLines = formatRuntimeManifestLines(manifest).join('\n');
     assert.equal(manifest.mixedDeploy, true);
-    assert.ok(
-      mLines.includes('Deploy: docker-compose (pocketbase, app), Dockerfile, vercel.json (mixed deploy configs — check git log to confirm active target)'),
+    assert.match(
+      mLines,
+      /Deploy: docker-compose \(pocketbase, app\) \[\d{4}-\d{2}-\d{2}\], Dockerfile \[\d{4}-\d{2}-\d{2}\], vercel\.json \[\d{4}-\d{2}-\d{2}\] \(mixed deploy configs — check batch_search\(git\) to confirm active target\)/,
       mLines,
     );
 
-    // Double-prefix bench normalization (mcp_besra_besra_arch_map -> arch_map)
+    // Double-prefix bench normalization (mcp_besra_besra_arch_map -> arch_map) + Besra branding
     const txDir = mkTmp('besra-g16-bench-tx-');
     const logDir = path.join(txDir, '.system_generated', 'logs');
     fs.mkdirSync(logDir, { recursive: true });
@@ -530,7 +539,9 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
     const benchRes = await runBesraBench(['--compare', txDir, txDir]);
     assert.equal(benchRes.exitCode, 0);
     assert.ok(benchRes.text.includes('arch_map:1') && benchRes.text.includes('batch_search:1'), benchRes.text);
+    assert.ok(benchRes.text.includes('Besra batch packing') && benchRes.text.includes('Besra tool errors'), benchRes.text);
     assert.equal(benchRes.text.includes('besra_arch_map'), false, benchRes.text);
+    assert.equal(benchRes.text.includes('agy-fast'), false, benchRes.text);
   });
 
   it('nudges Turn-0 on mixed deploy, ranks tools/checks & scratch docs cleanly, strips agy-fast spills, and backfills rank-0 code in text search', async () => {
@@ -544,7 +555,7 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
       deploySignals: ['docker-compose (app)', 'Dockerfile', 'vercel.json'],
       mixedDeploy: true,
     });
-    assert.ok(mixedLine?.includes('deploy: mixed (docker-compose (app), Dockerfile, vercel.json; check git)'), mixedLine ?? '');
+    assert.ok(mixedLine?.includes('deploy: mixed (docker-compose (app), Dockerfile, vercel.json; check batch_search(git))'), mixedLine ?? '');
 
     const singleLine = formatSessionManifestLine({
       frameworks: ['next 15.0'],
@@ -597,5 +608,25 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
       res.text.indexOf('src/app/route.ts') < res.text.indexOf('legacy/css/'),
       `expected src/app/route.ts before legacy/css/, got:\n${res.text}`,
     );
+
+    // 4. Multi-file diversity capping even when explicit maxMatches is passed
+    const divRepo = mkTmp('besra-g16-diversity-');
+    fs.mkdirSync(path.join(divRepo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(divRepo, 'src', 'a-noisy.ts'),
+      Array.from({ length: 20 }, (_, i) => `export const divTokA${i} = "DIV_TARGET";`).join('\n'),
+      'utf8',
+    );
+    for (const f of ['b-one.ts', 'c-two.ts', 'd-three.ts']) {
+      fs.writeFileSync(path.join(divRepo, 'src', f), `export const hit = "DIV_TARGET";\n`, 'utf8');
+    }
+    const divRes = await runBatchSearchTool({
+      cwd: divRepo,
+      queries: [{ type: 'text', pattern: 'DIV_TARGET', maxMatches: 20 }],
+    });
+    assert.equal(divRes.isError, false);
+    for (const expected of ['src/a-noisy.ts', 'src/b-one.ts', 'src/c-two.ts', 'src/d-three.ts']) {
+      assert.ok(divRes.text.includes(expected), `expected ${expected} in diverse result:\n${divRes.text}`);
+    }
   });
 });
