@@ -928,7 +928,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
     for (const ut of unitTests) linkedTests.push(`- ${ut}`);
   } else {
     if (unitTests.length > 0) {
-      // Group by directory so shared paths print once (saves ~140 bytes on multi-test features).
+      const unitCap = maxBytes >= 6000 ? 10 : 6;
       const byDir = new Map<string, string[]>();
       for (const u of unitTests) {
         const d = path.posix.dirname(u);
@@ -939,13 +939,58 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       const primaryDir = [...byDir.entries()].sort((a, b) => b[1].length - a[1].length)[0]!;
       const extraUnit = unitTests.length - primaryDir[1].length;
       linkedTests.push(
-        `- unit (${primaryDir[0]}): ${primaryDir[1].slice(0, 6).join(', ')}${extraUnit > 0 ? `, +${extraUnit}` : ''}`,
+        `- unit (${primaryDir[0]}): ${primaryDir[1].slice(0, unitCap).join(', ')}${extraUnit > 0 ? `, +${extraUnit}` : ''}`,
       );
     }
     if (e2eTests.length > 0) {
-      linkedTests.push(`- e2e: ${e2eTests.slice(0, 3).map((e) => path.posix.basename(e)).join(', ')}`);
+      linkedTests.push(`- e2e: ${e2eTests.slice(0, maxBytes >= 6000 ? 5 : 3).map((e) => path.posix.basename(e)).join(', ')}`);
     }
   }
+
+  const isFrontier = maxBytes >= 6000 && Boolean(repoRoot);
+  const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot!, whyDocs, 2, 16) : [];
+  const constLines: string[] = [];
+  if (isFrontier && repoRoot) {
+    const upperStem = norm.toUpperCase();
+    const constRows = store.db
+      .prepare(
+        entFileIds.length > 0
+          ? `SELECT DISTINCT f.rel_path, s.name, s.start_line, s.end_line
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.kind = 'constant'
+               AND (s.file_id IN (${entFileIds.map(() => '?').join(',')}) OR upper(s.name) LIKE ?)
+               AND f.layer != 'test'
+             ORDER BY length(s.name) ASC LIMIT 4`
+          : `SELECT DISTINCT f.rel_path, s.name, s.start_line, s.end_line
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.kind = 'constant' AND upper(s.name) LIKE ? AND f.layer != 'test'
+             ORDER BY length(s.name) ASC LIMIT 4`,
+      )
+      .all(...(entFileIds.length > 0 ? [...entFileIds, `%${upperStem}%`] : [`%${upperStem}%`])) as Array<{
+      rel_path: string;
+      name: string;
+      start_line: number;
+      end_line: number;
+    }>;
+    let totalLines = 0;
+    for (const cr of constRows) {
+      if (totalLines >= 18 || isSecretEnvFile(cr.rel_path)) break;
+      try {
+        const abs = resolveSafeRepoPath(repoRoot, cr.rel_path);
+        const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+        const lo = Math.max(1, Number(cr.start_line));
+        const hi = Math.min(lines.length, Math.max(lo, Number(cr.end_line)), lo + Math.min(6, 18 - totalLines - 1));
+        constLines.push(`### ${cr.rel_path}:${lo}-${hi} (${cr.name})`);
+        for (let ln = lo; ln <= hi; ln++) {
+          constLines.push(`  ${ln}: ${(lines[ln - 1] ?? '').slice(0, 130)}`);
+          totalLines++;
+        }
+      } catch {
+        // skip unreadable constant file
+      }
+    }
+  }
+  const backendMin = isFrontier ? Math.min(backendLines.length, 12) : Math.min(backendLines.length, 6);
 
   return packCardSections(
     `# Besra Entity: ${target} (stem: ${norm})`,
@@ -954,10 +999,12 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
       { heading: 'Schema Diff', priority: 1, minLines: schemaDiffLines.length > 0 ? 2 : 0, lines: schemaDiffLines },
       { heading: 'Provider Meta', priority: 1, minLines: metaLines.length > 0 ? 1 : 0, lines: metaLines },
       { heading: 'Relations', priority: 1, minLines: 2, lines: relLines },
-      { heading: 'Backend', priority: 1, minLines: Math.min(backendLines.length, 6), lines: backendLines },
+      { heading: 'Backend', priority: 1, minLines: backendMin, lines: backendLines },
+      { heading: 'Domain Constants', priority: 2, minLines: 0, lines: constLines },
       { heading: 'DTOs & Clients', priority: 2, minLines: 1, lines: dtoLines },
       { heading: 'AI Contracts', priority: 2, minLines: 1, lines: aiLines },
       { heading: 'Why / Docs', priority: 1, minLines: Math.min(whyDocs.length, 5), lines: whyDocs },
+      { heading: 'Doc Excerpts', priority: 2, minLines: 0, lines: docExcerpts },
       { heading: 'Linked Tests', priority: 1, minLines: linkedTests.length > 0 ? linkedTests.length : 0, lines: linkedTests },
       { heading: 'Routes', priority: 2, minLines: Math.min(routeLines.length, 2), lines: routeLines },
     ],
@@ -2070,6 +2117,94 @@ export function queryFileSkeleton(
   );
 }
 
+function readRecentGitCommits(repoRoot: string, relPath: string, limit = 4): string[] {
+  if (!fs.existsSync(path.join(repoRoot, '.git'))) return [];
+  try {
+    const out = execFileSync(
+      'git',
+      ['-C', repoRoot, 'log', '-n', String(limit), '--date=short', '--format=%h %ad %s', '--', relPath],
+      { encoding: 'utf8', timeout: 400, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    return out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => `- ${l.slice(0, 140)}`);
+  } catch {
+    return [];
+  }
+}
+
+function readDocExcerptsFromWhyLines(
+  repoRoot: string,
+  whyLines: readonly string[],
+  maxDocs = 2,
+  maxLinesEach = 16,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of whyLines) {
+    if (seen.size >= maxDocs) break;
+    // Match `- docs/FOO.md:12-34` or `- [extracted] docs/FOO.md:12-34`
+    const m = /^-\s+(?:\[[^\]]+\]\s+)?([^\s:()]+\.md)(?::(\d+)(?:-(\d+))?)?/i.exec(raw.trim());
+    if (!m?.[1]) continue;
+    const rel = m[1];
+    const startLn = m[2] ? Math.max(1, Number.parseInt(m[2], 10)) : 1;
+    const endLn = m[3] ? Math.max(startLn, Number.parseInt(m[3], 10)) : startLn + maxLinesEach - 1;
+    const key = `${rel}:${startLn}`;
+    if (seen.has(key) || isSecretEnvFile(rel)) continue;
+    seen.add(key);
+    try {
+      const abs = resolveSafeRepoPath(repoRoot, rel);
+      if (!fs.existsSync(abs)) continue;
+      const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+      const hi = Math.min(lines.length, endLn, startLn + maxLinesEach - 1);
+      out.push(`### ${rel}:${startLn}-${hi}`);
+      for (let ln = startLn; ln <= hi; ln++) {
+        out.push(`  ${ln}: ${(lines[ln - 1] ?? '').slice(0, 140)}`);
+      }
+    } catch {
+      // skip unreadable doc
+    }
+  }
+  return out;
+}
+
+function readCallerSnippets(
+  store: BesraStore,
+  repoRoot: string,
+  targetFileId: number,
+  limit = 3,
+): string[] {
+  const rows = store.db
+    .prepare(
+      `SELECT DISTINCT sf.rel_path, e.line, e.kind, e.confidence
+       FROM edges e JOIN files sf ON sf.id = e.from_file_id
+       WHERE e.to_file_id = ? AND e.from_file_id != ? AND e.kind IN ('calls','imports','injects_di')
+         AND sf.layer != 'doc'
+       ORDER BY (CASE e.confidence
+         WHEN 'ipc_seam' THEN 0 WHEN 'api_route' THEN 1 WHEN 'receiver_type' THEN 2
+         WHEN 'import_scope' THEN 3 WHEN 'same_file' THEN 4 WHEN 'unique_name' THEN 5
+         WHEN 'fqn' THEN 6 ELSE 7 END), sf.rel_path, e.line
+       LIMIT ?`,
+    )
+    .all(targetFileId, targetFileId, limit) as Array<{ rel_path: string; line: number; kind: string; confidence: string }>;
+  const out: string[] = [];
+  for (const r of rows) {
+    if (isSecretEnvFile(r.rel_path)) continue;
+    try {
+      const abs = resolveSafeRepoPath(repoRoot, r.rel_path);
+      if (!fs.existsSync(abs)) continue;
+      const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+      const ln = Math.max(1, Math.min(lines.length, Number(r.line)));
+      out.push(`- ${r.rel_path}:${ln} [${r.kind}/${r.confidence}] :: ${(lines[ln - 1] ?? '').trim().slice(0, 120)}`);
+    } catch {
+      // ignore read failure
+    }
+  }
+  return out;
+}
+
 export function queryDirectCallers(
   store: BesraStore,
   fileId: number,
@@ -2211,15 +2346,35 @@ export function queryAuto(
     const linkedTests = queryLinkedTests(store, [Number(fRow.id)], [fRow.rel_path], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 3);
     const coChanged = queryCoChangedFiles(store, repoRoot, fRow.rel_path, 4);
     const warnings = fRow.parse_error ? [`- [incomplete_parse] ${fRow.parse_error}; symbol list may omit definitions`] : [];
+    const isFrontier = maxBytes >= 6000;
+    const sourceLines: string[] = [];
+    if (isFrontier && fRow.loc <= 120 && !isSecretEnvFile(fRow.rel_path)) {
+      try {
+        const abs = resolveSafeRepoPath(repoRoot, fRow.rel_path);
+        const rawLines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+        for (let ln = 1; ln <= Math.min(rawLines.length, 120); ln++) {
+          sourceLines.push(`L${ln}: ${(rawLines[ln - 1] ?? '').slice(0, 130)}`);
+        }
+      } catch {
+        // omit on read failure
+      }
+    }
+    const callerSnippets = isFrontier ? readCallerSnippets(store, repoRoot, Number(fRow.id), 3) : [];
+    const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot, whyDocs, 2, 14) : [];
+    const recentGit = isFrontier ? readRecentGitCommits(repoRoot, fRow.rel_path, 4) : [];
     return packCardSections(
       `# Besra Auto: ${fRow.rel_path} (${fRow.lang}, ${fRow.loc}L, ${fRow.layer})`,
       [
         { heading: 'Warnings', priority: 1, minLines: warnings.length, lines: warnings },
         { heading: 'Symbols', priority: 1, minLines: Math.min(syms.length, 6), lines: syms.map((s) => `- [${s.kind}] ${s.name} [${s.start_line}-${s.end_line}] :: ${s.signature.slice(0, 72)}`) },
         { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
+        { heading: 'Caller Snippets', priority: 2, minLines: 0, lines: callerSnippets },
         { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
+        { heading: 'Doc Excerpts', priority: 2, minLines: 0, lines: docExcerpts },
         { heading: 'Linked Tests', priority: 2, minLines: 0, lines: linkedTests },
         { heading: 'Co-Changed Files', priority: 2, minLines: 0, lines: coChanged.map((c) => `- ${c.relPath} (${c.count} co-commits)`) },
+        { heading: 'Recent Git Commits', priority: 2, minLines: 0, lines: recentGit },
+        { heading: 'Source', priority: 2, minLines: 0, lines: sourceLines },
       ],
       maxBytes,
     );
@@ -2284,21 +2439,26 @@ export function queryAuto(
       .all(symId, fileId) as Array<{ line: number; io_kind: string; snippet: string }>;
     const whyDocs = queryWhyDocs(store, [fileId], [symHit.name], [], 5, 110);
     const linkedTests = queryLinkedTests(store, [fileId], [symHit.rel_path], [symHit.name], [], 3);
+    const isFrontier = maxBytes >= 6000;
+    const maxInlineSpan = isFrontier ? 120 : 35;
     const sourceLines: string[] = [];
     const span = symHit.end_line - symHit.start_line + 1;
-    if (symHit.start_line >= 1 && span >= 1 && span <= 35 && !isSecretEnvFile(symHit.rel_path)) {
+    if (symHit.start_line >= 1 && span >= 1 && span <= maxInlineSpan && !isSecretEnvFile(symHit.rel_path)) {
       try {
         const abs = resolveSafeRepoPath(repoRoot, symHit.rel_path);
         const rawLines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
         const endLn = Math.min(symHit.end_line, rawLines.length);
         for (let ln = symHit.start_line; ln <= endLn; ln++) {
-          const line = (rawLines[ln - 1] ?? '').slice(0, 120);
+          const line = (rawLines[ln - 1] ?? '').slice(0, 130);
           sourceLines.push(`L${ln}: ${line}`);
         }
       } catch {
         // omit source on read failure
       }
     }
+    const callerSnippets = isFrontier ? readCallerSnippets(store, repoRoot, fileId, 3) : [];
+    const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot, whyDocs, 2, 18) : [];
+    const recentGit = isFrontier ? readRecentGitCommits(repoRoot, symHit.rel_path, 4) : [];
     return packCardSections(
       `# Besra Auto: ${symHit.name} (${symHit.kind} @ ${symHit.rel_path}:${symHit.start_line}-${symHit.end_line})`,
       [
@@ -2310,6 +2470,7 @@ export function queryAuto(
           lines: loopIos.map((l) => `- [LOOP_IO:${l.io_kind}] L${l.line} ${l.snippet}`),
         },
         { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
+        { heading: 'Caller Snippets', priority: 2, minLines: 0, lines: callerSnippets },
         {
           heading: 'Entity Reads/Writes',
           priority: 2,
@@ -2323,7 +2484,9 @@ export function queryAuto(
           lines: callOps.map((c) => `- ${c.kind} -> ${c.target_file ?? c.to_fqn} (L${c.line})`),
         },
         { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
+        { heading: 'Doc Excerpts', priority: 2, minLines: 0, lines: docExcerpts },
         { heading: 'Linked Tests', priority: 2, minLines: 0, lines: linkedTests },
+        { heading: 'Recent Git Commits', priority: 2, minLines: 0, lines: recentGit },
         { heading: 'Source', priority: 2, minLines: 0, lines: sourceLines },
       ],
       maxBytes,

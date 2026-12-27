@@ -31,17 +31,27 @@ export function splitIdentifierTokens(raw: string, maxChars = 3072): string {
   return out.join(' ');
 }
 
+const NOISE_CALL_PREFIXES: readonly string[] = [
+  'std::', 'cuda', 'cublas', 'cudnn', 'nccl', 'nvtx', 'JSON.', 'Math.', 'Object.', 'Array.',
+  'Number.', 'String.', 'console.', 'Vec::', 'String::', 'Option::', 'Result::', 'Box::',
+  'Arc::', 'Rc::', 'HashMap::', 'HashSet::', 'BTreeMap::', 'BTreeSet::', 'Path::', 'PathBuf::',
+  'fs::', 'std::fs::', 'Yii.', 'Yii::',
+];
+
 const NOISE_CALL_TARGETS = new Set<string>([
   'push', 'push_back', 'emplace_back', 'pop', 'pop_back', 'size', 'len', 'length',
   'empty', 'is_empty', 'begin', 'end', 'cbegin', 'cend', 'c_str', 'data', 'get',
   'set', 'at', 'front', 'back', 'clear', 'reserve', 'resize', 'insert', 'erase',
   'find', 'count', 'contains', 'to_string', 'toString', 'clone', 'copy', 'unwrap',
-  'unwrap_or', 'expect', 'ok', 'err', 'some', 'none', 'is_some', 'is_none', 'is_ok',
-  'is_err', 'map', 'filter', 'reduce', 'forEach', 'flatMap', 'slice', 'splice',
+  'unwrap_or', 'unwrap_or_else', 'unwrap_or_default', 'expect', 'ok', 'err', 'some', 'none',
+  'is_some', 'is_none', 'is_ok', 'is_err', 'and_then', 'or_else', 'ok_or', 'ok_or_else',
+  'into_inner', 'to_ascii_lowercase', 'to_ascii_uppercase', 'to_owned', 'to_vec',
+  'as_slice', 'as_mut', 'borrow', 'borrow_mut', 'lock', 'try_lock',
+  'map', 'filter', 'reduce', 'forEach', 'flatMap', 'slice', 'splice',
   'concat', 'join', 'split', 'trim', 'toLowerCase', 'toUpperCase', 'startsWith',
   'endsWith', 'includes', 'indexOf', 'replace', 'match', 'test', 'has', 'keys',
   'values', 'entries', 'from', 'into', 'as_ref', 'as_str', 'as_bytes', 'iter',
-  'into_iter', 'collect', 'next', 'move', 'forward', 'min', 'max', 'abs', 'floor',
+  'into_iter', 'collect', 'next', 'move', 'min', 'max', 'abs', 'floor',
   'ceil', 'round', 'sqrt', 'pow', 'clamp', 'swap', 'sort', 'printf', 'fprintf',
   'snprintf', 'sprintf', 'memcpy', 'memset', 'memmove', 'memcmp', 'malloc', 'free',
   'calloc', 'realloc', 'assert', 'static_assert', 'make_shared', 'make_unique',
@@ -49,6 +59,15 @@ const NOISE_CALL_TARGETS = new Set<string>([
   'format', 'println', 'eprintln', 'print', 'write', 'writeln', 'vec', 'str', 'int',
   'float', 'bool', 'list', 'dict', 'tuple', 'range', 'enumerate', 'zip', 'isinstance',
   'getattr', 'setattr', 'hasattr', 'append', 'extend',
+  '__syncthreads', '__shfl_down_sync', '__shfl_xor_sync',
+  'assertEqual', 'assertEquals', 'assertTrue', 'assertFalse', 'assertIn', 'assertNotIn',
+  'assertIsNone', 'assertIsNotNone', 'assertRaises', 'assertAlmostEqual',
+  'assert_eq', 'assert_ne', 'debug_assert',
+  'Some', 'None', 'Ok', 'Err',
+  'isset', 'unset', 'compact', 'require', 'require_once', 'include_once',
+  'parseInt', 'parseFloat', 'isNaN', 'setTimeout', 'clearTimeout', 'setInterval',
+  'clearInterval', 'readFileSync', 'writeFileSync', 'existsSync', 'statSync',
+  'stringify', 'parse', 'isArray',
 ]);
 
 export interface StoredFileStat {
@@ -419,7 +438,8 @@ export class BesraStore {
         for (const edge of rec.edges) {
           const fromSymId = edge.fromSymbolFqn ? (symbolIdByFqn.get(edge.fromSymbolFqn) ?? null) : null;
           const target = edge.toFqPath ?? edge.toFqn;
-          if (edge.kind === 'calls' && !edge.toFqPath) {
+          if (edge.kind === 'calls' && !edge.toFqPath && !target.startsWith('ipc:') && !target.startsWith('api:')) {
+            if (NOISE_CALL_PREFIXES.some((p) => target.startsWith(p))) continue;
             const bare = target.split(/::|\./).pop() ?? target;
             if (NOISE_CALL_TARGETS.has(bare) && !localSymNames.has(bare)) continue;
           }
@@ -587,7 +607,7 @@ export class BesraStore {
    * so incremental 1-file edits stay fast even on 10k-file repos.
    */
   resolveCrossFileLinks(dirtyFileIds?: readonly number[], onProgress?: (done: number, total: number) => void): void {
-    const updStmt = this.db.prepare('UPDATE edges SET to_file_id = ?, to_symbol_id = ? WHERE id = ?');
+    const updStmt = this.db.prepare('UPDATE edges SET to_file_id = ?, to_symbol_id = ?, confidence = ? WHERE id = ?');
     const langFamily = (lang: string): string => {
       const l = lang.toLowerCase();
       if (l === 'ts' || l === 'tsx' || l === 'js' || l === 'jsx' || l === 'vue' || l === 'svelte') return 'js';
@@ -599,6 +619,81 @@ export class BesraStore {
       kind === 'calls' || kind === 'extends' || kind === 'implements';
     const isCrossLangSeamTarget = (target: string): boolean =>
       target.startsWith('ipc:') || target.startsWith('api:');
+    const sameDirEligibleLang = (lang: string): boolean => {
+      const l = lang.toLowerCase();
+      return l === 'c' || l === 'cpp' || l === 'rust' || l === 'go' || l === 'java' || l === 'kotlin';
+    };
+    const extractQualifierSuffix = (fqn: string): string | null => {
+      const tail = fqn.includes('#') ? fqn.slice(fqn.lastIndexOf('#') + 1) : fqn;
+      const m = /([A-Za-z_][A-Za-z0-9_]*)(?:::|\.)([A-Za-z_][A-Za-z0-9_]*)$/.exec(tail);
+      return m?.[1] && m[2] ? `${m[1]}::${m[2]}` : null;
+    };
+    const buildImportScope = (): Map<number, Set<number>> => {
+      const map = new Map<number, Set<number>>();
+      const rows = this.db
+        .prepare("SELECT from_file_id, to_file_id FROM edges WHERE kind = 'imports' AND to_file_id IS NOT NULL")
+        .all() as Array<{ from_file_id: number; to_file_id: number }>;
+      for (const r of rows) {
+        const from = Number(r.from_file_id);
+        const to = Number(r.to_file_id);
+        let set = map.get(from);
+        if (!set) {
+          set = new Set();
+          map.set(from, set);
+        }
+        set.add(to);
+      }
+      return map;
+    };
+    const twoHopImportCache = new Map<number, Set<number>>();
+    const getTwoHopImports = (fromFileId: number, importScope: ReadonlyMap<number, ReadonlySet<number>>): Set<number> => {
+      const cached = twoHopImportCache.get(fromFileId);
+      if (cached) return cached;
+      const out = new Set<number>();
+      const hop1 = importScope.get(fromFileId);
+      if (hop1) {
+        for (const h1 of hop1) {
+          const hop2 = importScope.get(h1);
+          if (!hop2) continue;
+          for (const h2 of hop2) {
+            if (h2 !== fromFileId && !hop1.has(h2)) out.add(h2);
+          }
+        }
+      }
+      twoHopImportCache.set(fromFileId, out);
+      return out;
+    };
+    const pickScopedCandidate = <T extends { fileId: number }>(
+      fromFileId: number,
+      srcLang: string,
+      candidates: ReadonlyArray<T>,
+      importScope: ReadonlyMap<number, ReadonlySet<number>>,
+      dirByFileId: ReadonlyMap<number, string>,
+      exactUniqueConf: string,
+    ): { hit: T; conf: string } | null => {
+      if (candidates.length === 0) return null;
+      if (candidates.length === 1) return { hit: candidates[0]!, conf: exactUniqueConf };
+      const sameFile = candidates.filter((c) => c.fileId === fromFileId);
+      if (sameFile.length === 1) return { hit: sameFile[0]!, conf: 'same_file' };
+      const imported = importScope.get(fromFileId);
+      if (imported && imported.size > 0) {
+        const inImports = candidates.filter((c) => imported.has(c.fileId));
+        if (inImports.length === 1) return { hit: inImports[0]!, conf: 'import_scope' };
+        const hop2 = getTwoHopImports(fromFileId, importScope);
+        if (hop2.size > 0) {
+          const inHop2 = candidates.filter((c) => hop2.has(c.fileId));
+          if (inHop2.length === 1) return { hit: inHop2[0]!, conf: 'import_scope' };
+        }
+      }
+      if (sameDirEligibleLang(srcLang)) {
+        const srcDir = dirByFileId.get(fromFileId);
+        if (srcDir !== undefined) {
+          const inDir = candidates.filter((c) => dirByFileId.get(c.fileId) === srcDir);
+          if (inDir.length === 1) return { hit: inDir[0]!, conf: 'same_dir' };
+        }
+      }
+      return null;
+    };
     const normalizeRoutePattern = (raw: string): string => {
       const noMethod = raw.replace(/^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|PAGE)\s+/i, '').trim();
       return noMethod.replace(/\[[^\]]+\]/g, '*').replace(/:[A-Za-z_][A-Za-z0-9_]*/g, '*').replace(/\/+$/, '').toLowerCase();
@@ -681,20 +776,24 @@ export class BesraStore {
           if (matches.length !== 1) continue;
           const tgt = matches[0]!;
           const symRow = findSymStmt.get(tgt.targetFileId, tgt.origName) as { id: number } | undefined;
-          updStmt.run(tgt.targetFileId, symRow ? Number(symRow.id) : null, Number(ce.id));
+          updStmt.run(tgt.targetFileId, symRow ? Number(symRow.id) : null, 'reexport', Number(ce.id));
         }
       });
     };
 
     if (dirtyFileIds && dirtyFileIds.length > 0) {
       const fileLangById = new Map<number, string>();
-      for (const r of this.db.prepare('SELECT id, lang FROM files').all() as Array<{ id: number; lang: string }>) {
-        fileLangById.set(Number(r.id), r.lang);
+      const dirByFileId = new Map<number, string>();
+      for (const r of this.db.prepare('SELECT id, rel_path, lang FROM files').all() as Array<{ id: number; rel_path: string; lang: string }>) {
+        const fid = Number(r.id);
+        fileLangById.set(fid, r.lang);
+        dirByFileId.set(fid, path.posix.dirname(r.rel_path));
       }
+      const importScope = buildImportScope();
       const ph = dirtyFileIds.map(() => '?').join(',');
       const edges = this.db
         .prepare(
-          `SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id
+          `SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id, confidence
            FROM edges
            WHERE kind NOT IN ('queries_entity', 'mutates_entity')
              AND (from_file_id IN (${ph}) OR to_file_id IN (${ph}) OR to_file_id IS NULL)`,
@@ -706,6 +805,7 @@ export class BesraStore {
         kind: string;
         to_file_id: number | null;
         to_symbol_id: number | null;
+        confidence: string;
       }>;
       if (edges.length === 0) return;
 
@@ -713,8 +813,11 @@ export class BesraStore {
       const symFqnStmt = this.db.prepare(
         'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.fqn = ? LIMIT 8',
       );
+      const symSuffixStmt = this.db.prepare(
+        'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.fqn LIKE ? OR s.fqn LIKE ? LIMIT 12',
+      );
       const symNameStmt = this.db.prepare(
-        'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? LIMIT 12',
+        'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? LIMIT 16',
       );
       const symNameInFileStmt = this.db.prepare('SELECT id FROM symbols WHERE file_id = ? AND name = ? LIMIT 1');
 
@@ -736,11 +839,20 @@ export class BesraStore {
         fqnCache.set(fqn, hits);
         return hits;
       };
-      const nameHitsCache = new Map<string, Array<{ id: number; file_id: number; lang: string }>>();
-      const getNameHits = (name: string): Array<{ id: number; file_id: number; lang: string }> => {
+      const suffixCache = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
+      const getSuffixHits = (qual: string): Array<{ id: number; fileId: number; lang: string }> => {
+        if (suffixCache.has(qual)) return suffixCache.get(qual)!;
+        const dotted = qual.replace('::', '.');
+        const rows = symSuffixStmt.all(`%${qual}`, `%${dotted}`) as Array<{ id: number; file_id: number; lang: string }>;
+        const hits = rows.map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), lang: r.lang }));
+        suffixCache.set(qual, hits);
+        return hits;
+      };
+      const nameHitsCache = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
+      const getNameHits = (name: string): Array<{ id: number; fileId: number; lang: string }> => {
         if (nameHitsCache.has(name)) return nameHitsCache.get(name)!;
         const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number; lang: string }>;
-        const hits = rows.map((r) => ({ id: Number(r.id), file_id: Number(r.file_id), lang: r.lang }));
+        const hits = rows.map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), lang: r.lang }));
         nameHitsCache.set(name, hits);
         return hits;
       };
@@ -761,6 +873,8 @@ export class BesraStore {
           if (onProgress && (ei % 500 === 0 || ei === edges.length)) onProgress(ei, edges.length);
           let toFileId: number | null = null;
           let toSymId: number | null = null;
+          let nextConf: string = e.confidence || 'extracted';
+          const fromFid = Number(e.from_file_id);
           const rawTarget = e.kind === 'documents' ? e.to_fqn.replace(/^doc:/, '') : e.to_fqn;
           const hashIdx = e.kind === 'documents' ? rawTarget.indexOf('#') : -1;
           const pathPart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
@@ -778,29 +892,54 @@ export class BesraStore {
             if (apiHit) {
               toFileId = apiHit.fileId;
               toSymId = apiHit.id;
+              nextConf = 'api_route';
             }
           } else {
+            const srcLang = fileLangById.get(fromFid) ?? '';
             const restrictLang = isSameLangEdgeKind(e.kind) && !isCrossLangSeamTarget(rawTarget);
-            const srcFam = restrictLang ? langFamily(fileLangById.get(Number(e.from_file_id)) ?? '') : '';
+            const srcFam = restrictLang ? langFamily(srcLang) : '';
             const fqnHits = getFqnHits(rawTarget);
             const compatFqn =
               restrictLang && srcFam ? fqnHits.filter((h) => langFamily(h.lang) === srcFam) : fqnHits;
             if (compatFqn.length > 0) {
               toFileId = compatFqn[0]!.file_id;
               toSymId = compatFqn[0]!.id;
+              nextConf = rawTarget.startsWith('ipc:') ? 'ipc_seam' : 'fqn';
             } else {
-              const nameHits = getNameHits(pathPart);
-              const compatName =
-                restrictLang && srcFam ? nameHits.filter((h) => langFamily(h.lang) === srcFam) : nameHits;
-              if (compatName.length === 1) {
-                toFileId = compatName[0]!.file_id;
-                toSymId = compatName[0]!.id;
+              const qual = e.kind === 'calls' && !isCrossLangSeamTarget(rawTarget) ? extractQualifierSuffix(rawTarget) : null;
+              let resolvedQual = false;
+              if (qual) {
+                const sHits = getSuffixHits(qual);
+                const compatSuffix = restrictLang && srcFam ? sHits.filter((h) => langFamily(h.lang) === srcFam) : sHits;
+                const picked = pickScopedCandidate(fromFid, srcLang, compatSuffix, importScope, dirByFileId, 'receiver_type');
+                if (picked) {
+                  toFileId = picked.hit.fileId;
+                  toSymId = picked.hit.id;
+                  nextConf = 'receiver_type';
+                  resolvedQual = true;
+                } else if (compatSuffix.length > 0) {
+                  toFileId = compatSuffix[0]!.fileId;
+                  toSymId = compatSuffix[0]!.id;
+                  nextConf = 'receiver_type';
+                  resolvedQual = true;
+                }
+              }
+              if (!resolvedQual) {
+                const nameHits = getNameHits(pathPart);
+                const compatName =
+                  restrictLang && srcFam ? nameHits.filter((h) => langFamily(h.lang) === srcFam) : nameHits;
+                const picked = pickScopedCandidate(fromFid, srcLang, compatName, importScope, dirByFileId, 'unique_name');
+                if (picked) {
+                  toFileId = picked.hit.fileId;
+                  toSymId = picked.hit.id;
+                  nextConf = picked.conf;
+                }
               }
             }
           }
 
-          if (toFileId !== e.to_file_id || toSymId !== e.to_symbol_id) {
-            updStmt.run(toFileId, toSymId, Number(e.id));
+          if (toFileId !== e.to_file_id || toSymId !== e.to_symbol_id || nextConf !== e.confidence) {
+            updStmt.run(toFileId, toSymId, nextConf, Number(e.id));
           }
         }
       });
@@ -815,10 +954,12 @@ export class BesraStore {
     }>;
     const fileIdByPath = new Map<string, number>();
     const fileLangById = new Map<number, string>();
+    const dirByFileId = new Map<number, string>();
     for (const r of fileRows) {
       const id = Number(r.id);
       fileIdByPath.set(r.rel_path, id);
       fileLangById.set(id, r.lang);
+      dirByFileId.set(id, path.posix.dirname(r.rel_path));
     }
 
     const symRows = this.db
@@ -832,6 +973,7 @@ export class BesraStore {
     }>;
     const symByFqn = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
     const symByName = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
+    const symBySuffix = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
     for (const r of symRows) {
       const entry = { id: Number(r.id), fileId: Number(r.file_id), lang: r.lang };
       const fqnList = symByFqn.get(r.fqn) ?? [];
@@ -840,10 +982,16 @@ export class BesraStore {
       const list = symByName.get(r.name) ?? [];
       list.push(entry);
       symByName.set(r.name, list);
+      const qual = extractQualifierSuffix(r.fqn);
+      if (qual) {
+        const sList = symBySuffix.get(qual) ?? [];
+        sList.push(entry);
+        symBySuffix.set(qual, sList);
+      }
     }
 
     const edges = this.db
-      .prepare('SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id FROM edges')
+      .prepare('SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id, confidence FROM edges')
       .all() as Array<{
       id: number;
       from_file_id: number;
@@ -851,7 +999,24 @@ export class BesraStore {
       kind: string;
       to_file_id: number | null;
       to_symbol_id: number | null;
+      confidence: string;
     }>;
+
+    // Pass 2a: resolve direct file / import edges first so importScope is complete for Pass 2b.
+    const importScope = new Map<number, Set<number>>();
+    for (const e of edges) {
+      if (e.kind !== 'imports') continue;
+      const directFile = fileIdByPath.get(e.to_fqn);
+      if (directFile !== undefined) {
+        const fromFid = Number(e.from_file_id);
+        let set = importScope.get(fromFid);
+        if (!set) {
+          set = new Set();
+          importScope.set(fromFid, set);
+        }
+        set.add(directFile);
+      }
+    }
 
     this.transaction(() => {
       let ei = 0;
@@ -861,6 +1026,8 @@ export class BesraStore {
         if (e.kind === 'queries_entity' || e.kind === 'mutates_entity') continue;
         let toFileId: number | null = null;
         let toSymId: number | null = null;
+        let nextConf: string = e.confidence || 'extracted';
+        const fromFid = Number(e.from_file_id);
 
         const rawTarget = e.kind === 'documents' ? e.to_fqn.replace(/^doc:/, '') : e.to_fqn;
         const hashIdx = e.kind === 'documents' ? rawTarget.indexOf('#') : -1;
@@ -879,29 +1046,54 @@ export class BesraStore {
           if (apiHit) {
             toFileId = apiHit.fileId;
             toSymId = apiHit.id;
+            nextConf = 'api_route';
           }
         } else {
+          const srcLang = fileLangById.get(fromFid) ?? '';
           const restrictLang = isSameLangEdgeKind(e.kind) && !isCrossLangSeamTarget(rawTarget);
-          const srcFam = restrictLang ? langFamily(fileLangById.get(Number(e.from_file_id)) ?? '') : '';
+          const srcFam = restrictLang ? langFamily(srcLang) : '';
           const fqnHits = symByFqn.get(rawTarget) ?? [];
           const compatFqn =
             restrictLang && srcFam ? fqnHits.filter((h) => langFamily(h.lang) === srcFam) : fqnHits;
           if (compatFqn.length > 0) {
             toFileId = compatFqn[0]!.fileId;
             toSymId = compatFqn[0]!.id;
+            nextConf = rawTarget.startsWith('ipc:') ? 'ipc_seam' : 'fqn';
           } else {
-            const nameHits = symByName.get(pathPart) ?? [];
-            const compatName =
-              restrictLang && srcFam ? nameHits.filter((h) => langFamily(h.lang) === srcFam) : nameHits;
-            if (compatName.length === 1) {
-              toFileId = compatName[0]!.fileId;
-              toSymId = compatName[0]!.id;
+            const qual = e.kind === 'calls' && !isCrossLangSeamTarget(rawTarget) ? extractQualifierSuffix(rawTarget) : null;
+            let resolvedQual = false;
+            if (qual) {
+              const sHits = symBySuffix.get(qual) ?? [];
+              const compatSuffix = restrictLang && srcFam ? sHits.filter((h) => langFamily(h.lang) === srcFam) : sHits;
+              const picked = pickScopedCandidate(fromFid, srcLang, compatSuffix, importScope, dirByFileId, 'receiver_type');
+              if (picked) {
+                toFileId = picked.hit.fileId;
+                toSymId = picked.hit.id;
+                nextConf = 'receiver_type';
+                resolvedQual = true;
+              } else if (compatSuffix.length > 0) {
+                toFileId = compatSuffix[0]!.fileId;
+                toSymId = compatSuffix[0]!.id;
+                nextConf = 'receiver_type';
+                resolvedQual = true;
+              }
+            }
+            if (!resolvedQual) {
+              const nameHits = symByName.get(pathPart) ?? [];
+              const compatName =
+                restrictLang && srcFam ? nameHits.filter((h) => langFamily(h.lang) === srcFam) : nameHits;
+              const picked = pickScopedCandidate(fromFid, srcLang, compatName, importScope, dirByFileId, 'unique_name');
+              if (picked) {
+                toFileId = picked.hit.fileId;
+                toSymId = picked.hit.id;
+                nextConf = picked.conf;
+              }
             }
           }
         }
 
-        if (toFileId !== e.to_file_id || toSymId !== e.to_symbol_id) {
-          updStmt.run(toFileId, toSymId, Number(e.id));
+        if (toFileId !== e.to_file_id || toSymId !== e.to_symbol_id || nextConf !== e.confidence) {
+          updStmt.run(toFileId, toSymId, nextConf, Number(e.id));
         }
       }
     });

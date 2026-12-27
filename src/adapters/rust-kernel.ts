@@ -129,6 +129,9 @@ export interface BesraNativeResult {
   loopIoSites: BesraNativeLoopIo[];
   hygieneIssues: BesraNativeHygieneIssue[];
   callSites: BesraNativeCallSite[];
+  contentHash?: string;
+  loc?: number;
+  byteSize?: number;
 }
 
 interface KernelContractInfo {
@@ -145,6 +148,9 @@ interface NativeKernelModule {
   extractBesraFile?(filePath: string, content: string, language: string): BesraNativeResult;
   extractBesraBatch?(
     files: Array<{ filePath: string; content: string; language: string }>,
+  ): Array<{ filePath: string; result?: BesraNativeResult | null; error?: string | null }>;
+  extractDiskBatch?(
+    files: Array<{ filePath: string; absPath: string; language: string }>,
   ): Array<{ filePath: string; result?: BesraNativeResult | null; error?: string | null }>;
   contractInfo(): KernelContractInfo;
 }
@@ -897,9 +903,9 @@ function buildRecordFromNativeResult(
     relPath,
     lang,
     mtimeMs: stat.mtimeMs,
-    byteSize: stat.byteSize,
-    contentHash: sha1Hex(source),
-    loc: countLines(source),
+    byteSize: rich.byteSize ?? stat.byteSize,
+    contentHash: rich.contentHash ?? sha1Hex(source),
+    loc: rich.loc ?? countLines(source),
     layer: inferLayer(relPath),
     parseError: rich.parseError ?? null,
     symbols,
@@ -911,6 +917,61 @@ function buildRecordFromNativeResult(
     hygieneIssues: hygieneIssues.length > 0 ? hygieneIssues : undefined,
     reexports: reexports.length > 0 ? reexports : undefined,
   };
+}
+
+export function tryExtractDiskBatchWithRustKernel(
+  repoRoot: string,
+  items: ReadonlyArray<{
+    relPath: string;
+    absPath: string;
+    stat: { mtimeMs: number; byteSize: number };
+    lang: SupportedLang;
+  }>,
+  opts: { fastKernel?: boolean; forceWasm?: boolean; env?: NodeJS.ProcessEnv },
+): Map<string, ExtractedFileRecord> {
+  const out = new Map<string, ExtractedFileRecord>();
+  if (items.length === 0 || !opts.fastKernel || opts.forceWasm) return out;
+  const loaded = loadKernelCached(opts.env);
+  if (!loaded.mod || typeof loaded.mod.extractDiskBatch !== 'function') return out;
+
+  const eligible: Array<{ item: (typeof items)[number]; kLang: string }> = [];
+  for (const item of items) {
+    if (
+      item.lang !== 'c' &&
+      item.lang !== 'cpp' &&
+      item.lang !== 'go' &&
+      item.lang !== 'rust' &&
+      item.lang !== 'csharp'
+    ) {
+      continue;
+    }
+    if (!loaded.info.languages.includes(item.lang)) continue;
+    const kLang = mapSupportedLangToKernel(item.relPath, item.lang);
+    if (!kLang) continue;
+    eligible.push({ item, kLang });
+  }
+  if (eligible.length === 0) return out;
+
+  try {
+    const batchResults = loaded.mod.extractDiskBatch(
+      eligible.map((e) => ({ filePath: e.item.relPath, absPath: e.item.absPath, language: e.kLang })),
+    );
+    const byPath = new Map<string, (typeof items)[number]>();
+    for (const e of eligible) byPath.set(e.item.relPath, e.item);
+    for (const res of batchResults) {
+      if (!res?.result || res.error) continue;
+      const item = byPath.get(res.filePath);
+      if (!item) continue;
+      // C/C++ with no DTO post-pass needs zero source copy; Go/Rust/C# read source only when DTOs/mods exist.
+      const needsSource = item.lang === 'go' || item.lang === 'rust' || item.lang === 'csharp';
+      const source = needsSource ? fs.readFileSync(item.absPath, 'utf8') : '';
+      const rec = buildRecordFromNativeResult(repoRoot, item.relPath, source, item.stat, item.lang, res.result);
+      if (rec) out.set(item.relPath, rec);
+    }
+  } catch {
+    return out;
+  }
+  return out;
 }
 
 export function tryExtractBatchWithRustKernel(

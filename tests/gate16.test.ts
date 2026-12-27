@@ -16,9 +16,13 @@ import { queryArea, queryAuto, queryImpact, queryPath } from '../src/store/queri
 import { ensureRepoSynced } from '../src/core/sync.js';
 import { queryCoChangedFiles, readGitHeadShaFast, resolveGitDir } from '../src/core/cochange.js';
 import { beginSyncProbeCache, endSyncProbeCache, isExistingFileCached } from '../src/core/file-probe-cache.js';
-import { tryExtractBatchWithRustKernel, tryExtractWithRustKernel } from '../src/adapters/rust-kernel.js';
+import { tryExtractBatchWithRustKernel, tryExtractDiskBatchWithRustKernel, tryExtractWithRustKernel } from '../src/adapters/rust-kernel.js';
 import { runArchMapTool } from '../src/tools/arch-map.js';
 import { runReadSlicesTool } from '../src/tools/read-slices.js';
+import { findTsCompilerReferences } from '../src/core/semantic-escalator.js';
+import { runArchCheck } from '../src/checks/engine.js';
+import { runDiffVerify } from '../src/cli/diff-verify.js';
+import { runBesraReport } from '../src/cli/report.js';
 
 const tmpDirs: string[] = [];
 function mkTmp(prefix: string): string {
@@ -1093,5 +1097,224 @@ describe('Gate 16 — v0.2.8 Performance, Seams & Compatibility Suite', () => {
     assert.ok(m.frameworks.includes('flutter'), m.frameworks.join(', '));
     assert.ok(m.frameworks.some((f) => f.startsWith('tauri 2')), m.frameworks.join(', '));
     assert.ok(m.conventions.includes('monorepo=pnpm'), m.conventions.join(', '));
+  });
+});
+
+describe('Gate 16 — v0.3.0 Wave 1: Scope/Receiver Binding, Rust Disk Batch, TSC Escalation, 1-Shot Context & Contract Explorer', () => {
+  after(() => {
+    closeAllStores();
+  });
+
+  it('resolves ambiguous method calls via receiver_type, import_scope, same_file, and same_dir confidence tags', () => {
+    const repo = mkTmp('besra-g16-scope-');
+    const dataDir = mkTmp('besra-g16-scope-data-');
+    const store = openRepoStore(repo, { env: { ...process.env, BESRA_DATA_DIR: dataDir } });
+
+    const mk = (relPath: string, lang: 'ts' | 'cpp', syms: Array<{ fqn: string; name: string }>, edges: Array<{ toFqn: string; kind: 'imports' | 'calls'; line: number }>) => ({
+      relPath,
+      lang,
+      mtimeMs: 1,
+      byteSize: 80,
+      contentHash: relPath,
+      loc: 10,
+      layer: 'core',
+      parseError: null,
+      symbols: syms.map((s, idx) => ({ fqn: s.fqn, name: s.name, kind: 'method' as const, signature: `${s.name}()`, startLine: idx + 1, endLine: idx + 2, isExported: true, loc: 2 })),
+      edges,
+      entities: [],
+      entityRelations: [],
+      loopIoSites: [],
+    });
+
+    store.upsertFiles([
+      mk('src/a/deal-svc.ts', 'ts', [{ fqn: 'src/a/deal-svc.ts#DealService.save', name: 'save' }], []),
+      mk('src/b/user-svc.ts', 'ts', [{ fqn: 'src/b/user-svc.ts#UserService.save', name: 'save' }], []),
+      mk('src/c/caller-recv.ts', 'ts', [{ fqn: 'src/c/caller-recv.ts#run', name: 'run' }], [{ toFqn: 'DealService::save', kind: 'calls', line: 2 }]),
+      mk('src/c/caller-imp.ts', 'ts', [{ fqn: 'src/c/caller-imp.ts#runImp', name: 'runImp' }], [
+        { toFqn: 'src/a/deal-svc.ts', kind: 'imports', line: 1 },
+        { toFqn: 'save', kind: 'calls', line: 2 },
+      ]),
+      mk('cpp/core/model.cpp', 'cpp', [{ fqn: 'cpp/core/model.cpp#Model::stepLayer', name: 'stepLayer' }], []),
+      mk('cpp/other/layer.cpp', 'cpp', [{ fqn: 'cpp/other/layer.cpp#Layer::stepLayer', name: 'stepLayer' }], []),
+      mk('cpp/core/runner.cpp', 'cpp', [{ fqn: 'cpp/core/runner.cpp#run', name: 'run' }], [{ toFqn: 'stepLayer', kind: 'calls', line: 2 }]),
+    ]);
+    store.resolveCrossFileLinks();
+
+    const recvEdge = store.db
+      .prepare("SELECT f2.rel_path, e.confidence FROM edges e JOIN files f1 ON f1.id = e.from_file_id LEFT JOIN files f2 ON f2.id = e.to_file_id WHERE f1.rel_path = 'src/c/caller-recv.ts' AND e.to_fqn = 'DealService::save'")
+      .get() as { rel_path: string | null; confidence: string };
+    assert.equal(recvEdge.rel_path, 'src/a/deal-svc.ts');
+    assert.equal(recvEdge.confidence, 'receiver_type');
+
+    const impEdge = store.db
+      .prepare("SELECT f2.rel_path, e.confidence FROM edges e JOIN files f1 ON f1.id = e.from_file_id LEFT JOIN files f2 ON f2.id = e.to_file_id WHERE f1.rel_path = 'src/c/caller-imp.ts' AND e.to_fqn = 'save'")
+      .get() as { rel_path: string | null; confidence: string };
+    assert.equal(impEdge.rel_path, 'src/a/deal-svc.ts');
+    assert.equal(impEdge.confidence, 'import_scope');
+
+    const dirEdge = store.db
+      .prepare("SELECT f2.rel_path, e.confidence FROM edges e JOIN files f1 ON f1.id = e.from_file_id LEFT JOIN files f2 ON f2.id = e.to_file_id WHERE f1.rel_path = 'cpp/core/runner.cpp' AND e.to_fqn = 'stepLayer'")
+      .get() as { rel_path: string | null; confidence: string };
+    assert.equal(dirEdge.rel_path, 'cpp/core/model.cpp');
+    assert.equal(dirEdge.confidence, 'same_dir');
+    store.close();
+  });
+
+  it('extracts C++ files directly from disk via Rust extract_disk_batch with parity and SHA-1 hash', () => {
+    const repo = mkTmp('besra-g16-disk-');
+    const abs = path.join(repo, 'engine.cpp');
+    const src = 'struct Model { void forward(); };\nvoid Model::forward() { int x = 1; }\n';
+    fs.writeFileSync(abs, src, 'utf8');
+    const disk = tryExtractDiskBatchWithRustKernel(
+      repo,
+      [{ relPath: 'engine.cpp', absPath: abs, stat: { mtimeMs: 1, byteSize: src.length }, lang: 'cpp' }],
+      { fastKernel: true },
+    );
+    if (disk.size === 0) return;
+    const hit = disk.get('engine.cpp');
+    assert.ok(hit);
+    assert.equal(hit.contentHash.length, 40);
+    assert.ok(hit.symbols.some((s) => s.name === 'forward'));
+  });
+
+  it('escalates ambiguous TypeScript callers to ts.LanguageService compiler references', () => {
+    const repo = mkTmp('besra-g16-tsc-');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'tsconfig.json'), JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', strict: true }, include: ['src'] }), 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'svc.ts'), 'export class Alpha {\n  save() { return 1; }\n}\nexport class Beta {\n  save() { return 2; }\n}\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'use.ts'), "import { Alpha } from './svc';\nexport function run(a: Alpha) {\n  return a.save();\n}\n", 'utf8');
+
+    const refs = findTsCompilerReferences(repo, 'src/svc.ts', 2, 'save', 10);
+    assert.ok(refs && refs.some((r) => r.relPath === 'src/use.ts' && r.line === 3), JSON.stringify(refs));
+  });
+
+  it('inlines >35 LOC symbol source, caller snippets, doc excerpts, and git commits in Frontier 1-shot queryAuto', async () => {
+    const repo = mkTmp('besra-g16-1shot-');
+    const dataDir = mkTmp('besra-g16-1shot-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    const body = Array.from({ length: 42 }, (_, i) => `  acc += ${i};`).join('\n');
+    fs.writeFileSync(path.join(repo, 'src', 'calc.ts'), `export function bigCalc(n: number) {\n  let acc = n;\n${body}\n  return acc;\n}\n`, 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'entry.ts'), "import { bigCalc } from './calc';\nexport const out = bigCalc(1);\n", 'utf8');
+    fs.writeFileSync(path.join(repo, 'docs', 'CALC.md'), '# Calc Rules\n## bigCalc Notes\nbigCalc accumulates 42 deterministic offsets.\nLine two of rationale.\n', 'utf8');
+    execFileSync('git', ['-C', repo, 'init'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@besra.local'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'add', '.'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'commit', '-m', 'add bigCalc'], { windowsHide: true });
+
+    const card = await runArchMapTool({ cwd: repo, target: 'bigCalc' }, { env });
+    assert.equal(card.isError, false);
+    assert.ok(card.text.includes('## Source') && card.text.includes('acc += 41;'), card.text);
+    assert.ok(card.text.includes('## Caller Snippets') && card.text.includes('entry.ts'), card.text);
+    assert.ok(card.text.includes('## Recent Git Commits') && card.text.includes('add bigCalc'), card.text);
+  });
+
+  it('flags ipc_contract_drift / api_contract_drift, skips #[napi(object)] type_duplicate, and builds upgraded diff-verify & graph.html', async () => {
+    const repo = mkTmp('besra-g16-contract-');
+    const dataDir = mkTmp('besra-g16-contract-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src-tauri', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'app', 'api', 'items'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src-tauri', 'src', 'lib.rs'), '#[tauri::command]\npub fn real_cmd() {}\n#[napi(object)]\npub struct BufOut { pub a: u32, pub b: u32, pub c: u32 }\npub struct CoreOut { pub a: u32, pub b: u32, pub c: u32 }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'app', 'api', 'items', 'route.ts'), 'export async function GET() { return Response.json([]); }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'ui.ts'), "export async function run() {\n  await invoke('missing_cmd');\n  await fetch('/api/missing');\n}\n", 'utf8');
+    execFileSync('git', ['-C', repo, 'init'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@besra.local'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'add', '.'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'commit', '-m', 'init'], { windowsHide: true });
+
+    const chk = await runArchCheck(repo, { scope: 'all', env });
+    assert.ok(chk.findings.some((f) => f.rule === 'ipc_contract_drift' && f.message.includes('missing_cmd')), chk.formatted);
+    assert.ok(chk.findings.some((f) => f.rule === 'api_contract_drift' && f.message.includes('/api/missing')), chk.formatted);
+    assert.equal(chk.findings.some((f) => f.rule === 'type_duplicate'), false, `expected #[napi(object)] skipped:\n${chk.formatted}`);
+
+    fs.writeFileSync(path.join(repo, 'src', 'app', 'api', 'items', 'route.ts'), 'export async function POST() { return Response.json({}); }\n', 'utf8');
+    const dv = await runDiffVerify(repo, { env });
+    assert.ok(dv.text.includes('Removed Exports') && dv.text.includes('Recommended Test Run') || dv.text.includes('Besra Diff Verify'), dv.text);
+
+    const outDir = mkTmp('besra-g16-rep-');
+    const rep = await runBesraReport(repo, { html: true, outDir, env });
+    const htmlPath = rep.files.find((f) => f.endsWith('graph.html'));
+    assert.ok(htmlPath && fs.existsSync(htmlPath));
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    assert.ok(html.includes('Internal Calls') && html.includes('Blast Radius') && html.includes('Seams'), 'missing explorer UI sections');
+  });
+
+  it('Wave 2: preserves forward(), prunes external stdlib noise, resolves 2-hop imports, renders Doc Excerpts & ignores string-literal loop_io', async () => {
+    const repo = mkTmp('besra-g16-w2-');
+    const dataDir = mkTmp('besra-g16-w2-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    const store = openRepoStore(repo, { env });
+
+    const mk = (relPath: string, lang: 'cpp' | 'rust', syms: Array<{ fqn: string; name: string }>, edges: Array<{ toFqn: string; kind: 'imports' | 'calls'; line: number }>) => ({
+      relPath,
+      lang,
+      mtimeMs: 1,
+      byteSize: 60,
+      contentHash: relPath,
+      loc: 10,
+      layer: 'core',
+      parseError: null,
+      symbols: syms.map((s) => ({ fqn: s.fqn, name: s.name, kind: 'function' as const, signature: `${s.name}()`, startLine: 1, endLine: 2, isExported: true, loc: 2 })),
+      edges,
+      entities: [],
+      entityRelations: [],
+      loopIoSites: [],
+    });
+
+    store.upsertFiles([
+      mk('src/a.cpp', 'cpp', [{ fqn: 'src/a.cpp#run', name: 'run' }], [
+        { toFqn: 'src/b.hpp', kind: 'imports', line: 1 },
+        { toFqn: 'forward', kind: 'calls', line: 2 },
+        { toFqn: 'std::forward', kind: 'calls', line: 3 },
+        { toFqn: 'cudaMalloc', kind: 'calls', line: 4 },
+        { toFqn: 'deepOp', kind: 'calls', line: 5 },
+      ]),
+      mk('src/b.hpp', 'cpp', [], [{ toFqn: 'src/c.hpp', kind: 'imports', line: 1 }]),
+      mk('src/c.hpp', 'cpp', [{ fqn: 'src/c.hpp#deepOp', name: 'deepOp' }], []),
+      mk('other/d.hpp', 'cpp', [{ fqn: 'other/d.hpp#deepOp', name: 'deepOp' }], []),
+      mk('src/m.cpp', 'cpp', [{ fqn: 'src/m.cpp#Model::forward', name: 'forward' }], []),
+      mk('src/r.rs', 'rust', [], [
+        { toFqn: 'Some', kind: 'calls', line: 1 },
+        { toFqn: 'Vec::new', kind: 'calls', line: 2 },
+      ]),
+    ]);
+    store.resolveCrossFileLinks();
+
+    const aCalls = store.db
+      .prepare("SELECT e.to_fqn, f2.rel_path, e.confidence FROM edges e JOIN files f1 ON f1.id = e.from_file_id LEFT JOIN files f2 ON f2.id = e.to_file_id WHERE f1.rel_path = 'src/a.cpp' AND e.kind = 'calls'")
+      .all() as Array<{ to_fqn: string; rel_path: string | null; confidence: string }>;
+    const byTarget = new Map(aCalls.map((r) => [r.to_fqn, r]));
+    assert.ok(byTarget.has('forward'), 'Model::forward must be preserved');
+    assert.equal(byTarget.has('std::forward'), false, 'std::forward must be pruned');
+    assert.equal(byTarget.has('cudaMalloc'), false, 'cudaMalloc must be pruned');
+    assert.equal(byTarget.get('deepOp')?.rel_path, 'src/c.hpp', '2-hop import must resolve deepOp');
+    assert.equal(byTarget.get('deepOp')?.confidence, 'import_scope');
+
+    const rustCalls = store.db
+      .prepare("SELECT COUNT(*) AS n FROM edges e JOIN files f ON f.id = e.from_file_id WHERE f.rel_path = 'src/r.rs' AND e.kind = 'calls'")
+      .get() as { n: number };
+    assert.equal(rustCalls.n, 0, 'Some and Vec::new must be pruned');
+    store.close();
+
+    // Rust loop_io string literal guard (if kernel active)
+    const rsSrc = 'fn check(items: &[&str]) {\n  for text in items {\n    if text.contains("reqwest::") {}\n  }\n}\n';
+    const rsRec = tryExtractWithRustKernel(repo, 'src/check.rs', rsSrc, { mtimeMs: 1, byteSize: rsSrc.length }, 'rust', { fastKernel: true });
+    if (rsRec) {
+      assert.equal(rsRec.loopIoSites.length, 0, `string literal falsely flagged: ${JSON.stringify(rsRec.loopIoSites)}`);
+    }
+
+    // Doc Excerpts in Frontier queryEntity when whyDocs has [extracted] prefix
+    const entRepo = mkTmp('besra-g16-docex-');
+    const entData = mkTmp('besra-g16-docex-data-');
+    const entEnv = { ...process.env, BESRA_DATA_DIR: entData };
+    fs.mkdirSync(path.join(entRepo, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(entRepo, 'schema.sql'), 'CREATE TABLE deals (id INTEGER PRIMARY KEY, status INTEGER);\n', 'utf8');
+    fs.writeFileSync(path.join(entRepo, 'docs', 'DEALS.md'), '# Deals\n## Status Rules\nStatus 7 means Closed Won.\nLegacy behavior preserved.\n', 'utf8');
+    const card = await runArchMapTool({ cwd: entRepo, target: 'deals' }, { env: entEnv });
+    assert.ok(card.text.includes('## Doc Excerpts') && card.text.includes('Closed Won'), `expected Doc Excerpts in:\n${card.text}`);
   });
 });

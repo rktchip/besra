@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "besra-kernel"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "cc",
  "napi",

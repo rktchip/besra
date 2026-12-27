@@ -119,16 +119,49 @@ export function runDefaultChecks(
     list.push(e);
     byLang.set(e.lang, list);
   }
+  const rustFileLines = new Map<string, string[]>();
+  const ffiEntityIds = new Set<number>();
+  for (const e of typeDupEntities) {
+    if (e.lang !== 'rust') continue;
+    let lines = rustFileLines.get(e.rel_path);
+    if (!lines) {
+      try {
+        const abs = path.join(store.repoRoot, e.rel_path);
+        lines = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8').split(/\r?\n/) : [];
+      } catch {
+        lines = [];
+      }
+      rustFileLines.set(e.rel_path, lines);
+    }
+    const lo = Math.max(0, e.start_line - 4);
+    for (let k = lo; k < Math.min(lines.length, e.start_line); k++) {
+      if (/#\[\s*(?:napi\s*\(|repr\s*\(\s*C\s*\))/.test(lines[k]!)) {
+        ffiEntityIds.add(e.id);
+        break;
+      }
+    }
+  }
+
   for (const list of byLang.values()) {
     for (let i = 0; i < list.length; i++) {
       const a = list[i]!;
+      if (ffiEntityIds.has(a.id)) continue;
       const aFields = new Set(parseFields(a.fields_json).map((f) => f.name.toLowerCase()));
       if (aFields.size < 3) continue;
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j]!;
+        if (ffiEntityIds.has(b.id)) continue;
         if (!inScope(a.rel_path) && !inScope(b.rel_path)) continue;
         // Skip distinct generated DB-table DTOs inside a single schema-generated types file (e.g. pb-types.ts).
         if (a.rel_path === b.rel_path && a.source_kind === 'api_dto' && (apiDtoCountByFile.get(a.rel_path) ?? 0) >= 8) {
+          continue;
+        }
+        // Skip cross-boundary example/test fixture mirrors against prod structs.
+        if (
+          a.rel_path.includes('/examples/') ||
+          b.rel_path.includes('/examples/') ||
+          a.rel_path.includes('/tests/') !== b.rel_path.includes('/tests/')
+        ) {
           continue;
         }
         // Skip intentional Room @Entity + Kotlin DTO mirror pair
@@ -751,6 +784,55 @@ export function runDefaultChecks(
           fix: `Add "${wi.snippet}=" to ${manifest.envExampleFile ?? '.env.example'}.`,
         });
       }
+    }
+  }
+
+  // 9. Cross-layer contract drift: Tauri IPC commands & frontend /api/ routes
+  const hasIpcCmds = Boolean(
+    store.db.prepare("SELECT 1 FROM symbols WHERE kind = 'route' AND fqn LIKE 'ipc:%' LIMIT 1").get(),
+  );
+  if (hasIpcCmds) {
+    const brokenIpc = queryScopedRows<{ rel_path: string; line: number; to_fqn: string }>(
+      store,
+      `SELECT f.rel_path, e.line, e.to_fqn FROM edges e JOIN files f ON f.id = e.from_file_id
+       WHERE e.kind = 'calls' AND e.to_fqn LIKE 'ipc:%' AND e.to_file_id IS NULL ORDER BY f.rel_path, e.line`,
+      (ph) => `SELECT f.rel_path, e.line, e.to_fqn FROM edges e JOIN files f ON f.id = e.from_file_id
+       WHERE e.kind = 'calls' AND e.to_fqn LIKE 'ipc:%' AND e.to_file_id IS NULL AND f.rel_path IN (${ph}) ORDER BY f.rel_path, e.line`,
+      changedFiles,
+    );
+    for (const bi of brokenIpc) {
+      findings.push({
+        rule: 'ipc_contract_drift',
+        severity: 'error',
+        file: bi.rel_path,
+        line: bi.line,
+        message: `Frontend invoke("${bi.to_fqn.slice(4)}") matches no #[tauri::command] handler.`,
+        fix: `Add #[tauri::command] fn ${bi.to_fqn.slice(4)} or update the invoke() call.`,
+      });
+    }
+  }
+
+  const hasApiRoutes = Boolean(
+    store.db.prepare("SELECT 1 FROM symbols WHERE kind = 'route' AND name LIKE '%/api/%' LIMIT 1").get(),
+  );
+  if (hasApiRoutes) {
+    const brokenApi = queryScopedRows<{ rel_path: string; line: number; to_fqn: string }>(
+      store,
+      `SELECT f.rel_path, e.line, e.to_fqn FROM edges e JOIN files f ON f.id = e.from_file_id
+       WHERE e.kind = 'calls' AND e.to_fqn LIKE 'api:/api/%' AND e.to_file_id IS NULL ORDER BY f.rel_path, e.line`,
+      (ph) => `SELECT f.rel_path, e.line, e.to_fqn FROM edges e JOIN files f ON f.id = e.from_file_id
+       WHERE e.kind = 'calls' AND e.to_fqn LIKE 'api:/api/%' AND e.to_file_id IS NULL AND f.rel_path IN (${ph}) ORDER BY f.rel_path, e.line`,
+      changedFiles,
+    );
+    for (const ba of brokenApi) {
+      findings.push({
+        rule: 'api_contract_drift',
+        severity: 'warn',
+        file: ba.rel_path,
+        line: ba.line,
+        message: `API call "${ba.to_fqn.slice(4)}" matches no indexed backend route.`,
+        fix: `Verify route handler exists for ${ba.to_fqn.slice(4)}.`,
+      });
     }
   }
 

@@ -141,6 +141,65 @@ pub struct BatchFileOutput {
     pub error: Option<String>,
 }
 
+#[napi(object)]
+pub struct DiskBatchInput {
+    pub file_path: String,
+    pub abs_path: String,
+    pub language: String,
+}
+
+#[napi]
+pub fn extract_disk_batch(files: Vec<DiskBatchInput>) -> Vec<BatchFileOutput> {
+    files
+        .into_par_iter()
+        .map(|item| {
+            let content = match std::fs::read_to_string(&item.abs_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    return BatchFileOutput {
+                        file_path: item.file_path,
+                        result: None,
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            let byte_size = content.len() as u32;
+            let loc = content.lines().count().max(1) as u32;
+            let content_hash = besra_signals::sha1_hex_full(&content);
+            let (prepared, is_cuda) =
+                besra_signals::prepare_cuda_if_needed(&item.file_path, &content, &item.language);
+            match run_raw_extract_with_tree(&item.file_path, &prepared, &item.language)
+                .and_then(|(out, tree)| {
+                    besra_signals::enrich_from_emit(
+                        &item.file_path,
+                        &content,
+                        &item.language,
+                        out,
+                        &tree,
+                        &prepared,
+                        is_cuda,
+                    )
+                }) {
+                Ok(mut res) => {
+                    res.content_hash = Some(content_hash);
+                    res.loc = Some(loc);
+                    res.byte_size = Some(byte_size);
+                    BatchFileOutput {
+                        file_path: item.file_path,
+                        result: Some(res),
+                        error: None,
+                    }
+                }
+                Err(err) => BatchFileOutput {
+                    file_path: item.file_path,
+                    result: None,
+                    error: Some(err),
+                },
+            }
+        })
+        .collect()
+}
+
 #[napi]
 pub fn extract_besra_batch(files: Vec<BatchFileInput>) -> Vec<BatchFileOutput> {
     files

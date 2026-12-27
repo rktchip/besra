@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { McpStdioServer, type McpToolDefinition } from '../adapters/agy-fast.js';
 import { closeAllStores } from '../adapters/sqlite-store.js';
 import { readHandoffSnapshotLine } from '../cli/decide.js';
+import { LOCAL_LLM_ARCH_MAP_MAX_BYTES, LOCAL_LLM_TOOL_MAX_BYTES } from '../core/budget.js';
 import { detectRepoStacks, resolveAllowNativeBinary, resolveEffectiveFastKernel, type BesraProfile } from '../core/config.js';
 import { normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
 import { extractRuntimeManifest, formatSessionManifestLine } from '../extractors/manifest-extractor.js';
@@ -13,7 +14,7 @@ import { runBatchSearchTool } from '../tools/batch-search.js';
 import { runReadSlicesTool } from '../tools/read-slices.js';
 import { runChecksTool, type BesraRunChecksInput } from '../tools/run-checks.js';
 
-export const BESRA_VERSION = '0.2.8';
+export const BESRA_VERSION = '0.3.0';
 
 export interface BesraServerOptions {
   readOnly?: boolean;
@@ -96,7 +97,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   const defs: McpToolDefinition[] = [
     {
       name: 'arch_map',
-      description: '() compact / (target) auto / file+paths[] / impact / docs (file|topic). Ex: {"queries":[{"mode":"file","target":"a.ts"}]}. <=6KB.',
+      description: '() compact / (target) auto / file+paths[] / impact / docs (file|topic). Ex: {"queries":[{"mode":"file","target":"a.ts"}]}. <=12KB',
       inputSchema: {
         type: 'object',
         properties: {
@@ -110,7 +111,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'batch_search',
-      description: '1-20 {type,pattern}: text|regex|glob|git|packet|intent|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of (<=8.8KB). kind,contextLines,maxMatches,maxBytes.',
+      description: '1-20 {type,pattern}: text|regex|glob|git|packet|intent|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of (<=20KB). kind,contextLines,maxMatches,maxBytes.',
       inputSchema: {
         type: 'object',
         required: ['queries'],
@@ -123,7 +124,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'read_slices',
-      description: 'Read lineRanges ("a.ts:1-40"), symbols (["Cls::fn"]), outlines, slices ([{path,ranges}]). <=8.8KB.',
+      description: 'Read lineRanges ("a.ts:1-40"), symbols (["Cls::fn"]), outlines, slices ([{path,ranges}]). <=20KB.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -210,7 +211,7 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
   });
 
   const defs = getBesraToolDefinitions({ readOnly: opts.readOnly, localLlm: opts.localLlm });
-  const localCap = opts.localLlm ? 4096 : undefined;
+  const localCap = opts.localLlm ? LOCAL_LLM_TOOL_MAX_BYTES : undefined;
   const findDef = (name: string): McpToolDefinition => {
     const d = defs.find((x) => x.name === name);
     if (!d) throw new Error(`Missing tool definition: ${name}`);
@@ -271,7 +272,7 @@ export function createBesraMcpServer(opts: BesraServerOptions = {}): McpStdioSer
             target: input.target,
             paths: input.paths,
             cwd: input.cwd,
-            maxBytes: 1536,
+            maxBytes: LOCAL_LLM_ARCH_MAP_MAX_BYTES,
           },
           { defaultCwd, env: opts.env, fastKernel: effectiveFastKernel },
         )

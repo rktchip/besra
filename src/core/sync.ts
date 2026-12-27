@@ -8,6 +8,7 @@ import {
   runTsJsBatchPrePassWithRustKernel,
   runTsJsPrePassWithRustKernel,
   tryExtractBatchWithRustKernel,
+  tryExtractDiskBatchWithRustKernel,
   tryExtractWithRustKernel,
 } from '../adapters/rust-kernel.js';
 import { resolveGitDir } from './cochange.js';
@@ -611,6 +612,12 @@ async function ensureRepoSyncedImpl(
       const CHUNK_SIZE = 64;
       for (let i = 0; i < toReparse.length; i += CHUNK_SIZE) {
         const slice = toReparse.slice(i, i + CHUNK_SIZE);
+        const diskBatchInput: Array<{
+          relPath: string;
+          absPath: string;
+          stat: { mtimeMs: number; byteSize: number };
+          lang: SupportedLang;
+        }> = [];
         const batchInput: Array<{
           relPath: string;
           source: string;
@@ -637,14 +644,40 @@ async function ensureRepoSyncedImpl(
             emitParseProgress(rel);
             continue;
           }
-          const source = fs.readFileSync(abs, 'utf8');
           const meta = { mtimeMs: Math.trunc(st.mtimeMs), byteSize: st.size };
+          if (lang === 'c' || lang === 'cpp') {
+            diskBatchInput.push({ relPath: rel, absPath: abs, stat: meta, lang });
+            continue;
+          }
+          const source = fs.readFileSync(abs, 'utf8');
           if (lang === 'ts') {
             tsBatchItems.push({ relPath: rel, source, meta, lang: 'ts' });
           } else if (BATCH_SKIP_LANGS.has(lang)) {
             fallbackItems.push({ rel, source, meta, lang });
           } else {
             batchInput.push({ relPath: rel, source, stat: meta, lang });
+          }
+        }
+
+        if (diskBatchInput.length > 0) {
+          const diskRecords = tryExtractDiskBatchWithRustKernel(repoRoot, diskBatchInput, {
+            fastKernel: useFastKernel,
+            forceWasm: opts?.forceWasm,
+            env: opts?.env,
+          });
+          for (const item of diskBatchInput) {
+            const hit = diskRecords.get(item.relPath);
+            if (hit) {
+              pushIfChanged(item.relPath, hit);
+              emitParseProgress(item.relPath);
+            } else {
+              try {
+                const source = fs.readFileSync(item.absPath, 'utf8');
+                fallbackItems.push({ rel: item.relPath, source, meta: item.stat, lang: item.lang });
+              } catch {
+                emitParseProgress(item.relPath);
+              }
+            }
           }
         }
 

@@ -107,6 +107,154 @@ pub struct BesraExtractResult {
     pub loop_io_sites: Vec<BesraLoopIoOut>,
     pub hygiene_issues: Vec<BesraHygieneIssueOut>,
     pub call_sites: Vec<BesraCallSiteOut>,
+    pub content_hash: Option<String>,
+    pub loc: Option<u32>,
+    pub byte_size: Option<u32>,
+}
+
+pub fn sha1_hex_full(text: &str) -> String {
+    let digest = Sha1::digest(text.as_bytes());
+    let mut out = String::with_capacity(40);
+    for b in &digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn recv_ts_bind_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:(?:const|let|var|private|public|protected|readonly)\s+)?([A-Za-z_]\w*)\s*:\s*([A-Z][A-Za-z0-9_]*)\b|\b([A-Za-z_]\w*)\s*=\s*new\s+([A-Z][A-Za-z0-9_]*)\s*\(").unwrap()
+    })
+}
+
+fn recv_py_bind_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z_]\w*)\s*:\s*([A-Z][A-Za-z0-9_]*)\b|self\.([A-Za-z_]\w*)\s*=\s*([A-Z][A-Za-z0-9_]*)\s*\(").unwrap()
+    })
+}
+
+fn recv_cpp_bind_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:std::(?:unique_ptr|shared_ptr|weak_ptr)<)?([A-Z][A-Za-z0-9_:]*)[>&*\s]+([a-z_][A-Za-z0-9_]*)\b").unwrap()
+    })
+}
+
+fn recv_rs_bind_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b([a-z_][A-Za-z0-9_]*)\s*:\s*(?:&(?:mut\s+)?|Box<|Arc<|Rc<)?([A-Z][A-Za-z0-9_]*)\b").unwrap()
+    })
+}
+
+fn recv_call_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.|->)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap())
+}
+
+fn extract_owner_type(fqn: &str) -> Option<&str> {
+    let tail = fqn.split('#').next_back().unwrap_or(fqn);
+    if let Some((owner, _)) = tail.rsplit_once("::") {
+        let cls = owner.rsplit_once("::").map(|(_, c)| c).unwrap_or(owner);
+        if !cls.is_empty() && cls.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            return Some(cls);
+        }
+    }
+    if let Some((owner, _)) = tail.rsplit_once('.') {
+        let cls = owner.rsplit_once('.').map(|(_, c)| c).unwrap_or(owner);
+        if !cls.is_empty() && cls.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            return Some(cls);
+        }
+    }
+    None
+}
+
+fn strip_string_literals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            out.push(quote);
+            out.push(quote);
+            while let Some(inner) = chars.next() {
+                if inner == '\\' {
+                    let _ = chars.next();
+                    continue;
+                }
+                if inner == quote {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn collect_receiver_type_bindings(raw_content: &str, language: &str) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let re = match language {
+        "typescript" | "tsx" | "javascript" | "jsx" => recv_ts_bind_re(),
+        "python" => recv_py_bind_re(),
+        "c" | "cpp" => recv_cpp_bind_re(),
+        "rust" => recv_rs_bind_re(),
+        _ => return map,
+    };
+    let is_cpp = language == "c" || language == "cpp";
+    for line in raw_content.lines().take(2000) {
+        let t = line.trim();
+        if t.is_empty() || t.len() > 300 || t.starts_with("//") || t.starts_with('#') || t.starts_with('*') {
+            continue;
+        }
+        // Fast byte prefilter before running regexes on every line.
+        if is_cpp {
+            if !t.bytes().any(|b| b.is_ascii_uppercase()) || !t.contains(' ') {
+                continue;
+            }
+        } else if language == "rust" {
+            if !t.contains(':') || !t.bytes().any(|b| b.is_ascii_uppercase()) {
+                continue;
+            }
+        } else if !t.contains(':') && !t.contains("new ") && !t.contains('(') {
+            continue;
+        }
+        for cap in re.captures_iter(t) {
+            let (var, ty) = if is_cpp {
+                match (cap.get(2), cap.get(1)) {
+                    (Some(v), Some(ty)) => (v.as_str(), ty.as_str()),
+                    _ => continue,
+                }
+            } else if let (Some(v), Some(ty)) = (cap.get(1), cap.get(2)) {
+                (v.as_str(), ty.as_str())
+            } else if let (Some(v), Some(ty)) = (cap.get(3), cap.get(4)) {
+                (v.as_str(), ty.as_str())
+            } else {
+                continue;
+            };
+            if var.len() < 2
+                || ty.len() < 2
+                || matches!(
+                    ty,
+                    "String" | "Number" | "Boolean" | "Object" | "Array" | "Promise" | "Map" | "Set" | "Error" | "Date" | "Vec" | "Option" | "Result" | "Dict" | "List" | "Tuple" | "Any" | "Self" | "NULL" | "CUDA" | "MAX" | "MIN"
+                )
+            {
+                continue;
+            }
+            if matches!(var, "if" | "for" | "while" | "return" | "const" | "let" | "var" | "fn" | "def" | "class" | "struct" | "in" | "as") {
+                continue;
+            }
+            let short_ty = ty.rsplit_once("::").map(|(_, c)| c).unwrap_or(ty);
+            map.entry(var.to_string()).or_insert_with(|| short_ty.to_string());
+            if map.len() >= 128 {
+                return map;
+            }
+        }
+    }
+    map
 }
 
 fn sha1_16(text: &str) -> String {
@@ -639,42 +787,45 @@ fn walk_ast_extras(root_node: Node, initial_in_loop: bool, ctx: &mut AstExtrasCt
                 }
             }
 
-            if now_loop && !ctx.seen_io.contains(&line) && ctx.io_re.is_match(text) {
-                ctx.seen_io.insert(line);
-                let io_kind = if text.contains("send")
-                    || text.contains("recv")
-                    || text.contains("connect")
-                    || text.contains("curl")
-                    || text.contains("http")
-                    || text.contains("requests.")
-                    || text.contains("httpx.")
-                    || text.contains("aiohttp")
-                    || text.contains("axios")
-                    || text.contains("fetch(")
-                    || text.contains("reqwest::")
-                    || text.contains("Http::")
-                {
-                    "http"
-                } else if text.contains("openai") || text.contains("anthropic") {
-                    "llm"
-                } else if text.contains("->customer()")
-                    || text.contains("->activities()")
-                    || text.contains("->deals()")
-                    || text.contains(".objects.")
-                    || text.contains("session.")
-                    || text.contains("findMany")
-                {
-                    "orm_lazy"
-                } else {
-                    "db_query"
-                };
-                let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                ctx.loop_io.push(BesraLoopIoOut {
-                    symbol_fqn: (ctx.enclosing_fqn)(line),
-                    line,
-                    io_kind: io_kind.to_string(),
-                    snippet: collapsed.chars().take(120).collect(),
-                });
+            if now_loop && !ctx.seen_io.contains(&line) {
+                let unquoted = strip_string_literals(text);
+                if ctx.io_re.is_match(&unquoted) {
+                    ctx.seen_io.insert(line);
+                    let io_kind = if unquoted.contains("send")
+                        || unquoted.contains("recv")
+                        || unquoted.contains("connect")
+                        || unquoted.contains("curl")
+                        || unquoted.contains("http")
+                        || unquoted.contains("requests.")
+                        || unquoted.contains("httpx.")
+                        || unquoted.contains("aiohttp")
+                        || unquoted.contains("axios")
+                        || unquoted.contains("fetch(")
+                        || unquoted.contains("reqwest::")
+                        || unquoted.contains("Http::")
+                    {
+                        "http"
+                    } else if unquoted.contains("openai") || unquoted.contains("anthropic") {
+                        "llm"
+                    } else if unquoted.contains("->customer()")
+                        || unquoted.contains("->activities()")
+                        || unquoted.contains("->deals()")
+                        || unquoted.contains(".objects.")
+                        || unquoted.contains("session.")
+                        || unquoted.contains("findMany")
+                    {
+                        "orm_lazy"
+                    } else {
+                        "db_query"
+                    };
+                    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    ctx.loop_io.push(BesraLoopIoOut {
+                        symbol_fqn: (ctx.enclosing_fqn)(line),
+                        line,
+                        io_kind: io_kind.to_string(),
+                        snippet: collapsed.chars().take(120).collect(),
+                    });
+                }
             }
 
             let callee_node = node
@@ -1042,6 +1193,63 @@ pub fn enrich_from_emit(
         }
     }
 
+    // Scope/receiver-qualified call edges: bind `this.m()`, `self.m()`, `var.m()`, `var->m()` to `<Type>::m`.
+    let var_types = collect_receiver_type_bindings(raw_content, language);
+    if !var_types.is_empty() || symbols.iter().any(|s| extract_owner_type(&s.fqn).is_some()) {
+        let mut seen_qual: HashSet<String> = HashSet::new();
+        for (idx, line_str) in raw_content.lines().take(4000).enumerate() {
+            let trimmed = line_str.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 300
+                || trimmed.starts_with("//")
+                || trimmed.starts_with('#')
+                || trimmed.starts_with('*')
+                || !trimmed.contains('(')
+                || (!trimmed.contains('.') && !trimmed.contains("->"))
+            {
+                continue;
+            }
+            let line_num = idx as u32 + 1;
+            let from_fqn = enclosing_fqn(line_num);
+            for cap in recv_call_re().captures_iter(trimmed) {
+                let (Some(recv_m), Some(meth_m)) = (cap.get(1), cap.get(2)) else {
+                    continue;
+                };
+                let recv = recv_m.as_str();
+                let meth = meth_m.as_str();
+                if meth.len() < 2
+                    || matches!(
+                        meth,
+                        "push" | "push_back" | "emplace_back" | "pop" | "size" | "len" | "length" | "empty" | "get" | "set" | "map" | "filter" | "reduce" | "forEach" | "slice" | "join" | "split" | "trim" | "toString" | "to_string" | "clone" | "unwrap" | "expect" | "clear" | "insert" | "find" | "contains" | "startsWith" | "endsWith" | "replace" | "append" | "extend" | "data" | "c_str" | "begin" | "end"
+                    )
+                {
+                    continue;
+                }
+                let ty_opt = if recv == "this" || recv == "self" {
+                    from_fqn.as_deref().and_then(extract_owner_type)
+                } else {
+                    var_types.get(recv).map(|s| s.as_str())
+                };
+                let Some(ty) = ty_opt else {
+                    continue;
+                };
+                let qualified = format!("{ty}::{meth}");
+                let qkey = format!("{}|{qualified}", from_fqn.as_deref().unwrap_or(""));
+                if seen_qual.insert(qkey) {
+                    let dedup = format!("{}|calls|{qualified}|{line_num}", from_fqn.as_deref().unwrap_or(""));
+                    if seen_edges.insert(dedup) {
+                        edges.push(BesraEdgeOut {
+                            from_symbol_fqn: from_fqn.clone(),
+                            to_fqn: qualified,
+                            kind: "calls".to_string(),
+                            line: line_num,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     Ok(BesraExtractResult {
         parse_error,
         is_cuda,
@@ -1052,6 +1260,9 @@ pub fn enrich_from_emit(
         loop_io_sites,
         hygiene_issues,
         call_sites,
+        content_hash: None,
+        loc: None,
+        byte_size: None,
     })
 }
 

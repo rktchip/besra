@@ -12,7 +12,7 @@ import { clearBesraHandoff, saveBesraHandoff } from '../src/cli/decide.js';
 import { runDiffVerify } from '../src/cli/diff-verify.js';
 import { evaluatePreToolGuard } from '../src/cli/guard.js';
 import { runBesraInit } from '../src/cli/init.js';
-import { estimateTokens, utf8Bytes } from '../src/core/budget.js';
+import { ARCH_MAP_DEFAULT_BYTES, estimateTokens, utf8Bytes } from '../src/core/budget.js';
 import { invalidateSyncCache } from '../src/core/sync.js';
 import { buildSessionStartSnapshot, getBesraToolDefinitions, loadAgentsTemplate } from '../src/mcp/server.js';
 import { runApplyEditsTool } from '../src/tools/apply-edits.js';
@@ -53,7 +53,7 @@ describe('Gate 9A — Auto Mode, Tighter Resident Budget & Handoff Continuity', 
 
     const autoCard = await runArchMapTool({ target: 'Deal', cwd: repo }, { env });
     assert.equal(autoCard.isError, false);
-    assert.ok(utf8Bytes(autoCard.text) <= 3072, `auto bytes=${utf8Bytes(autoCard.text)}`);
+    assert.ok(utf8Bytes(autoCard.text) <= ARCH_MAP_DEFAULT_BYTES, `auto bytes=${utf8Bytes(autoCard.text)}`);
     assert.ok(autoCard.text.includes('Deal'), autoCard.text);
     assert.ok(autoCard.text.includes('Why / Docs'), autoCard.text);
 

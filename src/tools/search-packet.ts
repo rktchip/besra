@@ -4,6 +4,7 @@ import { runBatchSearch, type SearchQuery } from '../adapters/agy-fast.js';
 import { openRepoStore, type BesraStore } from '../adapters/sqlite-store.js';
 import { enforceByteBudget } from '../core/budget.js';
 import { isGeneratedOrMinifiedFile, isSecretEnvFile } from '../core/paths.js';
+import { findTsCompilerReferences } from '../core/semantic-escalator.js';
 import { ensureRepoSynced } from '../core/sync.js';
 import { queryLinkedTests, queryDirectCallers } from '../store/queries.js';
 import { isDocPath, queryTokens, allocateDocsBucket, scoreDocPath, scanDocFileMatches } from './rank-budget.js';
@@ -977,10 +978,33 @@ export async function runPacketStyleQuery(opts: {
     let emitted = 0;
     const emittedSites = new Set<string>();
 
+    // Lazy TypeScript semantic escalation for ambiguous or low-recall TS/TSX `callers_of` queries.
+    if (type === 'callers_of' && kind === 'call') {
+      const syms = resolveMatchingSymbols(store, pattern, rawCwd, cwd);
+      const tsSym = syms.find((s) => /\.(?:ts|tsx|mts|cts)$/i.test(s.rel_path));
+      if (tsSym && (syms.length > 1 || sweep.kept.length === 0)) {
+        const tscHits = findTsCompilerReferences(cwd, tsSym.rel_path, tsSym.start_line, tsSym.name, maxMatches);
+        if (tscHits && tscHits.length > 0) {
+          for (const th of tscHits) {
+            if (emitted >= maxMatches) break;
+            const key = `${th.relPath}:${th.line}`;
+            if (emittedSites.has(key)) continue;
+            emittedSites.add(key);
+            emitted++;
+            const info = findEnclosingSymbol(store, th.relPath, th.line, fileSymCache);
+            const enc = info.sym ? ` [${info.sym.fqn} L${info.sym.start_line}-${info.sym.end_line}]` : '';
+            out.push(`${th.relPath}:${th.line}${enc} [compiler:tsc]`);
+            out.push(`> ${th.line}: ${th.text}`);
+          }
+        }
+      }
+    }
+
     for (const h of sweep.kept) {
       if (emitted >= maxMatches) break;
       const t = h.text.trim();
       if (t.startsWith('//') || t.startsWith('#') || t.startsWith('*')) continue;
+      if (emittedSites.has(`${h.relPath}:${h.line}`)) continue;
       const lines = getFileLines(h.relPath);
       const info = findEnclosingSymbol(store, h.relPath, h.line, fileSymCache);
       if (type === 'callers_of') {

@@ -1,7 +1,9 @@
-export const ARCH_MAP_DEFAULT_BYTES = 3_072;
-export const ARCH_MAP_HARD_MAX_BYTES = 4_608;
-export const APPLY_EDITS_MAX_BYTES = 7_500;
-export const TOOL_HARD_MAX_BYTES = 8_800;
+export const ARCH_MAP_DEFAULT_BYTES = 12_288;
+export const ARCH_MAP_HARD_MAX_BYTES = 24_576;
+export const APPLY_EDITS_MAX_BYTES = 12_000;
+export const TOOL_HARD_MAX_BYTES = 20_480;
+export const LOCAL_LLM_ARCH_MAP_MAX_BYTES = 3_072;
+export const LOCAL_LLM_TOOL_MAX_BYTES = 4_096;
 export const RESIDENT_MAX_TOKENS = 2_800;
 
 export function utf8Bytes(text: string): number {
