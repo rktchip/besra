@@ -347,21 +347,6 @@ async function runServeRankedSweep(
   // maxLines) competing only against each other, so a decisive doc is not truncated behind
   // plentiful code hits.
   const allFiles = [...byFile.keys()];
-  const docFiles = allFiles.filter((f) => isDocPath(f));
-  const rankedFiles = allFiles
-    .filter((f) => !isDocPath(f))
-    .sort((a, b) => deps.classifyPathRank(a) - deps.classifyPathRank(b) || a.localeCompare(b));
-  const maxPerFile = rankedFiles.length > 1 ? Math.max(3, Math.ceil(capMatches / Math.min(rankedFiles.length, 4))) : capMatches;
-  const kept: Array<{ relPath: string; line: number; text: string }> = [];
-  const hiddenByFile = new Map<string, number>();
-
-  for (const f of rankedFiles) {
-    const list = byFile.get(f)!;
-    const avail = Math.max(0, capMatches - kept.length);
-    const take = Math.min(list.length, avail, maxPerFile);
-    kept.push(...list.slice(0, take));
-    if (list.length > take) hiddenByFile.set(f, list.length - take);
-  }
   const qTokens = queryTokens(rgQuery.pattern ?? '');
   const countMap = new Map<string, number>();
   if (res.text.includes('... [truncated')) {
@@ -375,6 +360,7 @@ async function runServeRankedSweep(
         allowNativeBinary ? undefined : { forceNodeFallback: true },
       );
       const missedDocCandidates: Array<{ relPath: string; count: number }> = [];
+      const missedCodeCandidates: Array<{ relPath: string; count: number }> = [];
       for (const cl of cntRes.text.split('\n')) {
         const trimmed = cl.trim();
         if (!trimmed || trimmed.startsWith('##') || trimmed.startsWith('...') || trimmed.startsWith('[')) continue;
@@ -389,14 +375,29 @@ async function runServeRankedSweep(
         countMap.set(rel, total);
         if (isDocPath(rel) && !byFile.has(rel)) {
           missedDocCandidates.push({ relPath: rel, count: total });
+        } else if (deps.classifyPathRank(rel) === 0 && !byFile.has(rel)) {
+          missedCodeCandidates.push({ relPath: rel, count: total });
+        }
+      }
+      const isRegexQ = rgQuery.type !== 'text';
+      const caseSensQ = Boolean(rgQuery.caseSensitive);
+      if (missedCodeCandidates.length > 0) {
+        missedCodeCandidates.sort((a, b) => b.count - a.count || a.relPath.localeCompare(b.relPath));
+        for (const cand of missedCodeCandidates.slice(0, 10)) {
+          const hits = scanDocFileMatches(path.join(cwd, cand.relPath), rgQuery.pattern ?? '', isRegexQ, caseSensQ, 12, false);
+          if (hits.length > 0) {
+            byFile.set(
+              cand.relPath,
+              hits.map((h) => ({ relPath: cand.relPath, line: h.line, text: h.text })),
+            );
+            allFiles.push(cand.relPath);
+          }
         }
       }
       if (missedDocCandidates.length > 0) {
         missedDocCandidates.sort(
           (a, b) => scoreDocPath(b.relPath, b.count, qTokens) - scoreDocPath(a.relPath, a.count, qTokens) || a.relPath.localeCompare(b.relPath),
         );
-        const isRegexQ = rgQuery.type !== 'text';
-        const caseSensQ = Boolean(rgQuery.caseSensitive);
         for (const cand of missedDocCandidates.slice(0, 6)) {
           const hits = scanDocFileMatches(path.join(cwd, cand.relPath), rgQuery.pattern ?? '', isRegexQ, caseSensQ, 10);
           if (hits.length > 0) {
@@ -404,7 +405,6 @@ async function runServeRankedSweep(
               cand.relPath,
               hits.map((h) => ({ relPath: cand.relPath, line: h.line, text: h.text })),
             );
-            docFiles.push(cand.relPath);
             allFiles.push(cand.relPath);
           }
         }
@@ -412,6 +412,26 @@ async function runServeRankedSweep(
     } catch {
       // ignore fallback count errors
     }
+  }
+
+  // Stratified budget (unified with the text pathway): primary files (code/bench/test) keep
+  // the existing rank+cap ordering; docs get a reserved, non-starved bucket (top-N files x
+  // maxLines) competing only against each other, so a decisive doc is not truncated behind
+  // plentiful code hits.
+  const docFiles = allFiles.filter((f) => isDocPath(f));
+  const rankedFiles = allFiles
+    .filter((f) => !isDocPath(f))
+    .sort((a, b) => deps.classifyPathRank(a) - deps.classifyPathRank(b) || a.localeCompare(b));
+  const maxPerFile = rankedFiles.length > 1 ? Math.max(3, Math.ceil(capMatches / Math.min(rankedFiles.length, 4))) : capMatches;
+  const kept: Array<{ relPath: string; line: number; text: string }> = [];
+  const hiddenByFile = new Map<string, number>();
+
+  for (const f of rankedFiles) {
+    const list = byFile.get(f)!;
+    const avail = Math.max(0, capMatches - kept.length);
+    const take = Math.min(list.length, avail, maxPerFile);
+    kept.push(...list.slice(0, take));
+    if (list.length > take) hiddenByFile.set(f, list.length - take);
   }
 
   if (docFiles.length > 0) {

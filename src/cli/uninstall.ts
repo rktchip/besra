@@ -358,6 +358,16 @@ function uninstallAllGlobalClients(
     if (removeBesraFromYaml(hf, actions)) {
       cleaned.add('hermes');
     }
+    const skillDir = path.join(path.dirname(hf), 'skills', 'besra');
+    if (fs.existsSync(skillDir)) {
+      try {
+        fs.rmSync(skillDir, { recursive: true, force: true });
+        actions.push({ scope: 'global', label: 'hermes', path: skillDir, action: 'removed' });
+        cleaned.add('hermes');
+      } catch {
+        // leave if locked
+      }
+    }
   }
 
   return [...cleaned];

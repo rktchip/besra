@@ -111,6 +111,7 @@ export function scanDocFileMatches(
   isRegex: boolean,
   caseSensitive = false,
   maxHits = 10,
+  prioritizeHeadings = true,
 ): Array<{ line: number; text: string }> {
   if (!pattern || maxHits <= 0) return [];
   let re: RegExp;
@@ -136,11 +137,12 @@ export function scanDocFileMatches(
     const ln = lines[i]!;
     if (!re.test(ln)) continue;
     const hit = { line: i + 1, text: ln.slice(0, 180) };
-    if (isMarkdownHeadingLine(ln)) {
+    if (prioritizeHeadings && isMarkdownHeadingLine(ln)) {
       if (headingHits.length < maxHits) headingHits.push(hit);
       if (headingHits.length >= maxHits) break;
     } else if (bodyHits.length < maxHits) {
       bodyHits.push(hit);
+      if (!prioritizeHeadings && bodyHits.length >= maxHits) break;
     }
   }
   const merged = [...headingHits, ...bodyHits.slice(0, Math.max(0, maxHits - headingHits.length))];

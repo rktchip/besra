@@ -382,4 +382,76 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
     assert.ok(snap.includes('hubs: imp-hub.ts (2)'), `expected import hub to win, got:\n${snap}`);
     assert.equal(snap.includes('call-hub.ts'), false, 'call-only hub must not appear when import hubs exist');
   });
+
+  it('backfills rank-0 src/ hits in packet search when legacy/ overflows ripgrep maxResults', async () => {
+    const repo = mkTmp('besra-g16-pkt-rank0-');
+    fs.mkdirSync(path.join(repo, 'legacy', 'css'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'lib'), { recursive: true });
+    // Overflow ripgrep's maxResults:90 cap with alphabetically-earlier legacy hits.
+    for (let i = 0; i < 4; i++) {
+      fs.writeFileSync(
+        path.join(repo, 'legacy', 'css', `part-${i}.less`),
+        Array.from({ length: 35 }, (_, j) => `.deal-row-${i}-${j} { color: red; } // Deal`).join('\n'),
+        'utf8',
+      );
+    }
+    fs.writeFileSync(
+      path.join(repo, 'src', 'lib', 'deal-service.ts'),
+      'export interface Deal { id: number; }\nexport function loadDeal(id: number): Deal { return { id }; }\n',
+      'utf8',
+    );
+
+    const res = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'packet', pattern: 'Deal' }], maxChars: 8000 });
+    assert.equal(res.isError, false);
+    const firstHit = res.text.split('\n').find((l) => l.startsWith('- '));
+    assert.ok(firstHit && firstHit.includes('src/lib/deal-service.ts'), `expected src/ first in Hit Index, got:\n${res.text.slice(0, 600)}`);
+  });
+
+  it('prefers exported C++ class over unexported bare-FQN JS function for bare-name queryAuto', () => {
+    const repo = mkTmp('besra-g16-bare-sym-');
+    const dataDir = mkTmp('besra-g16-bare-sym-data-');
+    const store = openRepoStore(repo, { env: { ...process.env, BESRA_DATA_DIR: dataDir } });
+    store.upsertFiles([
+      {
+        relPath: 'serve/web/topbar.js',
+        lang: 'js',
+        mtimeMs: 1,
+        byteSize: 40,
+        contentHash: 'js',
+        loc: 10,
+        layer: 'serve',
+        parseError: null,
+        symbols: [{ fqn: 'model', name: 'model', kind: 'function', signature: 'model()', startLine: 1, endLine: 4, isExported: false, loc: 4 }],
+        edges: [],
+        entities: [],
+        entityRelations: [],
+        loopIoSites: [],
+        hygieneIssues: [],
+        reexports: [],
+        callSites: [],
+      },
+      {
+        relPath: 'src/dense/internal.hpp',
+        lang: 'cpp',
+        mtimeMs: 1,
+        byteSize: 400,
+        contentHash: 'cpp',
+        loc: 120,
+        layer: 'core',
+        parseError: null,
+        symbols: [{ fqn: 'ns::Model', name: 'Model', kind: 'class', signature: 'class Model', startLine: 10, endLine: 80, isExported: true, loc: 70 }],
+        edges: [],
+        entities: [],
+        entityRelations: [],
+        loopIoSites: [],
+        hygieneIssues: [],
+        reexports: [],
+        callSites: [],
+      },
+    ]);
+    const card = queryAuto(store, repo, 'model', 2048);
+    assert.ok(card.includes('src/dense/internal.hpp'), `expected C++ class Model, got:\n${card}`);
+    assert.equal(card.includes('topbar.js'), false, `must not pick unexported JS helper over exported C++ class:\n${card}`);
+    store.close();
+  });
 });

@@ -679,8 +679,10 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     await runBesraInit(repo1, { client: 'antigravity', hooks: true, gitHook: true, env });
     await runBesraInit(repo1, { client: 'cursor', skipIndex: true, env });
     await runBesraInit(repo1, { client: 'gemini-cli', skipIndex: true, env });
-    await runBesraInit(repo1, { client: 'codex', skipIndex: true, env });
     await runBesraInit(repo1, { client: 'hermes', skipIndex: true, env });
+    assert.equal(fs.existsSync(path.join(hermesDir, 'skills', 'besra', 'SKILL.md')), true, 'Hermes skill SKILL.md should be created');
+    assert.equal(fs.readFileSync(path.join(repo1, 'AGENTS.md'), 'utf8').includes('besra:start'), false, 'Hermes MCP mode must not stamp repo AGENTS.md');
+    await runBesraInit(repo1, { client: 'codex', skipIndex: true, env });
     await runBesraInit(repo2, { client: 'claude', env });
 
     // Verify repo_root was stamped into the SQLite DB.
@@ -696,6 +698,7 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.equal(fs.existsSync(path.join(home, '.gemini', 'extensions', 'besra')), false);
     assert.equal(fs.existsSync(path.join(home, '.claude', 'skills', 'besra')), false);
     assert.equal(fs.existsSync(path.join(home, '.cursor', 'plugins', 'local', 'besra')), false);
+    assert.equal(fs.existsSync(path.join(hermesDir, 'skills', 'besra')), false);
     assert.equal('besra' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers, false);
     assert.ok('other' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers);
     assert.equal('besra-session-start' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'hooks.json'), 'utf8')), false);

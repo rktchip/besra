@@ -2145,14 +2145,26 @@ export function queryAuto(
   }
 
   // Exact symbol match -> signature + 1-hop callers + docs + tests
-  const symHit = store
-    .stmt(
-      `SELECT s.id, s.file_id, f.rel_path, s.name, s.kind, s.signature, s.start_line, s.end_line
-       FROM symbols s JOIN files f ON f.id = s.file_id
-       WHERE lower(s.fqn) = lower(?) OR lower(s.name) = lower(?)
-       ORDER BY (f.layer != 'test') DESC, (f.layer != 'doc') DESC, (lower(s.fqn) = lower(?)) DESC, s.is_exported DESC, f.rel_path ASC LIMIT 1`,
-    )
-    .get(q, q, q) as
+  const isQualified = q.includes('::') || q.includes('.') || q.includes('#');
+  const symHit = (isQualified
+    ? store
+        .stmt(
+          `SELECT s.id, s.file_id, f.rel_path, s.name, s.kind, s.signature, s.start_line, s.end_line
+           FROM symbols s JOIN files f ON f.id = s.file_id
+           WHERE lower(s.fqn) = lower(?) OR lower(s.name) = lower(?)
+           ORDER BY (f.layer != 'test') DESC, (f.layer != 'doc') DESC, (lower(s.fqn) = lower(?)) DESC, s.is_exported DESC, f.rel_path ASC LIMIT 1`,
+        )
+        .get(q, q, q)
+    : store
+        .stmt(
+          `SELECT s.id, s.file_id, f.rel_path, s.name, s.kind, s.signature, s.start_line, s.end_line
+           FROM symbols s JOIN files f ON f.id = s.file_id
+           WHERE lower(s.fqn) = lower(?) OR lower(s.name) = lower(?)
+           ORDER BY (f.layer != 'test') DESC, (f.layer != 'doc') DESC, s.is_exported DESC,
+                    (s.kind IN ('class','struct','interface','trait','enum')) DESC,
+                    (s.name = ?) DESC, (s.end_line - s.start_line) DESC, f.rel_path ASC LIMIT 1`,
+        )
+        .get(q, q, q)) as
     | { id: number; file_id: number; rel_path: string; name: string; kind: string; signature: string; start_line: number; end_line: number }
     | undefined;
   if (symHit) {

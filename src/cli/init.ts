@@ -575,6 +575,33 @@ function writeHermesYaml(
   return { client: 'hermes', path: filePath, action: existed ? 'updated' : 'created' };
 }
 
+function writeHermesSkill(hermesConfigPath: string, rulesBody: string): InitFileAction {
+  const skillPath = path.join(path.dirname(hermesConfigPath), 'skills', 'besra', 'SKILL.md');
+  const content = [
+    '---',
+    'name: besra',
+    'description: "Use Besra MCP tools (arch_map, batch_search, read_slices, apply_edits, run_checks) for codebase architecture, search, and edits."',
+    `version: ${BESRA_VERSION}`,
+    '---',
+    '',
+    rulesBody.trim(),
+    '',
+  ].join('\n');
+  const existed = fs.existsSync(skillPath);
+  if (existed) {
+    try {
+      if (fs.readFileSync(skillPath, 'utf8') === content) {
+        return { client: 'hermes', path: skillPath, action: 'kept' };
+      }
+    } catch {
+      // rewrite below
+    }
+  }
+  fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+  fs.writeFileSync(skillPath, content, 'utf8');
+  return { client: 'hermes', path: skillPath, action: existed ? 'updated' : 'created' };
+}
+
 function resolveHermesConfigPath(homeDir: string, env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = env.HERMES_HOME?.trim();
   if (fromEnv) return path.join(fromEnv, 'config.yaml');
@@ -675,6 +702,7 @@ export function syncGlobalAgentConfigs(
       actions.push(writeCodexToml(targetCfg, mcpEntry));
     } else if (spec.mcpFormat === 'yaml') {
       actions.push(writeHermesYaml(targetCfg, mcpEntry));
+      actions.push(writeHermesSkill(targetCfg, bundleRules));
     } else {
       actions.push(writeMcpJson(targetCfg, mcpEntry, client, spec.mcpFormat ?? 'json'));
     }
@@ -791,6 +819,12 @@ export async function runBesraInit(
       }
       if (client === 'cursor') {
         files.push(...writeCursorPlugin(homeDir, mcpEntry, clientTpl));
+        continue;
+      }
+      if (client === 'hermes') {
+        const cfgPath = resolveHermesConfigPath(homeDir, env);
+        files.push(writeHermesYaml(cfgPath, mcpEntry));
+        files.push(writeHermesSkill(cfgPath, clientTpl));
         continue;
       }
     }
