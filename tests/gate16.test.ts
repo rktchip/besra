@@ -12,10 +12,13 @@ import { runBesraBench } from '../src/cli/bench.js';
 import { DEFAULT_IGNORE_DIRS, inferLayer } from '../src/core/paths.js';
 import { extractRuntimeManifest, formatRuntimeManifestLines, formatSessionManifestLine } from '../src/extractors/manifest-extractor.js';
 import { queryCommunitiesAndGodNodes, recomputeCommunities } from '../src/store/communities.js';
-import { queryArea, queryAuto, queryImpact } from '../src/store/queries.js';
+import { queryArea, queryAuto, queryImpact, queryPath } from '../src/store/queries.js';
 import { ensureRepoSynced } from '../src/core/sync.js';
-import { queryCoChangedFiles } from '../src/core/cochange.js';
+import { queryCoChangedFiles, readGitHeadShaFast, resolveGitDir } from '../src/core/cochange.js';
+import { beginSyncProbeCache, endSyncProbeCache, isExistingFileCached } from '../src/core/file-probe-cache.js';
 import { tryExtractBatchWithRustKernel, tryExtractWithRustKernel } from '../src/adapters/rust-kernel.js';
+import { runArchMapTool } from '../src/tools/arch-map.js';
+import { runReadSlicesTool } from '../src/tools/read-slices.js';
 
 const tmpDirs: string[] = [];
 function mkTmp(prefix: string): string {
@@ -881,5 +884,214 @@ describe('Gate 16 — v0.2.7 High-ROI optimization suite', () => {
     assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM intent_fts').get() as { n: number }).n, 0);
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
     store.close();
+  });
+});
+
+describe('Gate 16 — v0.2.8 Performance, Seams & Compatibility Suite', () => {
+  after(() => {
+    closeAllStores();
+  });
+
+  it('caches file existence probes during sync scope and falls back cleanly outside scope', () => {
+    const repo = mkTmp('besra-g16-probe-');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const existing = path.join(repo, 'src', 'a.ts');
+    const missing = path.join(repo, 'src', 'nope.ts');
+    fs.writeFileSync(existing, 'export const a = 1;\n', 'utf8');
+
+    beginSyncProbeCache(repo, ['src/a.ts']);
+    try {
+      assert.equal(isExistingFileCached(existing), true);
+      assert.equal(isExistingFileCached(missing), false);
+    } finally {
+      endSyncProbeCache();
+    }
+    assert.equal(isExistingFileCached(existing), true);
+    assert.equal(isExistingFileCached(missing), false);
+  });
+
+  it('runs mixed packet + intent + text batch_search queries concurrently while preserving caller order', async () => {
+    const repo = mkTmp('besra-g16-par-');
+    const dataDir = mkTmp('besra-g16-par-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'widget.ts'), 'export function renderWidget() { return "WIDGET_OK"; }\n', 'utf8');
+    await ensureRepoSynced(repo, { force: true, env });
+
+    const res = await runBatchSearchTool(
+      {
+        cwd: repo,
+        queries: [
+          { type: 'packet', pattern: 'renderWidget' },
+          { type: 'text', pattern: 'WIDGET_OK' },
+          { type: 'intent', pattern: 'render widget' },
+        ],
+      },
+      { env },
+    );
+    assert.equal(res.isError, false);
+    const i1 = res.text.indexOf('## Audit Packet: renderWidget');
+    const i2 = res.text.indexOf('## Query 2');
+    const i3 = res.text.indexOf('## Query 3 [intent]');
+    assert.ok(i1 >= 0 && i2 > i1 && i3 > i2, `expected ordered 1 < 2 < 3, got ${i1}, ${i2}, ${i3}:\n${res.text}`);
+  });
+
+  it('links Tauri #[tauri::command] <-> invoke(), fetch("/api/...") <-> route, and barrel reexports across files', () => {
+    const repo = mkTmp('besra-g16-seam-');
+    const dataDir = mkTmp('besra-g16-seam-data-');
+    const store = openRepoStore(repo, { env: { ...process.env, BESRA_DATA_DIR: dataDir } });
+
+    store.upsertFiles([
+      {
+        relPath: 'src-tauri/src/cmd.rs',
+        lang: 'rust',
+        mtimeMs: 1,
+        byteSize: 80,
+        contentHash: 'rs1',
+        loc: 5,
+        layer: 'core',
+        parseError: null,
+        symbols: [{ fqn: 'ipc:send_note', name: 'ipc:send_note', kind: 'route', signature: '#[tauri::command] fn send_note', startLine: 2, endLine: 2, isExported: true, loc: 1 }],
+        edges: [],
+        entities: [],
+        entityRelations: [],
+        loopIoSites: [],
+      },
+      {
+        relPath: 'src/api/route.ts',
+        lang: 'ts',
+        mtimeMs: 1,
+        byteSize: 80,
+        contentHash: 'tsr',
+        loc: 5,
+        layer: 'core',
+        parseError: null,
+        symbols: [{ fqn: 'src/api/route.ts#GET', name: 'GET /api/notes/[id]', kind: 'route', signature: 'GET /api/notes/[id]', startLine: 1, endLine: 3, isExported: true, loc: 3 }],
+        edges: [],
+        entities: [],
+        entityRelations: [],
+        loopIoSites: [],
+      },
+      {
+        relPath: 'src/ui/app.ts',
+        lang: 'ts',
+        mtimeMs: 1,
+        byteSize: 80,
+        contentHash: 'tsu',
+        loc: 10,
+        layer: 'ui',
+        parseError: null,
+        symbols: [{ fqn: 'src/ui/app.ts#save', name: 'save', kind: 'function', signature: 'function save()', startLine: 1, endLine: 5, isExported: true, loc: 5 }],
+        edges: [
+          { fromSymbolFqn: 'src/ui/app.ts#save', toFqn: 'ipc:send_note', kind: 'calls', line: 2 },
+          { fromSymbolFqn: 'src/ui/app.ts#save', toFqn: 'api:/api/notes/*', kind: 'calls', line: 3 },
+          { fromSymbolFqn: 'src/ui/app.ts#save', toFqn: 'src/lib/index.ts', kind: 'imports', line: 1 },
+          { fromSymbolFqn: 'src/ui/app.ts#save', toFqn: 'helperFn', kind: 'calls', line: 4 },
+        ],
+        entities: [],
+        entityRelations: [],
+        loopIoSites: [],
+      },
+      {
+        relPath: 'src/lib/index.ts',
+        lang: 'ts',
+        mtimeMs: 1,
+        byteSize: 40,
+        contentHash: 'idx',
+        loc: 2,
+        layer: 'core',
+        parseError: null,
+        symbols: [],
+        edges: [],
+        entities: [],
+        entityRelations: [],
+        loopIoSites: [],
+        reexports: [{ exportName: 'helperFn', targetFilePath: 'src/lib/helper.ts', origName: 'helperFn', isStar: false, line: 1 }],
+      },
+      {
+        relPath: 'src/lib/helper.ts',
+        lang: 'ts',
+        mtimeMs: 1,
+        byteSize: 40,
+        contentHash: 'hlp',
+        loc: 2,
+        layer: 'core',
+        parseError: null,
+        symbols: [{ fqn: 'src/lib/helper.ts#helperFn', name: 'helperFn', kind: 'function', signature: 'function helperFn()', startLine: 1, endLine: 2, isExported: true, loc: 2 }],
+        edges: [],
+        entities: [],
+        entityRelations: [],
+        loopIoSites: [],
+      },
+    ]);
+
+    store.resolveCrossFileLinks();
+
+    const ipcLink = store.db
+      .prepare("SELECT f2.rel_path FROM edges e JOIN files f1 ON f1.id = e.from_file_id LEFT JOIN files f2 ON f2.id = e.to_file_id WHERE f1.rel_path = 'src/ui/app.ts' AND e.to_fqn = 'ipc:send_note'")
+      .get() as { rel_path: string | null };
+    assert.equal(ipcLink.rel_path, 'src-tauri/src/cmd.rs', 'Tauri IPC invoke must link cross-language to Rust command');
+
+    const apiLink = store.db
+      .prepare("SELECT f2.rel_path FROM edges e JOIN files f1 ON f1.id = e.from_file_id LEFT JOIN files f2 ON f2.id = e.to_file_id WHERE f1.rel_path = 'src/ui/app.ts' AND e.to_fqn = 'api:/api/notes/*'")
+      .get() as { rel_path: string | null };
+    assert.equal(apiLink.rel_path, 'src/api/route.ts', 'fetch(/api/...) must link to matching route handler');
+
+    const rxEdge = store.db
+      .prepare("SELECT f2.rel_path FROM edges e JOIN files f1 ON f1.id = e.from_file_id JOIN files f2 ON f2.id = e.to_file_id WHERE f1.rel_path = 'src/lib/index.ts' AND e.confidence = 'reexport'")
+      .get() as { rel_path: string } | undefined;
+    assert.equal(rxEdge?.rel_path, 'src/lib/helper.ts', 'barrel reexport must emit imports edge');
+    store.close();
+  });
+
+  it('supports unindexed config files in arch_map(mode=file), reverse queryPath hints, and read_slices nearby symbols', async () => {
+    const repo = mkTmp('besra-g16-nav-');
+    const dataDir = mkTmp('besra-g16-nav-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'Dockerfile'), 'FROM node:22-alpine\nEXPOSE 3000\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export function loadConfigData() { return 1; }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), "import { loadConfigData } from './a';\nexport const v = loadConfigData();\n", 'utf8');
+    await ensureRepoSynced(repo, { force: true, env });
+
+    const fileCard = await runArchMapTool({ cwd: repo, mode: 'file', paths: ['Dockerfile'] }, { env });
+    assert.equal(fileCard.isError, false);
+    assert.ok(fileCard.text.includes('FROM node:22-alpine'), fileCard.text);
+
+    const rsMiss = await runReadSlicesTool({ cwd: repo, symbols: ['loadConfig'] }, { env });
+    assert.ok(rsMiss.text.includes('loadConfigData'), `expected nearby suggestion in:\n${rsMiss.text}`);
+
+    const store = openRepoStore(repo, { env });
+    const rev = queryPath(store, 'src/a.ts -> src/b.ts', 2048);
+    assert.ok(rev.includes('src/b.ts'), rev);
+    store.close();
+  });
+
+  it('resolves git worktree .git files and detects deno, ruby, flutter, and Cargo workspace manifests', () => {
+    const repo = mkTmp('besra-g16-wt-');
+    const realGitDir = mkTmp('besra-g16-wt-git-');
+    fs.mkdirSync(path.join(realGitDir, 'refs', 'heads'), { recursive: true });
+    fs.writeFileSync(path.join(realGitDir, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    fs.writeFileSync(path.join(realGitDir, 'refs', 'heads', 'main'), 'deadbeef12345678\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.git'), `gitdir: ${realGitDir}\n`, 'utf8');
+
+    const dirs = resolveGitDir(repo);
+    assert.ok(dirs);
+    assert.equal(readGitHeadShaFast(repo), 'deadbeef12345678');
+
+    fs.writeFileSync(path.join(repo, 'deno.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(repo, 'Gemfile'), "gem 'rails'\n", 'utf8');
+    fs.writeFileSync(path.join(repo, 'pubspec.yaml'), 'flutter:\n  sdk: flutter\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'Cargo.toml'), '[workspace]\nmembers = ["crates/*"]\n', 'utf8');
+    fs.mkdirSync(path.join(repo, 'crates', 'app'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'crates', 'app', 'Cargo.toml'), '[dependencies]\ntauri = "2.2"\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n', 'utf8');
+
+    const m = extractRuntimeManifest(repo);
+    assert.ok(m.frameworks.includes('deno'), m.frameworks.join(', '));
+    assert.ok(m.frameworks.includes('rails'), m.frameworks.join(', '));
+    assert.ok(m.frameworks.includes('flutter'), m.frameworks.join(', '));
+    assert.ok(m.frameworks.some((f) => f.startsWith('tauri 2')), m.frameworks.join(', '));
+    assert.ok(m.conventions.includes('monorepo=pnpm'), m.conventions.join(', '));
   });
 });

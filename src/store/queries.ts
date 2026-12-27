@@ -1890,64 +1890,86 @@ export function queryPath(store: BesraStore, target: string, maxBytes: number): 
     return out;
   };
 
-  const parent = new Map<string, { prev: string; step: FrontierStep }>();
-  const visited = new Set<string>();
-  let frontier: string[] = [];
+  const runBfs = (
+    fromNodes: readonly string[],
+    targets: ReadonlySet<string>,
+  ): Array<{ from: string; to: string; kind: string; loc: string; confidence: 'extracted' | 'inferred' }> | null => {
+    const parent = new Map<string, { prev: string; step: FrontierStep }>();
+    const visited = new Set<string>();
+    let frontier: string[] = [];
+    for (const s of fromNodes) {
+      visited.add(s);
+      frontier.push(s);
+    }
+
+    let foundGoal: string | null = null;
+    for (let depth = 0; depth < 5 && frontier.length > 0 && !foundGoal; depth++) {
+      const adj = expandFrontier(frontier);
+      const nextFrontier: string[] = [];
+      for (const cur of frontier) {
+        for (const step of adj.get(cur) ?? []) {
+          if (visited.has(step.to)) continue;
+          visited.add(step.to);
+          parent.set(step.to, { prev: cur, step });
+          if (targets.has(step.to)) {
+            foundGoal = step.to;
+            break;
+          }
+          nextFrontier.push(step.to);
+        }
+        if (foundGoal) break;
+      }
+      frontier = nextFrontier;
+    }
+
+    if (!foundGoal) return null;
+    const hops: Array<{ from: string; to: string; kind: string; loc: string; confidence: 'extracted' | 'inferred' }> = [];
+    let cursor = foundGoal;
+    while (parent.has(cursor)) {
+      const entry = parent.get(cursor)!;
+      hops.unshift({
+        from: labelOf(entry.prev),
+        to: labelOf(cursor),
+        kind: entry.step.kind,
+        loc: entry.step.loc,
+        confidence: entry.step.confidence,
+      });
+      cursor = entry.prev;
+    }
+    return hops;
+  };
+
   for (const s of starts) {
     if (goalSet.has(s)) {
       return `# Besra Path: ${fromQuery} -> ${toQuery}\nSame node: ${labelOf(s)} (0 hops, confidence: extracted)`;
     }
-    visited.add(s);
-    frontier.push(s);
   }
 
-  let foundGoal: string | null = null;
-  for (let depth = 0; depth < 5 && frontier.length > 0 && !foundGoal; depth++) {
-    const adj = expandFrontier(frontier);
-    const nextFrontier: string[] = [];
-    for (const cur of frontier) {
-      for (const step of adj.get(cur) ?? []) {
-        if (visited.has(step.to)) continue;
-        visited.add(step.to);
-        parent.set(step.to, { prev: cur, step });
-        if (goalSet.has(step.to)) {
-          foundGoal = step.to;
-          break;
-        }
-        nextFrontier.push(step.to);
-      }
-      if (foundGoal) break;
+  let hops = runBfs(starts, goalSet);
+  let heading = `Shortest Path`;
+  let note: string | null = null;
+  if (!hops) {
+    const revHops = runBfs([...goalSet], new Set(starts));
+    if (revHops) {
+      hops = revHops;
+      heading = `Reverse Path (${toQuery} -> ${fromQuery})`;
+      note = `No directed path from ${fromQuery} to ${toQuery}; reverse path found:`;
     }
-    frontier = nextFrontier;
   }
-
-  if (!foundGoal) {
+  if (!hops) {
     return `# Besra Path: ${fromQuery} -> ${toQuery}\nNo path found in indexed graph.`;
   }
 
-  const hops: Array<{ from: string; to: string; kind: string; loc: string; confidence: 'extracted' | 'inferred' }> = [];
-  let cursor = foundGoal;
-  while (parent.has(cursor)) {
-    const entry = parent.get(cursor)!;
-    hops.unshift({
-      from: labelOf(entry.prev),
-      to: labelOf(cursor),
-      kind: entry.step.kind,
-      loc: entry.step.loc,
-      confidence: entry.step.confidence,
-    });
-    cursor = entry.prev;
-  }
-
   const weakest: 'extracted' | 'inferred' = hops.some((h) => h.confidence === 'inferred') ? 'inferred' : 'extracted';
-  const lines = hops.map(
-    (h, idx) => `${idx + 1}. ${h.from} --[${h.kind}, ${h.confidence}]--> ${h.to} (${h.loc})`,
-  );
-  lines.push(`Weakest hop confidence: ${weakest} (${hops.length} hop${hops.length === 1 ? '' : 's'})`);
+  const lines = [
+    ...(note ? [note] : []),
+    ...hops.map((h, idx) => `${idx + 1}. ${h.from} --[${h.kind}, ${h.confidence}]--> ${h.to} (${h.loc})`),
+    `Weakest hop confidence: ${weakest} (${hops.length} hop${hops.length === 1 ? '' : 's'})`,
+  ];
 
   return packCardSections(
     `# Besra Path: ${fromQuery} -> ${toQuery}`,
-    [{ heading: 'Shortest Path', priority: 1, minLines: lines.length, lines }],
+    [{ heading, priority: 1, minLines: lines.length, lines }],
     maxBytes,
   );
 }
@@ -1956,7 +1978,7 @@ export function queryFileSkeleton(
   store: BesraStore,
   target: string,
   maxBytes: number,
-  opts?: { compact?: boolean },
+  opts?: { compact?: boolean; repoRoot?: string },
 ): string {
   const norm = target.trim().replaceAll('\\', '/').replace(/^\.\//, '');
   const lower = norm.toLowerCase();
@@ -1973,6 +1995,10 @@ export function queryFileSkeleton(
     | undefined;
 
   if (!matched) {
+    if (opts?.repoRoot) {
+      const fallback = queryUnindexedFileCard(opts.repoRoot, target, maxBytes);
+      if (fallback) return fallback;
+    }
     return `# Besra File: ${target}\nNo indexed file matched "${target}".`;
   }
 

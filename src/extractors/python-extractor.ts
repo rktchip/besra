@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { Node as SyntaxNode } from 'web-tree-sitter';
+import { isExistingDirCached, isExistingFileCached } from '../core/file-probe-cache.js';
 import { inferLayer, toPosixRelPath, type SupportedLang } from '../core/paths.js';
 import { extractPythonOrmEntities } from './entities/sqlalchemy-django.js';
 import {
@@ -45,7 +46,7 @@ function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
   while (true) {
     for (const marker of ['pyproject.toml', 'setup.cfg', 'setup.py']) {
       const candidate = path.join(dir, marker);
-      if (fs.existsSync(candidate)) {
+      if (isExistingFileCached(candidate)) {
         try {
           const stat = fs.statSync(candidate);
           const cached = pyRootCache.get(candidate);
@@ -54,7 +55,7 @@ function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
           } else {
             const found = [dir];
             const srcDir = path.join(dir, 'src');
-            if (fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory()) {
+            if (isExistingDirCached(srcDir)) {
               found.push(srcDir);
             }
             pyRootCache.set(candidate, { mtimeMs: stat.mtimeMs, roots: found });
@@ -65,7 +66,7 @@ function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
         }
       }
     }
-    if (fs.existsSync(path.join(dir, '__init__.py'))) {
+    if (isExistingFileCached(path.join(dir, '__init__.py'))) {
       const parent = path.dirname(dir);
       if (parent.length >= resolvedRoot.length) roots.add(parent);
     }
@@ -74,7 +75,7 @@ function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
   }
   roots.add(resolvedRoot);
   const rootSrc = path.join(resolvedRoot, 'src');
-  if (fs.existsSync(rootSrc) && fs.statSync(rootSrc).isDirectory()) roots.add(rootSrc);
+  if (isExistingDirCached(rootSrc)) roots.add(rootSrc);
   roots.add(path.dirname(absFile));
   return [...roots];
 }
@@ -83,7 +84,7 @@ function tryResolveModuleFile(baseDir: string, modulePath: string): string | nul
   const segs = modulePath.split('.').filter(Boolean);
   const joined = segs.length > 0 ? path.join(baseDir, ...segs) : baseDir;
   for (const candidate of [`${joined}.py`, `${joined}.pyi`, path.join(joined, '__init__.py')]) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+    if (isExistingFileCached(candidate)) {
       return candidate;
     }
   }

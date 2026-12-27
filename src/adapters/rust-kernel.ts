@@ -155,6 +155,7 @@ export interface RustKernelProbeResult {
   kernelVersion: string | null;
   abiVersion: number | null;
   besraNative: boolean;
+  batchSupported?: boolean;
   languages: string[];
   reason?: string;
 }
@@ -239,6 +240,7 @@ function loadKernelCached(env: NodeJS.ProcessEnv = process.env): { mod: NativeKe
           kernelVersion: contract.kernelVersion,
           abiVersion: contract.abiVersion,
           besraNative: Boolean(contract.besraNative),
+          batchSupported: typeof mod.extractBesraBatch === 'function',
           languages: contract.languages,
         },
       };
@@ -353,6 +355,70 @@ export function canRouteToRustKernel(
  * Runs a fast native Rust pre-pass for TS/JS files (syntax check, client directive,
  * loop_io, hygiene, and normalized AST symbol hashes) with zero WASM overhead.
  */
+function buildTsPrePassFromNativeResult(res: BesraNativeResult): BesraTsPrePass {
+  const hashByNameLine = new Map<
+    string,
+    { bodyHash?: string; normAstHash?: string; shingles?: string[]; lshBands?: string }
+  >();
+  for (const s of res.symbols) {
+    hashByNameLine.set(`${s.name}:${s.startLine}`, {
+      bodyHash: s.bodyHash ?? undefined,
+      normAstHash: s.normAstHash ?? undefined,
+      shingles: s.shingles && s.shingles.length > 0 ? s.shingles : undefined,
+      lshBands: s.lshBands ?? undefined,
+    });
+  }
+  return {
+    isClientDirective: res.isClientDirective,
+    parseError: res.parseError ?? null,
+    loopIoSites: res.loopIoSites.map((io) => ({
+      symbolFqn: io.symbolFqn ?? undefined,
+      line: io.line,
+      ioKind:
+        io.ioKind === 'http' || io.ioKind === 'orm_lazy' || io.ioKind === 'llm'
+          ? io.ioKind
+          : 'db_query',
+      snippet: io.snippet,
+    })),
+    hygieneIssues: res.hygieneIssues.map((h) => ({
+      kind:
+        h.kind === 'unreasoned_suppression' || h.kind === 'env_key' || h.kind === 'client_server_leak'
+          ? h.kind
+          : 'swallowed_error',
+      line: h.line,
+      snippet: h.snippet,
+    })),
+    hashByNameLine,
+  };
+}
+
+export function runTsJsBatchPrePassWithRustKernel(
+  items: ReadonlyArray<{ relPath: string; source: string; lang: 'ts' | 'js' }>,
+  opts: { fastKernel?: boolean; forceWasm?: boolean; env?: NodeJS.ProcessEnv },
+): Map<string, BesraTsPrePass> {
+  const out = new Map<string, BesraTsPrePass>();
+  if (items.length === 0 || !opts.fastKernel || opts.forceWasm) return out;
+  const loaded = loadKernelCached(opts.env);
+  if (!loaded.mod || typeof loaded.mod.extractBesraBatch !== 'function') return out;
+  const batchInput: Array<{ filePath: string; content: string; language: string }> = [];
+  for (const item of items) {
+    const kLang = mapSupportedLangToKernel(item.relPath, item.lang);
+    if (kLang) batchInput.push({ filePath: item.relPath, content: item.source, language: kLang });
+  }
+  if (batchInput.length === 0) return out;
+  try {
+    const results = loaded.mod.extractBesraBatch(batchInput);
+    for (const r of results) {
+      if (r?.result && !r.error) {
+        out.set(r.filePath, buildTsPrePassFromNativeResult(r.result));
+      }
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
 export function runTsJsPrePassWithRustKernel(
   relPath: string,
   source: string,
@@ -367,40 +433,7 @@ export function runTsJsPrePassWithRustKernel(
 
   try {
     const res = loaded.mod.extractBesraFile(relPath, source, kLang);
-    const hashByNameLine = new Map<
-      string,
-      { bodyHash?: string; normAstHash?: string; shingles?: string[]; lshBands?: string }
-    >();
-    for (const s of res.symbols) {
-      hashByNameLine.set(`${s.name}:${s.startLine}`, {
-        bodyHash: s.bodyHash ?? undefined,
-        normAstHash: s.normAstHash ?? undefined,
-        shingles: s.shingles && s.shingles.length > 0 ? s.shingles : undefined,
-        lshBands: s.lshBands ?? undefined,
-      });
-    }
-    return {
-      isClientDirective: res.isClientDirective,
-      parseError: res.parseError ?? null,
-      loopIoSites: res.loopIoSites.map((io) => ({
-        symbolFqn: io.symbolFqn ?? undefined,
-        line: io.line,
-        ioKind:
-          io.ioKind === 'http' || io.ioKind === 'orm_lazy' || io.ioKind === 'llm'
-            ? io.ioKind
-            : 'db_query',
-        snippet: io.snippet,
-      })),
-      hygieneIssues: res.hygieneIssues.map((h) => ({
-        kind:
-          h.kind === 'unreasoned_suppression' || h.kind === 'env_key' || h.kind === 'client_server_leak'
-            ? h.kind
-            : 'swallowed_error',
-        line: h.line,
-        snippet: h.snippet,
-      })),
-      hashByNameLine,
-    };
+    return buildTsPrePassFromNativeResult(res);
   } catch {
     return null;
   }
@@ -778,14 +811,61 @@ function buildRecordFromNativeResult(
       /^(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/,
       /^(?:pub(?:\([^)]*\))?\s+)?([a-z_][A-Za-z0-9_]*)\s*:\s*([^,]+),?$/,
     );
-    // Rust `mod foo;` module edges
+    // Rust `mod foo;` module edges and `#[tauri::command]` IPC route symbols
     const lines = source.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
-      const modM = /^(?:pub\s+)?mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;/.exec(lines[i]!.trim());
+      const trimmed = lines[i]!.trim();
+      const modM = /^(?:pub\s+)?mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;/.exec(trimmed);
       if (modM?.[1]) {
         const modTarget = resolveRustUsePath(repoRoot, absFile, `use self::${modM[1]};`);
         if (modTarget) {
           edges.push({ toFqPath: modTarget, toFqn: `mod ${modM[1]}`, kind: 'imports', confidence: 'extracted', line: i + 1 });
+        }
+      }
+      if (/#\[\s*tauri::command\b/.test(trimmed)) {
+        for (let j = i + 1; j < Math.min(lines.length, i + 5); j++) {
+          const fnM = /(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(lines[j]!);
+          if (fnM?.[1]) {
+            symbols.push({
+              fqn: `ipc:${fnM[1]}`,
+              name: `ipc:${fnM[1]}`,
+              kind: 'route',
+              signature: `#[tauri::command] fn ${fnM[1]}`,
+              startLine: j + 1,
+              endLine: j + 1,
+              isExported: true,
+              loc: 1,
+            });
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const fileLayer = inferLayer(relPath);
+  if (lang === 'js' && fileLayer !== 'test') {
+    const seenSeam = new Set<string>();
+    const jsLines = source.split(/\r?\n/);
+    for (let i = 0; i < jsLines.length; i++) {
+      const ln = jsLines[i]!;
+      const ipcRe = /\binvoke\s*(?:<[^>]*>)?\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_-]*)['"]/g;
+      let im: RegExpExecArray | null;
+      while ((im = ipcRe.exec(ln)) !== null) {
+        const target = `ipc:${im[1]!}`;
+        if (!seenSeam.has(target)) {
+          seenSeam.add(target);
+          edges.push({ toFqn: target, kind: 'calls', confidence: 'extracted', line: i + 1 });
+        }
+      }
+      const apiRe = /\b(?:fetch|axios\.(?:get|post|put|patch|delete))\s*\(\s*['"`](\/api\/[^'"`?\s]+)/g;
+      let am: RegExpExecArray | null;
+      while ((am = apiRe.exec(ln)) !== null) {
+        const normApi = am[1]!.replace(/\$\{[^}]*\}/g, '*').replace(/\/+$/, '') || '/api';
+        const target = `api:${normApi}`;
+        if (!seenSeam.has(target)) {
+          seenSeam.add(target);
+          edges.push({ toFqn: target, kind: 'calls', confidence: 'extracted', line: i + 1 });
         }
       }
     }

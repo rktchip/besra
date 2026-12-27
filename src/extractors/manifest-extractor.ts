@@ -25,6 +25,8 @@ export interface RuntimeManifest {
 const MAJOR_MINOR_RE = /(\d+)\.(\d+)/;
 const TOP_DEP_NAMES = new Set([
   'typescript', 'react', 'next', 'vue', 'svelte', 'express', 'fastify', 'hono', 'zod',
+  'electron', 'astro', 'remix', 'nuxt', '@sveltejs/kit', 'solid-js', '@angular/core',
+  '@nestjs/core', '@trpc/server', 'graphql',
   'prisma', 'drizzle-orm', 'pocketbase', 'tailwindcss', 'vite', 'vitest', 'jest',
   'laravel/framework', 'symfony/framework-bundle', 'guzzlehttp/guzzle',
   'fastapi', 'django', 'flask', 'sqlalchemy', 'pydantic', 'httpx', 'requests', 'pytest',
@@ -40,18 +42,75 @@ function normalizeMajorMinor(raw: string): string {
 
 function collectManifestDirs(repoRoot: string): string[] {
   const dirs = [repoRoot];
+  const seen = new Set<string>([path.resolve(repoRoot).toLowerCase()]);
+  const addDir = (d: string): void => {
+    const key = path.resolve(d).toLowerCase();
+    if (seen.has(key) || dirs.length >= 16) return;
+    try {
+      if (!fs.statSync(d).isDirectory()) return;
+    } catch {
+      return;
+    }
+    seen.add(key);
+    dirs.push(d);
+  };
+  const expandMemberPattern = (pat: string): void => {
+    const clean = pat.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+    if (!clean) return;
+    if (clean.endsWith('/*')) {
+      const parent = path.join(repoRoot, clean.slice(0, -2));
+      try {
+        for (const ent of fs.readdirSync(parent, { withFileTypes: true })) {
+          if (ent.isDirectory() && !ent.name.startsWith('.')) addDir(path.join(parent, ent.name));
+        }
+      } catch {
+        // ignore missing workspace dir
+      }
+    } else if (!clean.includes('*')) {
+      addDir(path.join(repoRoot, clean));
+    }
+  };
+  // Include workspace members declared in root Cargo.toml or package.json.
+  try {
+    const rootCargo = path.join(repoRoot, 'Cargo.toml');
+    if (fs.existsSync(rootCargo)) {
+      const raw = fs.readFileSync(rootCargo, 'utf8');
+      const wsBlock = /\[workspace\][\s\S]*?members\s*=\s*\[([\s\S]*?)\]/m.exec(raw);
+      if (wsBlock?.[1]) {
+        for (const m of wsBlock[1].matchAll(/["']([^"']+)["']/g)) {
+          if (m[1]) expandMemberPattern(m[1]);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const rootPkg = path.join(repoRoot, 'package.json');
+    if (fs.existsSync(rootPkg)) {
+      const pkg = JSON.parse(fs.readFileSync(rootPkg, 'utf8')) as {
+        workspaces?: string[] | { packages?: string[] };
+      };
+      const list = Array.isArray(pkg.workspaces) ? pkg.workspaces : pkg.workspaces?.packages ?? [];
+      for (const pat of list) {
+        if (typeof pat === 'string') expandMemberPattern(pat);
+      }
+    }
+  } catch {
+    // ignore
+  }
   try {
     for (const ent of fs.readdirSync(repoRoot, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue;
       if (ent.name.startsWith('.') || ['node_modules', 'vendor', 'dist', 'build', 'pb_data'].includes(ent.name)) {
         continue;
       }
-      dirs.push(path.join(repoRoot, ent.name));
+      addDir(path.join(repoRoot, ent.name));
     }
   } catch {
     // ignore
   }
-  return dirs.slice(0, 12);
+  return dirs.slice(0, 16);
 }
 
 const manifestCache = new Map<string, { fingerprint: string; value: RuntimeManifest }>();
@@ -228,6 +287,53 @@ export function extractRuntimeManifest(repoRoot: string): RuntimeManifest {
       }
     }
 
+    if (fs.existsSync(path.join(dir, 'deno.json')) || fs.existsSync(path.join(dir, 'deno.jsonc'))) {
+      pushFw('deno', '');
+    }
+    if (fs.existsSync(path.join(dir, 'bunfig.toml')) || fs.existsSync(path.join(dir, 'bun.lock')) || fs.existsSync(path.join(dir, 'bun.lockb'))) {
+      pushFw('bun', '');
+    }
+    const gemPath = path.join(dir, 'Gemfile');
+    if (fs.existsSync(gemPath)) {
+      try {
+        const raw = fs.readFileSync(gemPath, 'utf8');
+        pushFw(/\bgem\s+['"]rails['"]/i.test(raw) ? 'rails' : 'ruby', '');
+      } catch {
+        pushFw('ruby', '');
+      }
+    }
+    const mixPath = path.join(dir, 'mix.exs');
+    if (fs.existsSync(mixPath)) {
+      try {
+        const raw = fs.readFileSync(mixPath, 'utf8');
+        pushFw(/:phoenix\b/.test(raw) ? 'phoenix' : 'elixir', '');
+      } catch {
+        pushFw('elixir', '');
+      }
+    }
+    if (fs.existsSync(path.join(dir, 'Package.swift'))) {
+      pushFw('swift', '');
+    }
+    const pubspecPath = path.join(dir, 'pubspec.yaml');
+    if (fs.existsSync(pubspecPath)) {
+      try {
+        const raw = fs.readFileSync(pubspecPath, 'utf8');
+        pushFw(/^\s*flutter:/m.test(raw) ? 'flutter' : 'dart', '');
+      } catch {
+        pushFw('dart', '');
+      }
+    }
+    if (fs.existsSync(path.join(dir, 'Chart.yaml'))) {
+      pushFw('helm', '');
+    }
+    try {
+      if (fs.readdirSync(dir).some((n) => n.endsWith('.csproj'))) {
+        pushFw('dotnet', '');
+      }
+    } catch {
+      // ignore
+    }
+
     // ONLY read explicit allowlisted example files (NEVER .env or .env.local).
     if (envExampleKeys.length === 0) {
       for (const name of ALLOWED_ENV_EXAMPLE_NAMES) {
@@ -266,6 +372,9 @@ export function extractRuntimeManifest(repoRoot: string): RuntimeManifest {
   if (!conventions.some((c) => c.startsWith('test=')) && scripts.test?.includes('node --test')) {
     conventions.push('test=node:test');
   }
+  if (fs.existsSync(path.join(repoRoot, 'pnpm-workspace.yaml'))) conventions.push('monorepo=pnpm');
+  else if (fs.existsSync(path.join(repoRoot, 'turbo.json'))) conventions.push('monorepo=turbo');
+  else if (fs.existsSync(path.join(repoRoot, 'nx.json'))) conventions.push('monorepo=nx');
 
   const deployItems: Array<{ label: string; file: string }> = [];
   let hasContainer = false;

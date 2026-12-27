@@ -1,9 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runBatchSearch, type BatchSearchInput, type SearchQuery } from '../adapters/agy-fast.js';
+import { openRepoStore } from '../adapters/sqlite-store.js';
 import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
 import { resolveAllowNativeBinary } from '../core/config.js';
 import { DEFAULT_IGNORE_DIRS, isGeneratedOrMinifiedFile, isSecretEnvFile, normalizeRepoRoot } from '../core/paths.js';
+import { ensureRepoSynced } from '../core/sync.js';
 import {
   PACKET_QUERY_TYPES,
   runPacketStyleQuery,
@@ -215,6 +217,7 @@ export async function runBatchSearchTool(
   // Partition packet/graph queries (packet, definition_of, callers_of, callees_of, writers_of, readers_of)
   // vs standard rg/glob/git queries while preserving caller query order.
   const packetResults = new Map<number, string>();
+  const packetTasks: Array<{ idx: number; opts: Parameters<typeof runPacketStyleQuery>[0] }> = [];
   const rgIndices: number[] = [];
   const deps = {
     DEFAULT_RG_EXCLUDE_GLOB,
@@ -253,30 +256,45 @@ export async function runBatchSearchTool(
         typeof q.maxBytes === 'number' && Number.isFinite(q.maxBytes) && q.maxBytes >= 512
           ? Math.min(Math.trunc(q.maxBytes), hardBudget)
           : defaultPktBudget;
-      const rendered = await runPacketStyleQuery({
-        queryIndex: i + 1,
-        type: effectiveType as PacketQueryType,
-        pattern: String(q.pattern ?? ''),
-        queryPath: typeof q.path === 'string' ? q.path : undefined,
-        glob: typeof q.glob === 'string' ? q.glob : undefined,
-        cwd,
-        rawCwd: rawInputCwd,
-        includeGenerated,
-        kind: q.kind,
-        contextLines: typeof q.contextLines === 'number' ? q.contextLines : undefined,
-        maxMatches: typeof q.maxMatches === 'number' ? q.maxMatches : typeof q.maxResults === 'number' ? q.maxResults : undefined,
-        budgetBytes: qBudget,
-        allowNativeBinary,
-        deps,
-        env: opts?.env,
+      packetTasks.push({
+        idx: i,
+        opts: {
+          queryIndex: i + 1,
+          type: effectiveType as PacketQueryType,
+          pattern: String(q.pattern ?? ''),
+          queryPath: typeof q.path === 'string' ? q.path : undefined,
+          glob: typeof q.glob === 'string' ? q.glob : undefined,
+          cwd,
+          rawCwd: rawInputCwd,
+          includeGenerated,
+          kind: q.kind,
+          contextLines: typeof q.contextLines === 'number' ? q.contextLines : undefined,
+          maxMatches: typeof q.maxMatches === 'number' ? q.maxMatches : typeof q.maxResults === 'number' ? q.maxResults : undefined,
+          budgetBytes: qBudget,
+          allowNativeBinary,
+          deps,
+          env: opts?.env,
+        },
       });
-      packetResults.set(i, rendered);
     } else {
       rgIndices.push(i);
     }
   }
 
+  const runPacketTasksPromise = (async (): Promise<void> => {
+    if (packetTasks.length === 0) return;
+    const sharedStore = openRepoStore(cwd, { env: opts?.env });
+    await ensureRepoSynced(cwd, { store: sharedStore, env: opts?.env });
+    const renderedList = await Promise.all(
+      packetTasks.map((t) => runPacketStyleQuery({ ...t.opts, store: sharedStore, skipSync: true })),
+    );
+    for (let k = 0; k < packetTasks.length; k++) {
+      packetResults.set(packetTasks[k]!.idx, renderedList[k]!);
+    }
+  })();
+
   if (rgIndices.length === 0) {
+    await runPacketTasksPromise;
     const ordered = rawList.map((_, i) => packetResults.get(i) ?? '').filter(Boolean);
     return {
       text: enforceByteBudget(ordered.join('\n\n'), hardBudget),
@@ -371,10 +389,10 @@ export async function runBatchSearchTool(
     maxChars: Math.max(requestedChars ?? TOOL_HARD_MAX_BYTES, TOOL_HARD_MAX_BYTES * 2),
   };
 
-  const res = await runBatchSearch(
-    fetchInput,
-    allowNativeBinary ? undefined : { forceNodeFallback: true },
-  );
+  const [res] = await Promise.all([
+    runBatchSearch(fetchInput, allowNativeBinary ? undefined : { forceNodeFallback: true }),
+    runPacketTasksPromise,
+  ]);
   let rawText = res.text;
 
   // Fallback 1, 2 & 3: explicit .gitignored single-file searches (non-secret),

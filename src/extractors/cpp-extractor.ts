@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { Node as SyntaxNode } from 'web-tree-sitter';
+import { isExistingFileCached } from '../core/file-probe-cache.js';
 import { inferLayer, toPosixRelPath, type SupportedLang } from '../core/paths.js';
 import {
   computeNormalizedAstHash,
@@ -23,7 +24,7 @@ const compileDbCache = new Map<string, { mtimeMs: number; dirs: string[] }>();
 
 function loadCompileDbIncludes(repoRoot: string): string[] {
   const dbPath = path.join(repoRoot, 'compile_commands.json');
-  if (!fs.existsSync(dbPath)) return [];
+  if (!isExistingFileCached(dbPath)) return [];
   try {
     const stat = fs.statSync(dbPath);
     const cached = compileDbCache.get(dbPath);
@@ -71,7 +72,7 @@ export function resolveLocalInclude(repoRoot: string, absFile: string, includeNa
     candidates.push(path.join(dir, includeName));
   }
   for (const cand of candidates) {
-    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+    if (isExistingFileCached(cand)) {
       try {
         return toPosixRelPath(repoRoot, cand);
       } catch {

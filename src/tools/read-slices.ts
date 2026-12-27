@@ -210,7 +210,7 @@ export async function runReadSlicesTool(
   if (store && Array.isArray(input.outlines)) {
     for (const rawP of input.outlines.slice(0, 20)) {
       const ok = allowPath(rawP);
-      if (ok) sections.push(queryFileSkeleton(store, ok.rel, 1600));
+      if (ok) sections.push(queryFileSkeleton(store, ok.rel, 1600, { repoRoot: cwd }));
     }
   }
 
@@ -276,7 +276,19 @@ export async function runReadSlicesTool(
               : `symbol:${sym} (not found)`,
           );
         } else {
-          missingItems.push(`symbol:${sym} (not found)`);
+          const nearRows = store.db
+            .prepare(
+              `SELECT DISTINCT s.name, f.rel_path FROM symbols s JOIN files f ON f.id = s.file_id
+               WHERE lower(s.name) LIKE lower(?)
+               ORDER BY (f.layer != 'test') DESC, length(s.name) ASC
+               LIMIT 4`,
+            )
+            .all(`%${barePart}%`) as Array<{ name: string; rel_path: string }>;
+          missingItems.push(
+            nearRows.length > 0
+              ? `symbol:${sym} (not found; nearby: ${nearRows.map((n) => `${n.name} (${n.rel_path})`).join(', ')})`
+              : `symbol:${sym} (not found)`,
+          );
         }
         continue;
       }

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import ts from 'typescript';
+import { isExistingFileCached } from '../core/file-probe-cache.js';
 import { inferLayer, toPosixRelPath } from '../core/paths.js';
 import {
   computeNormalizedAstHash,
@@ -57,7 +58,7 @@ function loadNearestTsAliases(repoRoot: string, absFile: string): TsPathAlias[] 
   const root = path.resolve(repoRoot);
   while (true) {
     const candidate = path.join(dir, 'tsconfig.json');
-    if (fs.existsSync(candidate)) {
+    if (isExistingFileCached(candidate)) {
       try {
         const stat = fs.statSync(candidate);
         const cached = tsconfigCache.get(candidate);
@@ -98,7 +99,7 @@ function resolveCandidateFile(basePath: string): string | null {
   const tryExts = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '/index.ts', '/index.tsx', '/index.js'];
   for (const ext of tryExts) {
     const full = `${basePath}${ext}`;
-    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+    if (isExistingFileCached(full)) {
       return full;
     }
   }
@@ -106,7 +107,7 @@ function resolveCandidateFile(basePath: string): string | null {
     const stem = basePath.replace(/\.[mc]?js$/, '');
     for (const ext of ['.ts', '.tsx', '.mts', '.cts']) {
       const full = `${stem}${ext}`;
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      if (isExistingFileCached(full)) {
         return full;
       }
     }
@@ -845,6 +846,34 @@ export function extractTsFile(
     }
   }
 
+  const fileLayer = inferLayer(relPath);
+  if (fileLayer !== 'test') {
+    const seenSeam = new Set<string>();
+    const srcLines = source.split(/\r?\n/);
+    for (let i = 0; i < srcLines.length; i++) {
+      const ln = srcLines[i]!;
+      const ipcRe = /\binvoke\s*(?:<[^>]*>)?\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_-]*)['"]/g;
+      let im: RegExpExecArray | null;
+      while ((im = ipcRe.exec(ln)) !== null) {
+        const target = `ipc:${im[1]!}`;
+        if (!seenSeam.has(target)) {
+          seenSeam.add(target);
+          edges.push({ toFqn: target, kind: 'calls', confidence: 'extracted', line: i + 1 });
+        }
+      }
+      const apiRe = /\b(?:fetch|axios\.(?:get|post|put|patch|delete))\s*\(\s*['"`](\/api\/[^'"`?\s]+)/g;
+      let am: RegExpExecArray | null;
+      while ((am = apiRe.exec(ln)) !== null) {
+        const normApi = am[1]!.replace(/\$\{[^}]*\}/g, '*').replace(/\/+$/, '') || '/api';
+        const target = `api:${normApi}`;
+        if (!seenSeam.has(target)) {
+          seenSeam.add(target);
+          edges.push({ toFqn: target, kind: 'calls', confidence: 'extracted', line: i + 1 });
+        }
+      }
+    }
+  }
+
   return {
     relPath,
     lang,
@@ -852,7 +881,7 @@ export function extractTsFile(
     byteSize: stat.byteSize,
     contentHash: sha1Hex(source),
     loc: countLines(source),
-    layer: inferLayer(relPath),
+    layer: fileLayer,
     parseError,
     symbols,
     edges,

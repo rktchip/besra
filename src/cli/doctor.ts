@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { probeRustKernel } from '../adapters/rust-kernel.js';
 import { closeStore } from '../adapters/sqlite-store.js';
 import { loadBesraConfig, resolveEffectiveFastKernel } from '../core/config.js';
-import { getBesraDataDir, normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
+import { getBesraDataDir, getRepoDbPath, normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
 import { ensureRepoSynced, invalidateSyncCache, type SyncProgressEvent } from '../core/sync.js';
 import { detectActiveProviders } from '../extractors/entities/registry.js';
 import { verifyAllWasmGrammars } from '../extractors/wasm-loader.js';
@@ -139,14 +139,30 @@ export async function runBesraDoctor(opts?: {
 
   // 6. Optional Rust fast kernel probe
   const kernel = probeRustKernel(env);
+  const batchTag = kernel.batchSupported ? ', batch=rayon' : '';
   const kernelState = fastKernelEnabled
     ? kernel.available
-      ? `enabled (v${kernel.kernelVersion} ABI ${kernel.abiVersion}: ${kernel.path})`
+      ? `enabled (v${kernel.kernelVersion} ABI ${kernel.abiVersion}${batchTag}: ${kernel.path})`
       : `enabled (unavailable -> WASM fallback: ${kernel.reason ?? 'missing'})`
     : kernel.available
       ? `off (default; optional prebuilt ready: ${kernel.path})`
       : `off (unavailable; using WASM)`;
   emit(`rust_kernel: ${kernelState}`);
+  try {
+    const existingDbPath = getRepoDbPath(repoRoot, env);
+    if (fs.existsSync(existingDbPath)) {
+      const dbMb = (fs.statSync(existingDbPath).size / 1048576).toFixed(2);
+      const roDb = new DatabaseSync(existingDbPath, { open: true, readOnly: true });
+      try {
+        const edgeCnt = (roDb.prepare('SELECT COUNT(*) AS n FROM edges').get() as { n?: number } | undefined)?.n ?? 0;
+        emit(`index_db: ${dbMb} MB | edges=${edgeCnt}`);
+      } finally {
+        roDb.close();
+      }
+    }
+  } catch {
+    // ignore missing or locked existing index
+  }
 
   // 7. Active EntityProviders & real cold-index / lazy-sync timings on target repo
   const isRepo = looksLikeSingleRepo(repoRoot);

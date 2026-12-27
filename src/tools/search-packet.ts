@@ -568,6 +568,8 @@ export async function runPacketStyleQuery(opts: {
   allowNativeBinary?: boolean;
   deps: PacketHelperDeps;
   env?: NodeJS.ProcessEnv;
+  store?: BesraStore;
+  skipSync?: boolean;
 }): Promise<string> {
   const {
     queryIndex,
@@ -585,10 +587,14 @@ export async function runPacketStyleQuery(opts: {
     allowNativeBinary = true,
     deps,
     env,
+    store: sharedStore,
+    skipSync,
   } = opts;
 
-  const store = openRepoStore(cwd, { env });
-  await ensureRepoSynced(cwd, { store, env });
+  const store = sharedStore ?? openRepoStore(cwd, { env });
+  if (!skipSync) {
+    await ensureRepoSynced(cwd, { store, env });
+  }
   const fileSymCache = new Map<string, { fileId: number; parseError: string | null; syms: SymbolRow[] }>();
   const fileLinesCache = new Map<string, string[]>();
   const getFileLines = (rel: string): string[] => {

@@ -597,6 +597,94 @@ export class BesraStore {
     };
     const isSameLangEdgeKind = (kind: string): boolean =>
       kind === 'calls' || kind === 'extends' || kind === 'implements';
+    const isCrossLangSeamTarget = (target: string): boolean =>
+      target.startsWith('ipc:') || target.startsWith('api:');
+    const normalizeRoutePattern = (raw: string): string => {
+      const noMethod = raw.replace(/^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|PAGE)\s+/i, '').trim();
+      return noMethod.replace(/\[[^\]]+\]/g, '*').replace(/:[A-Za-z_][A-Za-z0-9_]*/g, '*').replace(/\/+$/, '').toLowerCase();
+    };
+    const resolveApiRoute = (
+      apiTarget: string,
+      routes: ReadonlyArray<{ id: number; fileId: number; normPath: string }>,
+    ): { id: number; fileId: number } | null => {
+      const want = apiTarget.slice(4).replace(/\/+$/, '').toLowerCase();
+      if (!want) return null;
+      const wantSegs = want.split('/');
+      for (const r of routes) {
+        if (r.normPath === want) return { id: r.id, fileId: r.fileId };
+        const rSegs = r.normPath.split('/');
+        if (rSegs.length !== wantSegs.length) continue;
+        let match = true;
+        for (let i = 0; i < rSegs.length; i++) {
+          if (rSegs[i] !== wantSegs[i] && rSegs[i] !== '*' && wantSegs[i] !== '*') {
+            match = false;
+            break;
+          }
+        }
+        if (match) return { id: r.id, fileId: r.fileId };
+      }
+      return null;
+    };
+    const routeSymbols = (
+      this.db
+        .prepare("SELECT id, file_id, name, fqn FROM symbols WHERE kind = 'route'")
+        .all() as Array<{ id: number; file_id: number; name: string; fqn: string }>
+    )
+      .filter((r) => !r.fqn.startsWith('ipc:'))
+      .map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), normPath: normalizeRoutePattern(r.name) }))
+      .filter((r) => r.normPath.startsWith('/'));
+
+    const applyBarrelReexports = (): void => {
+      const rxRows = this.db
+        .prepare("SELECT file_id, export_name, target_file_path, orig_name, is_star FROM reexports WHERE target_file_path != ''")
+        .all() as Array<{ file_id: number; export_name: string; target_file_path: string; orig_name: string; is_star: number }>;
+      if (rxRows.length === 0) return;
+
+      const fileMap = new Map<string, number>();
+      for (const r of this.db.prepare('SELECT id, rel_path FROM files').all() as Array<{ id: number; rel_path: string }>) {
+        fileMap.set(r.rel_path, Number(r.id));
+      }
+      const existingImportStmt = this.db.prepare(
+        "SELECT 1 FROM edges WHERE from_file_id = ? AND to_file_id = ? AND kind = 'imports' LIMIT 1",
+      );
+      const insReexportEdgeStmt = this.db.prepare(
+        "INSERT INTO edges (from_file_id, from_symbol_id, to_file_id, to_symbol_id, to_fqn, kind, confidence, line) VALUES (?, NULL, ?, NULL, ?, 'imports', 'reexport', 1)",
+      );
+      const rxByBarrel = new Map<number, Array<{ exportName: string; origName: string; targetFileId: number }>>();
+      const findSymStmt = this.db.prepare('SELECT id FROM symbols WHERE file_id = ? AND name = ? LIMIT 1');
+
+      this.transaction(() => {
+        for (const rx of rxRows) {
+          const barrelId = Number(rx.file_id);
+          const targetId = fileMap.get(rx.target_file_path);
+          if (targetId === undefined || targetId === barrelId) continue;
+          if (!existingImportStmt.get(barrelId, targetId)) {
+            insReexportEdgeStmt.run(barrelId, targetId, rx.target_file_path);
+          }
+          if (!rx.is_star && rx.export_name) {
+            const list = rxByBarrel.get(barrelId) ?? [];
+            list.push({ exportName: rx.export_name, origName: rx.orig_name || rx.export_name, targetFileId: targetId });
+            rxByBarrel.set(barrelId, list);
+          }
+        }
+        if (rxByBarrel.size === 0) return;
+        const barrelIds = [...rxByBarrel.keys()];
+        const ph = barrelIds.map(() => '?').join(',');
+        const callEdges = this.db
+          .prepare(`SELECT id, to_file_id, to_fqn FROM edges WHERE kind = 'calls' AND to_file_id IN (${ph})`)
+          .all(...barrelIds) as Array<{ id: number; to_file_id: number; to_fqn: string }>;
+        for (const ce of callEdges) {
+          const exports = rxByBarrel.get(Number(ce.to_file_id));
+          if (!exports) continue;
+          const bare = ce.to_fqn.split(/::|\./).pop() ?? ce.to_fqn;
+          const matches = exports.filter((x) => x.exportName === bare);
+          if (matches.length !== 1) continue;
+          const tgt = matches[0]!;
+          const symRow = findSymStmt.get(tgt.targetFileId, tgt.origName) as { id: number } | undefined;
+          updStmt.run(tgt.targetFileId, symRow ? Number(symRow.id) : null, Number(ce.id));
+        }
+      });
+    };
 
     if (dirtyFileIds && dirtyFileIds.length > 0) {
       const fileLangById = new Map<number, string>();
@@ -685,8 +773,14 @@ export class BesraStore {
               const anchorId = getNameInFile(directFile, anchor);
               if (anchorId !== null) toSymId = anchorId;
             }
+          } else if (rawTarget.startsWith('api:')) {
+            const apiHit = resolveApiRoute(rawTarget, routeSymbols);
+            if (apiHit) {
+              toFileId = apiHit.fileId;
+              toSymId = apiHit.id;
+            }
           } else {
-            const restrictLang = isSameLangEdgeKind(e.kind);
+            const restrictLang = isSameLangEdgeKind(e.kind) && !isCrossLangSeamTarget(rawTarget);
             const srcFam = restrictLang ? langFamily(fileLangById.get(Number(e.from_file_id)) ?? '') : '';
             const fqnHits = getFqnHits(rawTarget);
             const compatFqn =
@@ -710,6 +804,7 @@ export class BesraStore {
           }
         }
       });
+      applyBarrelReexports();
       return;
     }
 
@@ -779,8 +874,14 @@ export class BesraStore {
             const symHit = symByName.get(anchor)?.find((s) => s.fileId === directFile);
             if (symHit) toSymId = symHit.id;
           }
+        } else if (rawTarget.startsWith('api:')) {
+          const apiHit = resolveApiRoute(rawTarget, routeSymbols);
+          if (apiHit) {
+            toFileId = apiHit.fileId;
+            toSymId = apiHit.id;
+          }
         } else {
-          const restrictLang = isSameLangEdgeKind(e.kind);
+          const restrictLang = isSameLangEdgeKind(e.kind) && !isCrossLangSeamTarget(rawTarget);
           const srcFam = restrictLang ? langFamily(fileLangById.get(Number(e.from_file_id)) ?? '') : '';
           const fqnHits = symByFqn.get(rawTarget) ?? [];
           const compatFqn =
@@ -804,6 +905,7 @@ export class BesraStore {
         }
       }
     });
+    applyBarrelReexports();
   }
 
   close(): void {

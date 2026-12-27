@@ -27,17 +27,47 @@ const SKIP_BASENAMES = new Set([
   'tsconfig.tsbuildinfo',
 ]);
 
-export function readGitHeadShaFast(repoRoot: string): string | null {
+export function resolveGitDir(repoRoot: string): { gitDir: string; commonDir: string } | null {
   try {
     const gitEntry = path.join(repoRoot, '.git');
-    const headPath = path.join(gitEntry, 'HEAD');
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(gitEntry);
+    } catch {
+      return null;
+    }
+    if (st.isDirectory()) return { gitDir: gitEntry, commonDir: gitEntry };
+    if (!st.isFile()) return null;
+    const raw = fs.readFileSync(gitEntry, 'utf8');
+    const m = /^gitdir:\s*(.+)$/mi.exec(raw);
+    if (!m?.[1]) return null;
+    const gitDir = path.resolve(repoRoot, m[1].trim());
+    let commonDir = gitDir;
+    const commonFile = path.join(gitDir, 'commondir');
+    if (fs.existsSync(commonFile)) {
+      const relCommon = fs.readFileSync(commonFile, 'utf8').trim();
+      if (relCommon) commonDir = path.resolve(gitDir, relCommon);
+    }
+    return { gitDir, commonDir };
+  } catch {
+    return null;
+  }
+}
+
+export function readGitHeadShaFast(repoRoot: string): string | null {
+  try {
+    const dirs = resolveGitDir(repoRoot);
+    if (!dirs) return null;
+    const headPath = path.join(dirs.gitDir, 'HEAD');
     if (!fs.existsSync(headPath)) return null;
     const raw = fs.readFileSync(headPath, 'utf8').trim();
     if (!raw.startsWith('ref:')) return raw;
     const ref = raw.slice(4).trim();
-    const refPath = path.join(gitEntry, ref);
-    if (fs.existsSync(refPath)) return fs.readFileSync(refPath, 'utf8').trim();
-    const packedPath = path.join(gitEntry, 'packed-refs');
+    for (const base of [dirs.gitDir, dirs.commonDir]) {
+      const refPath = path.join(base, ref);
+      if (fs.existsSync(refPath)) return fs.readFileSync(refPath, 'utf8').trim();
+    }
+    const packedPath = path.join(dirs.commonDir, 'packed-refs');
     if (fs.existsSync(packedPath)) {
       const packed = fs.readFileSync(packedPath, 'utf8');
       for (const line of packed.split(/\r?\n/)) {

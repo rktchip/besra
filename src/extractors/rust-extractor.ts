@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { Node as SyntaxNode } from 'web-tree-sitter';
+import { isExistingDirCached, isExistingFileCached } from '../core/file-probe-cache.js';
 import { inferLayer, toPosixRelPath, type SupportedLang } from '../core/paths.js';
 import {
   computeNormalizedAstHash,
@@ -27,9 +28,9 @@ function findCrateSrcDir(repoRoot: string, absFile: string): string | null {
   const resolvedRoot = path.resolve(repoRoot);
   let dir = path.dirname(absFile);
   while (true) {
-    if (fs.existsSync(path.join(dir, 'Cargo.toml'))) {
+    if (isExistingFileCached(path.join(dir, 'Cargo.toml'))) {
       const srcDir = path.join(dir, 'src');
-      return fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory() ? srcDir : dir;
+      return isExistingDirCached(srcDir) ? srcDir : dir;
     }
     if (dir === resolvedRoot || path.dirname(dir) === dir) break;
     dir = path.dirname(dir);
@@ -41,7 +42,7 @@ function tryResolveRustModule(repoRoot: string, baseDir: string, segs: readonly 
   if (segs.length === 0) return null;
   const joined = path.join(baseDir, ...segs);
   for (const cand of [`${joined}.rs`, path.join(joined, 'mod.rs')]) {
-    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+    if (isExistingFileCached(cand)) {
       try {
         return toPosixRelPath(repoRoot, cand);
       } catch {
@@ -316,6 +317,29 @@ export async function extractRustFile(
     }
   } finally {
     parsed.dispose();
+  }
+
+  // Emit synthetic `ipc:<cmd>` route symbols for Tauri commands so TS/JS invoke("cmd") links across languages.
+  const srcLines = source.split(/\r?\n/);
+  for (let i = 0; i < srcLines.length; i++) {
+    if (!/#\[\s*tauri::command\b/.test(srcLines[i]!)) continue;
+    for (let j = i + 1; j < Math.min(srcLines.length, i + 5); j++) {
+      const fnM = /(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(srcLines[j]!);
+      if (fnM?.[1]) {
+        const cmdName = fnM[1];
+        symbols.push({
+          fqn: `ipc:${cmdName}`,
+          name: `ipc:${cmdName}`,
+          kind: 'route',
+          signature: `#[tauri::command] fn ${cmdName}`,
+          startLine: j + 1,
+          endLine: j + 1,
+          isExported: true,
+          loc: 1,
+        });
+        break;
+      }
+    }
   }
 
   return {

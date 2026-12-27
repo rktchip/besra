@@ -5,11 +5,14 @@ import { performance } from 'node:perf_hooks';
 import { openRepoStore, type BesraStore } from '../adapters/sqlite-store.js';
 import {
   probeRustKernel,
+  runTsJsBatchPrePassWithRustKernel,
   runTsJsPrePassWithRustKernel,
   tryExtractBatchWithRustKernel,
   tryExtractWithRustKernel,
 } from '../adapters/rust-kernel.js';
+import { resolveGitDir } from './cochange.js';
 import { loadBesraConfig, resolveEffectiveFastKernel } from './config.js';
+import { beginSyncProbeCache, endSyncProbeCache } from './file-probe-cache.js';
 import {
   detectFileLang,
   inferLayer,
@@ -229,14 +232,14 @@ const gitStatusCache = new Map<string, { atMs: number; indexMtime: number; value
 
 function getGitDirtyPaths(repoRoot: string, bypassCache = false): { head: string; dirtyPaths: string[] } | null {
   try {
-    // Only use git fast-path when repoRoot IS a git working tree root.
-    const gitEntry = path.join(repoRoot, '.git');
-    if (!fs.existsSync(gitEntry)) {
+    // Support standard .git dirs as well as git worktrees / submodules (.git file).
+    const gitDirs = resolveGitDir(repoRoot);
+    if (!gitDirs) {
       return null;
     }
     let indexMtime = 0;
     try {
-      const idxPath = path.join(gitEntry, 'index');
+      const idxPath = path.join(gitDirs.gitDir, 'index');
       if (fs.existsSync(idxPath)) indexMtime = Math.trunc(fs.statSync(idxPath).mtimeMs);
     } catch {
       indexMtime = 0;
@@ -602,81 +605,103 @@ async function ensureRepoSyncedImpl(
     records.push(rec);
   };
 
-  if (useFastKernel && !opts?.forceWasm && toReparse.length >= 8) {
-    const CHUNK_SIZE = 64;
-    for (let i = 0; i < toReparse.length; i += CHUNK_SIZE) {
-      const slice = toReparse.slice(i, i + CHUNK_SIZE);
-      const batchInput: Array<{
-        relPath: string;
-        source: string;
-        stat: { mtimeMs: number; byteSize: number };
-        lang: SupportedLang;
-      }> = [];
-      const fallbackItems: Array<{ rel: string; source: string; meta: { mtimeMs: number; byteSize: number }; lang: SupportedLang }> = [];
-      for (const rel of slice) {
-        const lang = detectFileLang(rel);
-        if (!lang) {
-          emitParseProgress(rel);
-          continue;
-        }
-        const abs = path.join(repoRoot, rel);
-        let st: fs.Stats;
-        try {
-          st = fs.statSync(abs);
-          if (!st.isFile()) {
+  beginSyncProbeCache(repoRoot, allWalkedFiles);
+  try {
+    if (useFastKernel && !opts?.forceWasm && toReparse.length >= 8) {
+      const CHUNK_SIZE = 64;
+      for (let i = 0; i < toReparse.length; i += CHUNK_SIZE) {
+        const slice = toReparse.slice(i, i + CHUNK_SIZE);
+        const batchInput: Array<{
+          relPath: string;
+          source: string;
+          stat: { mtimeMs: number; byteSize: number };
+          lang: SupportedLang;
+        }> = [];
+        const tsBatchItems: Array<{ relPath: string; source: string; meta: { mtimeMs: number; byteSize: number }; lang: 'ts' }> = [];
+        const fallbackItems: Array<{ rel: string; source: string; meta: { mtimeMs: number; byteSize: number }; lang: SupportedLang }> = [];
+        for (const rel of slice) {
+          const lang = detectFileLang(rel);
+          if (!lang) {
             emitParseProgress(rel);
             continue;
           }
-        } catch {
-          emitParseProgress(rel);
-          continue;
+          const abs = path.join(repoRoot, rel);
+          let st: fs.Stats;
+          try {
+            st = fs.statSync(abs);
+            if (!st.isFile()) {
+              emitParseProgress(rel);
+              continue;
+            }
+          } catch {
+            emitParseProgress(rel);
+            continue;
+          }
+          const source = fs.readFileSync(abs, 'utf8');
+          const meta = { mtimeMs: Math.trunc(st.mtimeMs), byteSize: st.size };
+          if (lang === 'ts') {
+            tsBatchItems.push({ relPath: rel, source, meta, lang: 'ts' });
+          } else if (BATCH_SKIP_LANGS.has(lang)) {
+            fallbackItems.push({ rel, source, meta, lang });
+          } else {
+            batchInput.push({ relPath: rel, source, stat: meta, lang });
+          }
         }
-        const source = fs.readFileSync(abs, 'utf8');
-        const meta = { mtimeMs: Math.trunc(st.mtimeMs), byteSize: st.size };
-        if (BATCH_SKIP_LANGS.has(lang)) {
-          fallbackItems.push({ rel, source, meta, lang });
-        } else {
-          batchInput.push({ relPath: rel, source, stat: meta, lang });
-        }
-      }
 
-      const batchRecords = tryExtractBatchWithRustKernel(repoRoot, batchInput, {
-        fastKernel: useFastKernel,
-        forceWasm: opts?.forceWasm,
-        env: opts?.env,
-      });
-
-      for (const item of batchInput) {
-        const hit = batchRecords.get(item.relPath);
-        if (hit) {
-          applyCommonFilePostPass(hit, item.lang, item.source);
-          pushIfChanged(item.relPath, hit);
-          emitParseProgress(item.relPath);
-        } else {
-          fallbackItems.push({ rel: item.relPath, source: item.source, meta: item.stat, lang: item.lang });
-        }
-      }
-
-      for (const fb of fallbackItems) {
-        const rec = await extractOneFileFromSource(repoRoot, fb.rel, fb.source, fb.meta, {
+        const batchRecords = tryExtractBatchWithRustKernel(repoRoot, batchInput, {
           fastKernel: useFastKernel,
           forceWasm: opts?.forceWasm,
           env: opts?.env,
         });
-        pushIfChanged(fb.rel, rec);
-        emitParseProgress(fb.rel);
+
+        for (const item of batchInput) {
+          const hit = batchRecords.get(item.relPath);
+          if (hit) {
+            applyCommonFilePostPass(hit, item.lang, item.source);
+            pushIfChanged(item.relPath, hit);
+            emitParseProgress(item.relPath);
+          } else {
+            fallbackItems.push({ rel: item.relPath, source: item.source, meta: item.stat, lang: item.lang });
+          }
+        }
+
+        if (tsBatchItems.length > 0) {
+          const tsPrePasses = runTsJsBatchPrePassWithRustKernel(tsBatchItems, {
+            fastKernel: useFastKernel,
+            forceWasm: opts?.forceWasm,
+            env: opts?.env,
+          });
+          for (const item of tsBatchItems) {
+            const rec = extractTsFile(repoRoot, item.relPath, item.source, item.meta, 'ts', tsPrePasses.get(item.relPath));
+            applyCommonFilePostPass(rec, 'ts', item.source);
+            pushIfChanged(item.relPath, rec);
+            emitParseProgress(item.relPath);
+          }
+        }
+
+        for (const fb of fallbackItems) {
+          const rec = await extractOneFileFromSource(repoRoot, fb.rel, fb.source, fb.meta, {
+            fastKernel: useFastKernel,
+            forceWasm: opts?.forceWasm,
+            env: opts?.env,
+          });
+          pushIfChanged(fb.rel, rec);
+          emitParseProgress(fb.rel);
+        }
+      }
+    } else {
+      for (const rel of toReparse) {
+        const rec = await extractOneFile(repoRoot, rel, {
+          fastKernel: useFastKernel,
+          forceWasm: opts?.forceWasm,
+          env: opts?.env,
+        });
+        pushIfChanged(rel, rec);
+        emitParseProgress(rel);
       }
     }
-  } else {
-    for (const rel of toReparse) {
-      const rec = await extractOneFile(repoRoot, rel, {
-        fastKernel: useFastKernel,
-        forceWasm: opts?.forceWasm,
-        env: opts?.env,
-      });
-      pushIfChanged(rel, rec);
-      emitParseProgress(rel);
-    }
+  } finally {
+    endSyncProbeCache();
   }
 
   // Run repo-level EntityProviders (e.g., PocketBase 3-tier schema + hooks) ONLY when detected (cached in SQLite meta).
