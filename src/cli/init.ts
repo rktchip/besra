@@ -99,14 +99,14 @@ interface ClientSpec {
 
 export const CLIENT_SPECS: Readonly<Record<ConcreteBesraClient, ClientSpec>> = {
   antigravity: { rulePath: 'AGENTS.md', mcpScope: 'home', mcpPath: '.gemini/config/plugins/besra/mcp_config.json', mcpFormat: 'json', detectHome: ['.gemini'] },
-  claude: { rulePath: 'CLAUDE.md', mcpScope: 'repo', mcpPath: '.mcp.json', mcpFormat: 'json', detectHome: ['.claude'], detectRepo: ['CLAUDE.md', '.claude'] },
-  cursor: { rulePath: '.cursor/rules/besra.mdc', rulePrefix: '---\ndescription: Besra architecture and editing rules\nalwaysApply: true\n---\n\n', mcpScope: 'repo', mcpPath: '.cursor/mcp.json', mcpFormat: 'json', detectHome: ['.cursor'], detectRepo: ['.cursor'] },
+  claude: { rulePath: 'CLAUDE.md', mcpScope: 'home', mcpPath: '.claude/skills/besra/.mcp.json', mcpFormat: 'json', detectHome: ['.claude'], detectRepo: ['CLAUDE.md', '.claude'] },
+  cursor: { rulePath: '.cursor/rules/besra.mdc', rulePrefix: '---\ndescription: Besra architecture and editing rules\nalwaysApply: true\n---\n\n', mcpScope: 'home', mcpPath: '.cursor/plugins/local/besra/mcp.json', mcpFormat: 'json', detectHome: ['.cursor'], detectRepo: ['.cursor'] },
   codex: { rulePath: 'AGENTS.md', mcpScope: 'home', mcpPath: '.codex/config.toml', mcpFormat: 'toml', detectHome: ['.codex'], detectRepo: ['.codex'] },
   windsurf: { rulePath: '.windsurf/rules/besra.md', mcpScope: 'repo', mcpPath: '.windsurf/mcp.json', mcpFormat: 'json', detectRepo: ['.windsurf'] },
   cline: { rulePath: '.clinerules', mcpScope: 'repo', mcpPath: '.cline/mcp.json', mcpFormat: 'json', detectRepo: ['.clinerules', '.cline'] },
   roo: { rulePath: '.roo/rules/besra.md', mcpScope: 'repo', mcpPath: '.roo/mcp.json', mcpFormat: 'json', detectRepo: ['.roo'] },
   copilot: { rulePath: '.github/copilot-instructions.md', mcpScope: 'repo', mcpPath: '.vscode/mcp.json', mcpFormat: 'vscode', detectRepo: ['.github/copilot-instructions.md'] },
-  'gemini-cli': { rulePath: 'GEMINI.md', mcpScope: 'repo', mcpPath: '.gemini/settings.json', mcpFormat: 'json', detectRepo: ['GEMINI.md'] },
+  'gemini-cli': { rulePath: 'GEMINI.md', mcpScope: 'home', mcpPath: '.gemini/extensions/besra/gemini-extension.json', mcpFormat: 'json', detectRepo: ['GEMINI.md'] },
   opencode: { rulePath: 'AGENTS.md', mcpScope: 'repo', mcpPath: 'opencode.json', mcpFormat: 'opencode', detectRepo: ['opencode.json'] },
   aider: { rulePath: 'CONVENTIONS.md', defaultMode: 'cli', detectRepo: ['.aider.conf.yml'] },
   zed: { rulePath: '.rules', mcpScope: 'repo', mcpPath: '.zed/settings.json', mcpFormat: 'json', detectRepo: ['.zed'] },
@@ -251,6 +251,39 @@ function writeFileIfChanged(
   return { client, path: filePath, action: existed ? 'updated' : 'created' };
 }
 
+function removeLegacyJsonServer(
+  filePath: string,
+  key: string,
+  client: ConcreteBesraClient,
+  actions: InitFileAction[],
+): void {
+  if (!fs.existsSync(filePath)) return;
+  try {
+    const obj = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    const bag = obj?.[key];
+    if (bag && typeof bag === 'object' && !Array.isArray(bag) && 'besra' in (bag as Record<string, unknown>)) {
+      delete (bag as Record<string, unknown>).besra;
+      fs.writeFileSync(filePath, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+      actions.push({ client, path: filePath, action: 'updated' });
+    }
+  } catch {
+    // ignore malformed legacy config
+  }
+}
+
+function basePluginManifest(displayName?: string): Record<string, unknown> {
+  return {
+    name: 'besra',
+    ...(displayName ? { displayName } : {}),
+    version: BESRA_VERSION,
+    description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+    author: { name: 'rktchip', url: 'https://github.com/rktchip' },
+    homepage: 'https://github.com/rktchip/besra',
+    repository: 'https://github.com/rktchip/besra',
+    license: 'MIT',
+  };
+}
+
 function writeAntigravityPlugin(
   homeDir: string,
   entryScript: string,
@@ -263,17 +296,7 @@ function writeAntigravityPlugin(
   const isReadOnly = entry.args.includes('--readonly');
   const entryPosix = entryScript.replaceAll('\\', '/');
 
-  const manifest = {
-    name: 'besra',
-    displayName: 'Besra',
-    version: BESRA_VERSION,
-    description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
-    author: { name: 'rktchip', url: 'https://github.com/rktchip' },
-    homepage: 'https://github.com/rktchip/besra',
-    repository: 'https://github.com/rktchip/besra',
-    license: 'MIT',
-  };
-  actions.push(writeFileIfChanged(path.join(pluginDir, 'plugin.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'antigravity'));
+  actions.push(writeFileIfChanged(path.join(pluginDir, 'plugin.json'), `${JSON.stringify(basePluginManifest('Besra'), null, 2)}\n`, 'antigravity'));
 
   const mcpCfg = {
     mcpServers: {
@@ -306,20 +329,7 @@ function writeAntigravityPlugin(
   actions.push(writeFileIfChanged(path.join(pluginDir, 'rules', 'AGENTS.md'), `${rulesBody.trim()}\n`, 'antigravity'));
 
   // Clean up legacy loose global mcp_config.json / hooks.json entries (migrated into the plugin).
-  const legacyMcpPath = path.join(cfgRoot, 'mcp_config.json');
-  if (fs.existsSync(legacyMcpPath)) {
-    try {
-      const legacyObj = JSON.parse(fs.readFileSync(legacyMcpPath, 'utf8')) as Record<string, unknown>;
-      const servers = legacyObj?.mcpServers;
-      if (servers && typeof servers === 'object' && !Array.isArray(servers) && 'besra' in (servers as Record<string, unknown>)) {
-        delete (servers as Record<string, unknown>).besra;
-        fs.writeFileSync(legacyMcpPath, `${JSON.stringify(legacyObj, null, 2)}\n`, 'utf8');
-        actions.push({ client: 'antigravity', path: legacyMcpPath, action: 'updated' });
-      }
-    } catch {
-      // ignore malformed legacy config
-    }
-  }
+  removeLegacyJsonServer(path.join(cfgRoot, 'mcp_config.json'), 'mcpServers', 'antigravity', actions);
   const legacyHooksPath = path.join(cfgRoot, 'hooks.json');
   if (fs.existsSync(legacyHooksPath)) {
     try {
@@ -335,6 +345,96 @@ function writeAntigravityPlugin(
   }
 
   return actions;
+}
+
+function writeSimpleBundle(
+  client: ConcreteBesraClient,
+  pluginDir: string,
+  filesToWrite: Array<[relPath: string, content: string]>,
+  legacyMcpPath: string,
+): InitFileAction[] {
+  const actions: InitFileAction[] = [];
+  for (const [rel, content] of filesToWrite) {
+    actions.push(writeFileIfChanged(path.join(pluginDir, rel), content, client));
+  }
+  removeLegacyJsonServer(legacyMcpPath, 'mcpServers', client, actions);
+  return actions;
+}
+
+function writeGeminiExtension(
+  homeDir: string,
+  entry: { command: string; args: string[] },
+  rulesBody: string,
+): InitFileAction[] {
+  const manifest = {
+    name: 'besra',
+    version: BESRA_VERSION,
+    description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+    contextFileName: 'GEMINI.md',
+    mcpServers: { besra: entry },
+  };
+  return writeSimpleBundle(
+    'gemini-cli',
+    path.join(homeDir, '.gemini', 'extensions', 'besra'),
+    [
+      ['gemini-extension.json', `${JSON.stringify(manifest, null, 2)}\n`],
+      ['GEMINI.md', `${rulesBody.trim()}\n`],
+    ],
+    path.join(homeDir, '.gemini', 'settings.json'),
+  );
+}
+
+function writeClaudePlugin(
+  homeDir: string,
+  entryScript: string,
+  entry: { command: string; args: string[] },
+  rulesBody: string,
+): InitFileAction[] {
+  const entryPosix = entryScript.replaceAll('\\', '/');
+  const hooksCfg = {
+    hooks: {
+      SessionStart: [
+        {
+          hooks: [
+            {
+              type: 'command',
+              command: `node --no-warnings=ExperimentalWarning "${entryPosix}" session-start --format claude`,
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const skillMd = `---\nname: besra\ndescription: Local-first MCP architecture map, batched search, atomic multi-hunk edits, and anti-drift verification rules.\n---\n\n${rulesBody.trim()}\n`;
+  return writeSimpleBundle(
+    'claude',
+    path.join(homeDir, '.claude', 'skills', 'besra'),
+    [
+      ['.claude-plugin/plugin.json', `${JSON.stringify(basePluginManifest(), null, 2)}\n`],
+      ['.mcp.json', `${JSON.stringify({ mcpServers: { besra: entry } }, null, 2)}\n`],
+      ['hooks/hooks.json', `${JSON.stringify(hooksCfg, null, 2)}\n`],
+      ['skills/besra/SKILL.md', skillMd],
+    ],
+    path.join(homeDir, '.claude.json'),
+  );
+}
+
+function writeCursorPlugin(
+  homeDir: string,
+  entry: { command: string; args: string[] },
+  rulesBody: string,
+): InitFileAction[] {
+  const ruleMd = `---\ndescription: Besra architecture and editing rules\nalwaysApply: true\n---\n\n${rulesBody.trim()}\n`;
+  return writeSimpleBundle(
+    'cursor',
+    path.join(homeDir, '.cursor', 'plugins', 'local', 'besra'),
+    [
+      ['.cursor-plugin/plugin.json', `${JSON.stringify(basePluginManifest('Besra'), null, 2)}\n`],
+      ['mcp.json', `${JSON.stringify({ mcpServers: { besra: entry } }, null, 2)}\n`],
+      ['rules/besra.mdc', ruleMd],
+    ],
+    path.join(homeDir, '.cursor', 'mcp.json'),
+  );
 }
 
 function tomlEscapeString(val: string): string {
@@ -485,14 +585,15 @@ export function syncGlobalAgentConfigs(
   for (const client of new Set(chosen)) {
     const spec = CLIENT_SPECS[client];
     if (spec.mcpScope !== 'home' || !spec.mcpPath) continue;
-    const pluginMcpPath = path.join(homeDir, '.gemini', 'config', 'plugins', 'besra', 'mcp_config.json');
-    const legacyAgyMcpPath = path.join(homeDir, '.gemini', 'config', 'mcp_config.json');
-    const targetCfg =
-      client === 'hermes'
-        ? resolveHermesConfigPath(homeDir, env)
-        : client === 'antigravity'
-          ? (fs.existsSync(pluginMcpPath) ? pluginMcpPath : legacyAgyMcpPath)
-          : path.join(homeDir, spec.mcpPath);
+    const legacyPaths: Partial<Record<ConcreteBesraClient, string>> = {
+      antigravity: path.join(homeDir, '.gemini', 'config', 'mcp_config.json'),
+      'gemini-cli': path.join(homeDir, '.gemini', 'settings.json'),
+      claude: path.join(homeDir, '.claude.json'),
+      cursor: path.join(homeDir, '.cursor', 'mcp.json'),
+    };
+    const primaryCfg = client === 'hermes' ? resolveHermesConfigPath(homeDir, env) : path.join(homeDir, spec.mcpPath);
+    const legacyCfg = legacyPaths[client];
+    const targetCfg = fs.existsSync(primaryCfg) || !legacyCfg ? primaryCfg : legacyCfg;
     // Preserve existing user server flags (--readonly, --fast-kernel, --local-llm, --no-native-binary).
     let readOnly = false;
     let fastKernel = false;
@@ -510,8 +611,15 @@ export function syncGlobalAgentConfigs(
       }
     }
     const mcpEntry = buildBesraMcpEntry(entryScript, { readOnly, fastKernel, localLlm, allowNativeBinary });
+    const bundleRules = localLlm ? LOCAL_LLM_TEMPLATE : loadAgentsTemplate();
     if (client === 'antigravity') {
-      actions.push(...writeAntigravityPlugin(homeDir, entryScript, mcpEntry, localLlm ? LOCAL_LLM_TEMPLATE : loadAgentsTemplate()));
+      actions.push(...writeAntigravityPlugin(homeDir, entryScript, mcpEntry, bundleRules));
+    } else if (client === 'gemini-cli') {
+      actions.push(...writeGeminiExtension(homeDir, mcpEntry, bundleRules));
+    } else if (client === 'claude') {
+      actions.push(...writeClaudePlugin(homeDir, entryScript, mcpEntry, bundleRules));
+    } else if (client === 'cursor') {
+      actions.push(...writeCursorPlugin(homeDir, mcpEntry, bundleRules));
     } else if (spec.mcpFormat === 'toml') {
       actions.push(writeCodexToml(targetCfg, mcpEntry));
     } else if (spec.mcpFormat === 'yaml') {
@@ -617,9 +725,23 @@ export async function runBesraInit(
     const spec = CLIENT_SPECS[client];
     const clientMode = opts?.mode ?? spec.defaultMode ?? 'mcp';
     const clientTpl = clientMode === 'cli' ? CLI_MODE_TEMPLATE : client === 'local' || isLocalLlm ? LOCAL_LLM_TEMPLATE : template;
-    if (client === 'antigravity' && clientMode === 'mcp') {
-      files.push(...writeAntigravityPlugin(homeDir, entryScript, mcpEntry, clientTpl));
-      continue;
+    if (clientMode === 'mcp') {
+      if (client === 'antigravity') {
+        files.push(...writeAntigravityPlugin(homeDir, entryScript, mcpEntry, clientTpl));
+        continue;
+      }
+      if (client === 'gemini-cli') {
+        files.push(...writeGeminiExtension(homeDir, mcpEntry, clientTpl));
+        continue;
+      }
+      if (client === 'claude') {
+        files.push(...writeClaudePlugin(homeDir, entryScript, mcpEntry, clientTpl));
+        continue;
+      }
+      if (client === 'cursor') {
+        files.push(...writeCursorPlugin(homeDir, mcpEntry, clientTpl));
+        continue;
+      }
     }
     files.push(writeFencedMarkdown(path.join(repoRoot, spec.rulePath), clientTpl, client, spec.rulePrefix ?? ''));
     if (clientMode === 'mcp' && spec.mcpPath) {

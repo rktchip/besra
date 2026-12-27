@@ -279,13 +279,31 @@ function uninstallAllGlobalClients(
 ): string[] {
   const cleaned = new Set<string>();
 
-  // 1. Antigravity plugin bundle + legacy loose mcp_config.json / hooks.json
+  // 1. Native plugin/extension bundles (Antigravity, Gemini CLI, Claude Code, Cursor)
   const agyCfgRoot = path.join(homeDir, '.gemini', 'config');
   const agyPluginDir = path.join(agyCfgRoot, 'plugins', 'besra');
   if (fs.existsSync(agyPluginDir)) {
     fs.rmSync(agyPluginDir, { recursive: true, force: true });
     actions.push({ scope: 'global', label: 'antigravity', path: agyPluginDir, action: 'removed' });
     cleaned.add('antigravity');
+  }
+  const geminiExtDir = path.join(homeDir, '.gemini', 'extensions', 'besra');
+  if (fs.existsSync(geminiExtDir)) {
+    fs.rmSync(geminiExtDir, { recursive: true, force: true });
+    actions.push({ scope: 'global', label: 'gemini-cli', path: geminiExtDir, action: 'removed' });
+    cleaned.add('gemini-cli');
+  }
+  const claudePluginDir = path.join(homeDir, '.claude', 'skills', 'besra');
+  if (fs.existsSync(claudePluginDir)) {
+    fs.rmSync(claudePluginDir, { recursive: true, force: true });
+    actions.push({ scope: 'global', label: 'claude', path: claudePluginDir, action: 'removed' });
+    cleaned.add('claude');
+  }
+  const cursorPluginDir = path.join(homeDir, '.cursor', 'plugins', 'local', 'besra');
+  if (fs.existsSync(cursorPluginDir)) {
+    fs.rmSync(cursorPluginDir, { recursive: true, force: true });
+    actions.push({ scope: 'global', label: 'cursor', path: cursorPluginDir, action: 'removed' });
+    cleaned.add('cursor');
   }
   if (removeBesraFromJsonMcp(path.join(agyCfgRoot, 'mcp_config.json'), 'mcpServers', 'global', 'antigravity-legacy', actions, false)) {
     cleaned.add('antigravity');

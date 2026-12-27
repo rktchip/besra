@@ -42,6 +42,16 @@ export function isBesraMcpDisabledForClient(
     if (Array.isArray(disabledList) && disabledList.includes('besra')) {
       return true;
     }
+    for (const sPath of [
+      path.join(workspaceRoot, '.claude', 'settings.json'),
+      path.join(homeDir, '.claude', 'settings.json'),
+    ]) {
+      const sObj = readJsonSafe(sPath);
+      const ep = sObj?.enabledPlugins;
+      if (ep && typeof ep === 'object' && !Array.isArray(ep) && (ep as Record<string, unknown>)['besra@skills-dir'] === false) {
+        return true;
+      }
+    }
     const repoMcp = getBesraServerRecord(readJsonSafe(path.join(workspaceRoot, '.mcp.json')));
     if (repoMcp) {
       return repoMcp.disabled === true;

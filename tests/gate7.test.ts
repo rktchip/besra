@@ -105,6 +105,9 @@ describe('Gate 7A — Path Priority Fix, Resident Overhead & CLI-Only Mode', () 
     assert.equal(res.profile, 'strict');
     assert.equal(fs.existsSync(path.join(home, '.gemini', 'config', 'mcp_config.json')), false);
     assert.equal(fs.existsSync(path.join(home, '.gemini', 'config', 'plugins', 'besra', 'mcp_config.json')), false);
+    assert.equal(fs.existsSync(path.join(home, '.gemini', 'extensions', 'besra', 'gemini-extension.json')), false);
+    assert.equal(fs.existsSync(path.join(home, '.claude', 'skills', 'besra', '.mcp.json')), false);
+    assert.equal(fs.existsSync(path.join(home, '.cursor', 'plugins', 'local', 'besra', 'mcp.json')), false);
     assert.equal(fs.existsSync(path.join(repo, '.mcp.json')), false);
     assert.equal(fs.existsSync(path.join(repo, '.cursor', 'mcp.json')), false);
     assert.equal(fs.existsSync(path.join(home, '.codex', 'config.toml')), false);

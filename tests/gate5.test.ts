@@ -367,19 +367,24 @@ describe('Gate 5C — Cross-OS Paths, Rust Kernel Fallback, Multi-Host Init & In
       assert.ok(agentsMd.includes('<!-- besra:start -->') && agentsMd.includes('<!-- besra:end -->'));
 
       const claudeMd = fs.readFileSync(path.join(repo, 'CLAUDE.md'), 'utf8');
-      assert.ok(claudeMd.includes('# Existing Claude Rules'));
-      assert.ok(claudeMd.includes('<!-- besra:start -->'));
+      assert.equal(claudeMd, '# Existing Claude Rules\nStay intact.\n');
 
       const agyCfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'plugins', 'besra', 'mcp_config.json'), 'utf8'));
       assert.equal(agyCfg.mcpServers.besra.command, 'node');
       assert.ok(agyCfg.mcpServers.besra.args.includes('--no-warnings=ExperimentalWarning'));
 
-      const claudeMcp = JSON.parse(fs.readFileSync(path.join(repo, '.mcp.json'), 'utf8'));
+      const claudePluginDir = path.join(home, '.claude', 'skills', 'besra');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(claudePluginDir, '.claude-plugin', 'plugin.json'), 'utf8')).name, 'besra');
+      const claudeMcp = JSON.parse(fs.readFileSync(path.join(claudePluginDir, '.mcp.json'), 'utf8'));
       assert.equal(claudeMcp.mcpServers.besra.command, 'node');
+      assert.ok(fs.existsSync(path.join(claudePluginDir, 'hooks', 'hooks.json')));
+      assert.ok(fs.existsSync(path.join(claudePluginDir, 'skills', 'besra', 'SKILL.md')));
 
-      const cursorMcp = JSON.parse(fs.readFileSync(path.join(repo, '.cursor', 'mcp.json'), 'utf8'));
+      const cursorPluginDir = path.join(home, '.cursor', 'plugins', 'local', 'besra');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(cursorPluginDir, '.cursor-plugin', 'plugin.json'), 'utf8')).name, 'besra');
+      const cursorMcp = JSON.parse(fs.readFileSync(path.join(cursorPluginDir, 'mcp.json'), 'utf8'));
       assert.equal(cursorMcp.mcpServers.besra.command, 'node');
-      assert.ok(fs.readFileSync(path.join(repo, '.cursor', 'rules', 'besra.mdc'), 'utf8').includes('alwaysApply: true'));
+      assert.ok(fs.readFileSync(path.join(cursorPluginDir, 'rules', 'besra.mdc'), 'utf8').includes('alwaysApply: true'));
 
       const codexToml = fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8');
       assert.ok(codexToml.includes('[mcp_servers.besra]'));

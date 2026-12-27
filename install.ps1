@@ -369,8 +369,16 @@ function Test-AgentDetected($Def) {
 
 function Test-AgentInstalled($Def) {
   if ($Def.Id -eq "antigravity" -and $Def.Config) {
-    $cfgRoot = Split-Path -Parent $Def.Config
-    if (Test-Path (Join-Path $cfgRoot "plugins\besra\plugin.json")) { return $true }
+    if (Test-Path (Join-Path (Split-Path -Parent $Def.Config) "plugins\besra\plugin.json")) { return $true }
+  }
+  if ($Def.Id -eq "gemini-cli") {
+    if (Test-Path "$userHome\.gemini\extensions\besra\gemini-extension.json") { return $true }
+  }
+  if ($Def.Id -eq "claude") {
+    if (Test-Path "$userHome\.claude\skills\besra\.claude-plugin\plugin.json") { return $true }
+  }
+  if ($Def.Id -eq "cursor") {
+    if (Test-Path "$userHome\.cursor\plugins\local\besra\.cursor-plugin\plugin.json") { return $true }
   }
   if (-not $Def.Config -or -not (Test-Path $Def.Config)) { return $false }
   try {
@@ -405,20 +413,22 @@ function Write-TextIfChanged([string]$FilePath, [string]$Content) {
   return $true
 }
 
+function Remove-LegacyJsonServer([string]$CfgPath, [string]$KeyName) {
+  if (-not $CfgPath -or -not (Test-Path $CfgPath)) { return $false }
+  try {
+    $lObj = ([System.IO.File]::ReadAllText($CfgPath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+    if ($null -ne $lObj -and $null -ne $lObj.PSObject.Properties[$KeyName] -and $null -ne $lObj.$KeyName -and $null -ne $lObj.$KeyName.PSObject.Properties["besra"]) {
+      $lObj.$KeyName.PSObject.Properties.Remove("besra")
+      $nextL = (($lObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n"
+      [System.IO.File]::WriteAllText($CfgPath, $nextL, $utf8NoBom)
+      return $true
+    }
+  } catch { }
+  return $false
+}
+
 function Remove-LegacyAntigravityEntries([string]$CfgRoot) {
-  $cleaned = $false
-  $legacyMcp = Join-Path $CfgRoot "mcp_config.json"
-  if (Test-Path $legacyMcp) {
-    try {
-      $lObj = ([System.IO.File]::ReadAllText($legacyMcp, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
-      if ($null -ne $lObj -and $null -ne $lObj.PSObject.Properties["mcpServers"] -and $null -ne $lObj.mcpServers -and $null -ne $lObj.mcpServers.PSObject.Properties["besra"]) {
-        $lObj.mcpServers.PSObject.Properties.Remove("besra")
-        $nextL = (($lObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n"
-        [System.IO.File]::WriteAllText($legacyMcp, $nextL, $utf8NoBom)
-        $cleaned = $true
-      }
-    } catch { }
-  }
+  $cleaned = Remove-LegacyJsonServer (Join-Path $CfgRoot "mcp_config.json") "mcpServers"
   $legacyHooks = Join-Path $CfgRoot "hooks.json"
   if (Test-Path $legacyHooks) {
     try {
@@ -434,6 +444,36 @@ function Remove-LegacyAntigravityEntries([string]$CfgRoot) {
   return $cleaned
 }
 
+function Read-BesraPackageVersion {
+  $plugVer = "0.2.5"
+  $pkgPath = Join-Path $InstallDir "package.json"
+  if (Test-Path $pkgPath) {
+    try {
+      $pv = (Get-Content $pkgPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+      if ($pv) { $plugVer = [string]$pv }
+    } catch { }
+  }
+  return $plugVer
+}
+
+function Read-BesraRulesText([string[]]$ServerArgs) {
+  if ($ServerArgs -contains "--local-llm") {
+    return "# Besra Local LLM Rules`n1. Call ``arch_map({ mode: `"compact`" })`` to orient, ``mode: `"file`"`` for a file skeleton, or ``mode: `"auto`"`` for a symbol/entity.`n2. Call ``read_slices({ symbols: [`"name`"] })`` instead of reading whole files.`n3. Edit with ``apply_edits`` using exact ``target`` and ``replacement`` hunks; verify with ``run_checks``.`n4. Never read ``.env`` or ``.env.local``.`n"
+  }
+  $tplCandidates = @(
+    (Join-Path $InstallDir "src\templates\AGENTS.md"),
+    (Join-Path $InstallDir "AGENTS.template.md")
+  )
+  foreach ($tp in $tplCandidates) {
+    if (Test-Path $tp) {
+      try {
+        return ([System.IO.File]::ReadAllText($tp, [System.Text.Encoding]::UTF8)).Trim() + "`n"
+      } catch { }
+    }
+  }
+  return "# Besra Rules`n`n1. Call ``mcp_besra_*`` when eager (pass ``cwd``).`n2. Start with ``arch_map()`` or ``arch_map({ target })`` before reading files.`n3. Verify edits with ``run_checks({ affectedTests:true })``.`n4. Never read ``.env``/``.env.local`` or weaken ``.besra.json``.`n"
+}
+
 function Install-AgentMcp($Def, [string[]]$ServerArgs) {
   if (-not $Def.Config) { return "skipped" }
 
@@ -441,18 +481,10 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
     $cfgRoot = Split-Path -Parent $Def.Config
     $pluginDir = Join-Path $cfgRoot "plugins\besra"
     $changed = $false
-    $plugVer = "0.2.4"
-    $pkgPath = Join-Path $InstallDir "package.json"
-    if (Test-Path $pkgPath) {
-      try {
-        $pv = (Get-Content $pkgPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
-        if ($pv) { $plugVer = [string]$pv }
-      } catch { }
-    }
     $manifest = [ordered]@{
       name        = "besra"
       displayName = "Besra"
-      version     = $plugVer
+      version     = (Read-BesraPackageVersion)
       description = "Local-first MCP architecture, batched search, atomic editing, and anti-drift engine."
       author      = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
       homepage    = "https://github.com/rktchip/besra"
@@ -488,30 +520,84 @@ function Install-AgentMcp($Def, [string[]]$ServerArgs) {
       }
     }
     if (Write-TextIfChanged (Join-Path $pluginDir "hooks.json") ((($hObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    if (Write-TextIfChanged (Join-Path $pluginDir "rules\AGENTS.md") (Read-BesraRulesText $ServerArgs)) { $changed = $true }
+    if (Remove-LegacyAntigravityEntries $cfgRoot) { $changed = $true }
+    if (-not $changed) { return "up to date" }
+    return "installed"
+  }
 
-    $rulesText = ""
-    if ($ServerArgs -contains "--local-llm") {
-      $rulesText = "# Besra Local LLM Rules`n1. Call ``arch_map({ mode: `"compact`" })`` to orient, ``mode: `"file`"`` for a file skeleton, or ``mode: `"auto`"`` for a symbol/entity.`n2. Call ``read_slices({ symbols: [`"name`"] })`` instead of reading whole files.`n3. Edit with ``apply_edits`` using exact ``target`` and ``replacement`` hunks; verify with ``run_checks``.`n4. Never read ``.env`` or ``.env.local``.`n"
-    } else {
-      $tplCandidates = @(
-        (Join-Path $InstallDir "src\templates\AGENTS.md"),
-        (Join-Path $InstallDir "AGENTS.template.md")
-      )
-      foreach ($tp in $tplCandidates) {
-        if (Test-Path $tp) {
-          try {
-            $rulesText = ([System.IO.File]::ReadAllText($tp, [System.Text.Encoding]::UTF8)).Trim() + "`n"
-            break
-          } catch { }
-        }
-      }
-      if (-not $rulesText) {
-        $rulesText = "# Besra Rules`n`n1. Call ``mcp_besra_*`` when eager (pass ``cwd``).`n2. Start with ``arch_map()`` or ``arch_map({ target })`` before reading files.`n3. Verify edits with ``run_checks({ affectedTests:true })``.`n4. Never read ``.env``/``.env.local`` or weaken ``.besra.json``.`n"
+  if ($Def.Id -eq "gemini-cli") {
+    $extDir = "$userHome\.gemini\extensions\besra"
+    $changed = $false
+    $manifest = [ordered]@{
+      name            = "besra"
+      version         = (Read-BesraPackageVersion)
+      description     = "Local-first MCP architecture, batched search, atomic editing, and anti-drift engine."
+      contextFileName = "GEMINI.md"
+      mcpServers      = [ordered]@{
+        besra = [ordered]@{ command = "node"; args = $ServerArgs }
       }
     }
-    if (Write-TextIfChanged (Join-Path $pluginDir "rules\AGENTS.md") $rulesText) { $changed = $true }
+    if (Write-TextIfChanged (Join-Path $extDir "gemini-extension.json") ((($manifest | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    if (Write-TextIfChanged (Join-Path $extDir "GEMINI.md") (Read-BesraRulesText $ServerArgs)) { $changed = $true }
+    if (Remove-LegacyJsonServer $Def.Config "mcpServers") { $changed = $true }
+    if (-not $changed) { return "up to date" }
+    return "installed"
+  }
 
-    if (Remove-LegacyAntigravityEntries $cfgRoot) { $changed = $true }
+  if ($Def.Id -eq "claude") {
+    $pluginDir = "$userHome\.claude\skills\besra"
+    $changed = $false
+    $manifest = [ordered]@{
+      name        = "besra"
+      version     = (Read-BesraPackageVersion)
+      description = "Local-first MCP architecture, batched search, atomic editing, and anti-drift engine."
+      author      = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
+      homepage    = "https://github.com/rktchip/besra"
+      repository  = "https://github.com/rktchip/besra"
+      license     = "MIT"
+    }
+    if (Write-TextIfChanged (Join-Path $pluginDir ".claude-plugin\plugin.json") ((($manifest | ConvertTo-Json -Depth 6).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    $mcpObj = [ordered]@{ mcpServers = [ordered]@{ besra = [ordered]@{ command = "node"; args = $ServerArgs } } }
+    if (Write-TextIfChanged (Join-Path $pluginDir ".mcp.json") ((($mcpObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    $entryPosix = if ($ServerArgs.Count -ge 2) { $ServerArgs[1].Replace('\', '/') } else { "" }
+    $hookCmd = "node --no-warnings=ExperimentalWarning `"$entryPosix`" session-start --format claude"
+    $hooksObj = [ordered]@{
+      hooks = [ordered]@{
+        SessionStart = @(
+          [ordered]@{
+            hooks = @([ordered]@{ type = "command"; command = $hookCmd })
+          }
+        )
+      }
+    }
+    if (Write-TextIfChanged (Join-Path $pluginDir "hooks\hooks.json") ((($hooksObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    $skillMd = "---`nname: besra`ndescription: Local-first MCP architecture map, batched search, atomic multi-hunk edits, and anti-drift verification rules.`n---`n`n" + (Read-BesraRulesText $ServerArgs)
+    if (Write-TextIfChanged (Join-Path $pluginDir "skills\besra\SKILL.md") $skillMd) { $changed = $true }
+    if (Remove-LegacyJsonServer $Def.Config "mcpServers") { $changed = $true }
+    if (-not $changed) { return "up to date" }
+    return "installed"
+  }
+
+  if ($Def.Id -eq "cursor") {
+    $pluginDir = "$userHome\.cursor\plugins\local\besra"
+    $changed = $false
+    $manifest = [ordered]@{
+      name        = "besra"
+      displayName = "Besra"
+      version     = (Read-BesraPackageVersion)
+      description = "Local-first MCP architecture, batched search, atomic editing, and anti-drift engine."
+      author      = [ordered]@{ name = "rktchip"; url = "https://github.com/rktchip" }
+      homepage    = "https://github.com/rktchip/besra"
+      repository  = "https://github.com/rktchip/besra"
+      license     = "MIT"
+    }
+    if (Write-TextIfChanged (Join-Path $pluginDir ".cursor-plugin\plugin.json") ((($manifest | ConvertTo-Json -Depth 6).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    $mcpObj = [ordered]@{ mcpServers = [ordered]@{ besra = [ordered]@{ command = "node"; args = $ServerArgs } } }
+    if (Write-TextIfChanged (Join-Path $pluginDir "mcp.json") ((($mcpObj | ConvertTo-Json -Depth 12).Replace("`r`n", "`n")) + "`n")) { $changed = $true }
+    $ruleMd = "---`ndescription: Besra architecture and editing rules`nalwaysApply: true`n---`n`n" + (Read-BesraRulesText $ServerArgs)
+    if (Write-TextIfChanged (Join-Path $pluginDir "rules\besra.mdc") $ruleMd) { $changed = $true }
+    if (Remove-LegacyJsonServer $Def.Config "mcpServers") { $changed = $true }
     if (-not $changed) { return "up to date" }
     return "installed"
   }
@@ -619,6 +705,30 @@ function Uninstall-AgentMcp($Def) {
       $didRemove = $true
     }
     if (Remove-LegacyAntigravityEntries $cfgRoot) { $didRemove = $true }
+    if ($didRemove) { return "removed" }
+    return "skipped"
+  }
+  if ($Def.Id -eq "gemini-cli") {
+    $didRemove = $false
+    $extDir = "$userHome\.gemini\extensions\besra"
+    if (Test-Path $extDir) { Remove-Item $extDir -Recurse -Force -ErrorAction SilentlyContinue; $didRemove = $true }
+    if (Remove-LegacyJsonServer $Def.Config "mcpServers") { $didRemove = $true }
+    if ($didRemove) { return "removed" }
+    return "skipped"
+  }
+  if ($Def.Id -eq "claude") {
+    $didRemove = $false
+    $pluginDir = "$userHome\.claude\skills\besra"
+    if (Test-Path $pluginDir) { Remove-Item $pluginDir -Recurse -Force -ErrorAction SilentlyContinue; $didRemove = $true }
+    if (Remove-LegacyJsonServer $Def.Config "mcpServers") { $didRemove = $true }
+    if ($didRemove) { return "removed" }
+    return "skipped"
+  }
+  if ($Def.Id -eq "cursor") {
+    $didRemove = $false
+    $pluginDir = "$userHome\.cursor\plugins\local\besra"
+    if (Test-Path $pluginDir) { Remove-Item $pluginDir -Recurse -Force -ErrorAction SilentlyContinue; $didRemove = $true }
+    if (Remove-LegacyJsonServer $Def.Config "mcpServers") { $didRemove = $true }
     if ($didRemove) { return "removed" }
     return "skipped"
   }

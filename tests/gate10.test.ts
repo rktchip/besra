@@ -230,7 +230,9 @@ describe('Gate 10B — Modularity Report, 16-Client Init, Infra Seams & Postgres
     assert.equal(vscodeMcp.servers.besra.command, 'node');
     const opencode = JSON.parse(fs.readFileSync(path.join(repo, 'opencode.json'), 'utf8'));
     assert.equal(opencode.mcp.besra.type, 'local');
-    assert.equal(fs.existsSync(path.join(repo, 'GEMINI.md')), true);
+    assert.equal(fs.existsSync(path.join(repo, 'GEMINI.md')), false);
+    assert.equal(fs.existsSync(path.join(home, '.gemini', 'extensions', 'besra', 'gemini-extension.json')), true);
+    assert.equal(fs.existsSync(path.join(home, '.gemini', 'extensions', 'besra', 'GEMINI.md')), true);
     assert.equal(fs.readFileSync(gitCfg, 'utf8'), '[core]\n\trepositoryformatversion = 0\n');
   });
 
@@ -526,22 +528,17 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.ok('user-hook' in legacyHooks);
   });
 
-  it('preserves disabled flags across JSON/OPENCODE/TOML/YAML clients and silences hooks when disabled', async () => {
+  it('preserves disabled flags, migrates gemini-cli/claude/cursor legacy configs, and silences hooks when disabled', async () => {
     const repo = makeTempDir('besra-g10-dis-');
     const home = makeTempDir('besra-g10-dis-home-');
     const dataDir = makeTempDir('besra-g10-dis-data-');
     const env = { ...process.env, BESRA_HOME_OVERRIDE: home, BESRA_DATA_DIR: dataDir };
     fs.writeFileSync(path.join(repo, 'index.ts'), 'export const v = 1;\n', 'utf8');
 
-    // Seed explicit disable flags in Claude, Cursor, OpenCode, Codex (TOML), and Hermes (YAML).
+    // Seed explicit disable flags in non-plugin clients (Windsurf, OpenCode, Codex TOML, Hermes YAML).
+    fs.mkdirSync(path.join(repo, '.windsurf'), { recursive: true });
     fs.writeFileSync(
-      path.join(repo, '.mcp.json'),
-      JSON.stringify({ mcpServers: { besra: { command: 'node', args: ['old.js', 'serve'], disabled: true } } }),
-      'utf8',
-    );
-    fs.mkdirSync(path.join(repo, '.cursor'), { recursive: true });
-    fs.writeFileSync(
-      path.join(repo, '.cursor', 'mcp.json'),
+      path.join(repo, '.windsurf', 'mcp.json'),
       JSON.stringify({ mcpServers: { besra: { command: 'node', args: ['old.js', 'serve'], disabled: true } } }),
       'utf8',
     );
@@ -563,19 +560,56 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
       'utf8',
     );
 
-    await runBesraInit(repo, { client: 'claude', skipIndex: true, env });
-    await runBesraInit(repo, { client: 'cursor', skipIndex: true, env });
+    // Seed legacy loose configs for gemini-cli, claude, cursor -> verify migration via syncGlobalAgentConfigs.
+    fs.mkdirSync(path.join(home, '.gemini'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.gemini', 'settings.json'),
+      JSON.stringify({ mcpServers: { keep: { command: 'k' }, besra: { command: 'node', args: ['old.js', 'serve', '--readonly'] } } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(home, '.claude.json'),
+      JSON.stringify({ mcpServers: { keep: { command: 'k' }, besra: { command: 'node', args: ['old.js', 'serve', '--readonly'] } } }),
+      'utf8',
+    );
+    fs.mkdirSync(path.join(home, '.cursor'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.cursor', 'mcp.json'),
+      JSON.stringify({ mcpServers: { keep: { command: 'k' }, besra: { command: 'node', args: ['old.js', 'serve'] } } }),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ clients: ['gemini-cli', 'claude', 'cursor'] }), 'utf8');
+    syncGlobalAgentConfigs('/app/dist/bin/besra.js', env);
+
+    assert.equal('besra' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8')).mcpServers, false);
+    assert.ok('keep' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8')).mcpServers);
+    assert.ok(JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'extensions', 'besra', 'gemini-extension.json'), 'utf8')).mcpServers.besra.args.includes('--readonly'));
+
+    assert.equal('besra' in JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8')).mcpServers, false);
+    assert.ok('keep' in JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8')).mcpServers);
+    assert.ok(JSON.parse(fs.readFileSync(path.join(home, '.claude', 'skills', 'besra', '.mcp.json'), 'utf8')).mcpServers.besra.args.includes('--readonly'));
+
+    assert.equal('besra' in JSON.parse(fs.readFileSync(path.join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers, false);
+    assert.ok('keep' in JSON.parse(fs.readFileSync(path.join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers);
+    assert.ok(fs.existsSync(path.join(home, '.cursor', 'plugins', 'local', 'besra', 'rules', 'besra.mdc')));
+
+    await runBesraInit(repo, { client: 'windsurf', skipIndex: true, env });
     await runBesraInit(repo, { client: 'opencode', skipIndex: true, env });
     await runBesraInit(repo, { client: 'codex', skipIndex: true, env });
     await runBesraInit(repo, { client: 'hermes', skipIndex: true, env: { ...env, HERMES_HOME: path.join(home, '.hermes') } });
 
-    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, '.mcp.json'), 'utf8')).mcpServers.besra.disabled, true);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, '.cursor', 'mcp.json'), 'utf8')).mcpServers.besra.disabled, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, '.windsurf', 'mcp.json'), 'utf8')).mcpServers.besra.disabled, true);
     assert.equal(JSON.parse(fs.readFileSync(path.join(repo, 'opencode.json'), 'utf8')).mcp.besra.enabled, false);
     assert.match(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), /^\s*enabled = false$/m);
     assert.match(fs.readFileSync(path.join(home, '.hermes', 'config.yaml'), 'utf8'), /^\s*enabled: false$/m);
 
-    // SessionStart & PreToolUse stay silent when Claude or Cursor disables Besra.
+    // SessionStart & PreToolUse stay silent when Claude plugin is disabled via enabledPlugins.
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.claude', 'settings.json'),
+      JSON.stringify({ enabledPlugins: { 'besra@skills-dir': false } }),
+      'utf8',
+    );
     const ssOut = await runSessionStartFromPayload(
       { cwd: repo, hook_event_name: 'SessionStart' },
       { format: 'claude', env },
@@ -654,11 +688,14 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.ok(store1.getMeta('repo_root'));
     closeAllStores();
 
-    // 1. Default uninstall: cleans global apps + BOTH repos, leaves DBs + app dir intact.
+    // 1. Default uninstall: cleans all 4 native bundles + legacy configs + BOTH repos, leaves DBs + app dir intact.
     const res1 = runBesraUninstall({ cwd: repo1, env, skipNpmRm: true });
     assert.equal(res1.dataPurged, false);
     assert.equal(res1.appDeleted, false);
     assert.equal(fs.existsSync(path.join(home, '.gemini', 'config', 'plugins', 'besra')), false);
+    assert.equal(fs.existsSync(path.join(home, '.gemini', 'extensions', 'besra')), false);
+    assert.equal(fs.existsSync(path.join(home, '.claude', 'skills', 'besra')), false);
+    assert.equal(fs.existsSync(path.join(home, '.cursor', 'plugins', 'local', 'besra')), false);
     assert.equal('besra' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers, false);
     assert.ok('other' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers);
     assert.equal('besra-session-start' in JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'hooks.json'), 'utf8')), false);
@@ -679,7 +716,7 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.equal(fs.existsSync(path.join(repo1, '.claude', 'settings.local.json')), false);
     assert.equal(fs.existsSync(path.join(repo1, '.git', 'hooks', 'pre-commit')), false);
 
-    // Repo 2 cleaned automatically via recorded repos / meta.repo_root (non-Besra pre-commit preserved).
+    // Repo 2 custom CLAUDE.md preserved, non-Besra pre-commit preserved.
     const r2Claude = fs.readFileSync(path.join(repo2, 'CLAUDE.md'), 'utf8');
     assert.ok(r2Claude.includes('# Repo2 Custom Rules'));
     assert.equal(r2Claude.includes('besra:start'), false);

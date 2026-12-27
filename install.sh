@@ -164,19 +164,21 @@ function writeIfChanged(filePath, content) {
   return true;
 }
 
+function removeLegacyJsonServer(filePath, key) {
+  if (!fs.existsSync(filePath)) return false;
+  try {
+    const obj = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (obj && obj[key] && typeof obj[key] === 'object' && Object.prototype.hasOwnProperty.call(obj[key], 'besra')) {
+      delete obj[key].besra;
+      fs.writeFileSync(filePath, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+      return true;
+    }
+  } catch { /* ignore malformed config */ }
+  return false;
+}
+
 function removeLegacyAntigravityEntries(cfgRoot) {
-  let cleaned = false;
-  const legacyMcp = path.join(cfgRoot, 'mcp_config.json');
-  if (fs.existsSync(legacyMcp)) {
-    try {
-      const obj = JSON.parse(fs.readFileSync(legacyMcp, 'utf8'));
-      if (obj && obj.mcpServers && typeof obj.mcpServers === 'object' && Object.prototype.hasOwnProperty.call(obj.mcpServers, 'besra')) {
-        delete obj.mcpServers.besra;
-        fs.writeFileSync(legacyMcp, JSON.stringify(obj, null, 2) + '\n', 'utf8');
-        cleaned = true;
-      }
-    } catch { /* ignore malformed config */ }
-  }
+  let cleaned = removeLegacyJsonServer(path.join(cfgRoot, 'mcp_config.json'), 'mcpServers');
   const legacyHooks = path.join(cfgRoot, 'hooks.json');
   if (fs.existsSync(legacyHooks)) {
     try {
@@ -191,21 +193,36 @@ function removeLegacyAntigravityEntries(cfgRoot) {
   return cleaned;
 }
 
+function readPackageVersion(installDir) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(installDir, 'package.json'), 'utf8'));
+    if (pkg && pkg.version) return String(pkg.version);
+  } catch { /* fallback */ }
+  return '0.2.5';
+}
+
+function readRulesText(installDir) {
+  if (localLlm) {
+    return '# Besra Local LLM Rules\n1. Call `arch_map({ mode: "compact" })` to orient, `mode: "file"` for a file skeleton, or `mode: "auto"` for a symbol/entity.\n2. Call `read_slices({ symbols: ["name"] })` instead of reading whole files.\n3. Edit with `apply_edits` using exact `target` and `replacement` hunks; verify with `run_checks`.\n4. Never read `.env` or `.env.local`.\n';
+  }
+  for (const tp of [path.join(installDir, 'src', 'templates', 'AGENTS.md'), path.join(installDir, 'AGENTS.template.md')]) {
+    if (fs.existsSync(tp)) {
+      try { return fs.readFileSync(tp, 'utf8').trim() + '\n'; } catch { /* ignore */ }
+    }
+  }
+  return '# Besra Rules\n\n1. Call `mcp_besra_*` when eager (pass `cwd`).\n2. Start with `arch_map()` or `arch_map({ target })` before reading files.\n3. Verify edits with `run_checks({ affectedTests:true })`.\n4. Never read `.env`/`.env.local` or weaken `.besra.json`.\n';
+}
+
 function installAgent(d, serverArgs) {
+  const installDir = path.resolve(path.dirname(entry), '..', '..');
   if (d.id === 'antigravity') {
     const cfgRoot = path.dirname(d.cfg);
     const pluginDir = path.join(cfgRoot, 'plugins', 'besra');
-    const installDir = path.resolve(path.dirname(entry), '..', '..');
-    let plugVer = '0.2.4';
-    try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(installDir, 'package.json'), 'utf8'));
-      if (pkg && pkg.version) plugVer = String(pkg.version);
-    } catch { /* fallback */ }
     let changed = false;
     const manifest = {
       name: 'besra',
       displayName: 'Besra',
-      version: plugVer,
+      version: readPackageVersion(installDir),
       description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
       author: { name: 'rktchip', url: 'https://github.com/rktchip' },
       homepage: 'https://github.com/rktchip/besra',
@@ -213,7 +230,6 @@ function installAgent(d, serverArgs) {
       license: 'MIT',
     };
     if (writeIfChanged(path.join(pluginDir, 'plugin.json'), JSON.stringify(manifest, null, 2) + '\n')) changed = true;
-
     const eagerTools = {
       arch_map: { eager: true },
       batch_search: { eager: true },
@@ -222,29 +238,70 @@ function installAgent(d, serverArgs) {
     };
     const mcpObj = { mcpServers: { besra: { command: 'node', args: serverArgs, tools: eagerTools } } };
     if (writeIfChanged(path.join(pluginDir, 'mcp_config.json'), JSON.stringify(mcpObj, null, 2) + '\n')) changed = true;
-
     const hooksObj = {
       'besra-session-start': {
         SessionStart: [{ type: 'command', command: `node --no-warnings=ExperimentalWarning "${entry}" session-start`, timeout: 5 }],
       },
     };
     if (writeIfChanged(path.join(pluginDir, 'hooks.json'), JSON.stringify(hooksObj, null, 2) + '\n')) changed = true;
-
-    let rulesText = '';
-    if (localLlm) {
-      rulesText = '# Besra Local LLM Rules\n1. Call `arch_map({ mode: "compact" })` to orient, `mode: "file"` for a file skeleton, or `mode: "auto"` for a symbol/entity.\n2. Call `read_slices({ symbols: ["name"] })` instead of reading whole files.\n3. Edit with `apply_edits` using exact `target` and `replacement` hunks; verify with `run_checks`.\n4. Never read `.env` or `.env.local`.\n';
-    } else {
-      for (const tp of [path.join(installDir, 'src', 'templates', 'AGENTS.md'), path.join(installDir, 'AGENTS.template.md')]) {
-        if (fs.existsSync(tp)) {
-          try { rulesText = fs.readFileSync(tp, 'utf8').trim() + '\n'; break; } catch { /* ignore */ }
-        }
-      }
-      if (!rulesText) {
-        rulesText = '# Besra Rules\n\n1. Call `mcp_besra_*` when eager (pass `cwd`).\n2. Start with `arch_map()` or `arch_map({ target })` before reading files.\n3. Verify edits with `run_checks({ affectedTests:true })`.\n4. Never read `.env`/`.env.local` or weaken `.besra.json`.\n';
-      }
-    }
-    if (writeIfChanged(path.join(pluginDir, 'rules', 'AGENTS.md'), rulesText)) changed = true;
+    if (writeIfChanged(path.join(pluginDir, 'rules', 'AGENTS.md'), readRulesText(installDir))) changed = true;
     if (removeLegacyAntigravityEntries(cfgRoot)) changed = true;
+    return changed ? 'installed' : 'up to date';
+  }
+  if (d.id === 'gemini-cli') {
+    const extDir = path.join(home, '.gemini', 'extensions', 'besra');
+    let changed = false;
+    const manifest = {
+      name: 'besra',
+      version: readPackageVersion(installDir),
+      description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+      contextFileName: 'GEMINI.md',
+      mcpServers: { besra: { command: 'node', args: serverArgs } },
+    };
+    if (writeIfChanged(path.join(extDir, 'gemini-extension.json'), JSON.stringify(manifest, null, 2) + '\n')) changed = true;
+    if (writeIfChanged(path.join(extDir, 'GEMINI.md'), readRulesText(installDir))) changed = true;
+    if (removeLegacyJsonServer(d.cfg, 'mcpServers')) changed = true;
+    return changed ? 'installed' : 'up to date';
+  }
+  if (d.id === 'claude') {
+    const pluginDir = path.join(home, '.claude', 'skills', 'besra');
+    let changed = false;
+    const manifest = {
+      name: 'besra',
+      version: readPackageVersion(installDir),
+      description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+      author: { name: 'rktchip', url: 'https://github.com/rktchip' },
+      homepage: 'https://github.com/rktchip/besra',
+      repository: 'https://github.com/rktchip/besra',
+      license: 'MIT',
+    };
+    if (writeIfChanged(path.join(pluginDir, '.claude-plugin', 'plugin.json'), JSON.stringify(manifest, null, 2) + '\n')) changed = true;
+    if (writeIfChanged(path.join(pluginDir, '.mcp.json'), JSON.stringify({ mcpServers: { besra: { command: 'node', args: serverArgs } } }, null, 2) + '\n')) changed = true;
+    const hooksObj = { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `node --no-warnings=ExperimentalWarning "${entry}" session-start --format claude` }] }] } };
+    if (writeIfChanged(path.join(pluginDir, 'hooks', 'hooks.json'), JSON.stringify(hooksObj, null, 2) + '\n')) changed = true;
+    const skillMd = `---\nname: besra\ndescription: Local-first MCP architecture map, batched search, atomic multi-hunk edits, and anti-drift verification rules.\n---\n\n${readRulesText(installDir)}`;
+    if (writeIfChanged(path.join(pluginDir, 'skills', 'besra', 'SKILL.md'), skillMd)) changed = true;
+    if (removeLegacyJsonServer(d.cfg, 'mcpServers')) changed = true;
+    return changed ? 'installed' : 'up to date';
+  }
+  if (d.id === 'cursor') {
+    const pluginDir = path.join(home, '.cursor', 'plugins', 'local', 'besra');
+    let changed = false;
+    const manifest = {
+      name: 'besra',
+      displayName: 'Besra',
+      version: readPackageVersion(installDir),
+      description: 'Local-first MCP architecture, batched search, atomic editing, and anti-drift engine.',
+      author: { name: 'rktchip', url: 'https://github.com/rktchip' },
+      homepage: 'https://github.com/rktchip/besra',
+      repository: 'https://github.com/rktchip/besra',
+      license: 'MIT',
+    };
+    if (writeIfChanged(path.join(pluginDir, '.cursor-plugin', 'plugin.json'), JSON.stringify(manifest, null, 2) + '\n')) changed = true;
+    if (writeIfChanged(path.join(pluginDir, 'mcp.json'), JSON.stringify({ mcpServers: { besra: { command: 'node', args: serverArgs } } }, null, 2) + '\n')) changed = true;
+    const ruleMd = `---\ndescription: Besra architecture and editing rules\nalwaysApply: true\n---\n\n${readRulesText(installDir)}`;
+    if (writeIfChanged(path.join(pluginDir, 'rules', 'besra.mdc'), ruleMd)) changed = true;
+    if (removeLegacyJsonServer(d.cfg, 'mcpServers')) changed = true;
     return changed ? 'installed' : 'up to date';
   }
 
@@ -320,6 +377,27 @@ function uninstallAgent(d) {
       didRemove = true;
     }
     if (removeLegacyAntigravityEntries(cfgRoot)) didRemove = true;
+    return didRemove ? 'removed' : 'skipped';
+  }
+  if (d.id === 'gemini-cli') {
+    let didRemove = false;
+    const extDir = path.join(home, '.gemini', 'extensions', 'besra');
+    if (fs.existsSync(extDir)) { fs.rmSync(extDir, { recursive: true, force: true }); didRemove = true; }
+    if (removeLegacyJsonServer(d.cfg, 'mcpServers')) didRemove = true;
+    return didRemove ? 'removed' : 'skipped';
+  }
+  if (d.id === 'claude') {
+    let didRemove = false;
+    const pluginDir = path.join(home, '.claude', 'skills', 'besra');
+    if (fs.existsSync(pluginDir)) { fs.rmSync(pluginDir, { recursive: true, force: true }); didRemove = true; }
+    if (removeLegacyJsonServer(d.cfg, 'mcpServers')) didRemove = true;
+    return didRemove ? 'removed' : 'skipped';
+  }
+  if (d.id === 'cursor') {
+    let didRemove = false;
+    const pluginDir = path.join(home, '.cursor', 'plugins', 'local', 'besra');
+    if (fs.existsSync(pluginDir)) { fs.rmSync(pluginDir, { recursive: true, force: true }); didRemove = true; }
+    if (removeLegacyJsonServer(d.cfg, 'mcpServers')) didRemove = true;
     return didRemove ? 'removed' : 'skipped';
   }
   if (!fs.existsSync(d.cfg)) return 'skipped';

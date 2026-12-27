@@ -417,7 +417,7 @@ describe('Gate 15 — Besra Native Rust Kernel Release Asset & Rich C++/Signal P
     const firstInit = await runBesraInit(repo, { client: 'claude', env });
     assert.equal(firstInit.fastKernel, false);
     assert.equal(firstInit.engine, 'pure WASM');
-    const mcpBefore = fs.readFileSync(path.join(repo, '.mcp.json'), 'utf8');
+    const mcpBefore = fs.readFileSync(path.join(homeDir, '.claude', 'skills', 'besra', '.mcp.json'), 'utf8');
     assert.equal(mcpBefore.includes('--fast-kernel'), false);
 
     // Installer saved fastKernel:true in config.json -> inherited everywhere automatically without --fast-kernel
@@ -433,7 +433,7 @@ describe('Gate 15 — Besra Native Rust Kernel Release Asset & Rich C++/Signal P
     assert.equal(redoInit.strategy, 'cold');
     assert.equal(redoInit.reparsed, 1);
     assert.match(redoInit.engine, /^Rust kernel v/);
-    const mcpAfter = fs.readFileSync(path.join(repo, '.mcp.json'), 'utf8');
+    const mcpAfter = fs.readFileSync(path.join(homeDir, '.claude', 'skills', 'besra', '.mcp.json'), 'utf8');
     assert.ok(mcpAfter.includes('--fast-kernel'));
 
     fs.writeFileSync(path.join(repo, 'src', 'b.cpp'), 'int add_two(int x) { return x + 2; }\n', 'utf8');
