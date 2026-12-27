@@ -5,7 +5,7 @@ import { openRepoStore, type BesraStore } from '../adapters/sqlite-store.js';
 import { enforceByteBudget } from '../core/budget.js';
 import { isGeneratedOrMinifiedFile, isSecretEnvFile } from '../core/paths.js';
 import { ensureRepoSynced } from '../core/sync.js';
-import { queryLinkedTests } from '../store/queries.js';
+import { queryLinkedTests, queryDirectCallers } from '../store/queries.js';
 import { isDocPath, queryTokens, allocateDocsBucket, scoreDocPath, scanDocFileMatches } from './rank-budget.js';
 
 export type PacketQueryType =
@@ -70,6 +70,13 @@ const INTENT_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
   route: ['routes', 'controller', 'handler', 'api', 'endpoint'],
   weight: ['weights', 'tensor', 'blob', 'loader', 'pack'],
   weights: ['weight', 'tensor', 'blob', 'loader', 'pack'],
+  kv: ['cache', 'paged', 'pooled', 'evict', 'eviction', 'slot', 'sequence'],
+  cache: ['kv', 'evict', 'eviction', 'lru', 'pool', 'pooled', 'ttl'],
+  evict: ['eviction', 'lru', 'cache', 'kv', 'pool', 'reclaim', 'free'],
+  eviction: ['evict', 'lru', 'cache', 'kv', 'pool', 'reclaim'],
+  deploy: ['docker', 'dockerfile', 'compose', 'coolify', 'vercel', 'nixpacks', 'ci'],
+  memory: ['alloc', 'allocator', 'arena', 'pool', 'buffer', 'vram', 'kv'],
+  scheduler: ['schedule', 'batch', 'queue', 'dispatch', 'slot', 'prefill', 'decode'],
 };
 
 function buildIntentGroups(raw: string): string[][] {
@@ -606,28 +613,52 @@ export async function runPacketStyleQuery(opts: {
       return `## Query ${queryIndex} [intent] ${pattern}${scopeSuffix}\n(no meaningful search terms)`;
     }
     const allTerms = [...new Set(groups.flat())].slice(0, 24);
-    const ftsExpr = allTerms.map((t) => `"${t}"*`).join(' OR ');
-    let rows: Array<{
+    const orExpr = allTerms.map((t) => `"${t}"*`).join(' OR ');
+    type IntentRow = {
       file_id: number;
       actual_path: string;
       kind: string;
       title: string;
       body_tokens: string;
       score: number;
-    }> = [];
-    try {
-      rows = store.db
-        .prepare(
-          `SELECT i.file_id, f.rel_path AS actual_path, i.kind, i.title, i.body_tokens,
-                  bm25(intent_fts, 3.0, 2.5, 1.0) AS score
-           FROM intent_fts i JOIN files f ON f.id = i.file_id
-           WHERE intent_fts MATCH ?
-           LIMIT 60`,
-        )
-        .all(ftsExpr) as typeof rows;
-    } catch {
-      rows = [];
+    };
+    const rowMap = new Map<string, IntentRow>();
+    const runIntentFts = (expr: string, limit: number): IntentRow[] => {
+      try {
+        return store.db
+          .prepare(
+            `SELECT i.file_id, f.rel_path AS actual_path, i.kind, i.title, i.body_tokens,
+                    bm25(intent_fts, 3.0, 2.5, 1.0) AS score
+             FROM intent_fts i JOIN files f ON f.id = i.file_id
+             WHERE intent_fts MATCH ?
+             ORDER BY score ASC
+             LIMIT ?`,
+          )
+          .all(expr, limit) as IntentRow[];
+      } catch {
+        return [];
+      }
+    };
+    let nonDocStage1 = 0;
+    if (groups.length >= 2) {
+      const andExpr = groups
+        .map((g) => `(${g.slice(0, 6).map((t) => `"${t}"*`).join(' OR ')})`)
+        .join(' AND ');
+      for (const r of runIntentFts(andExpr, 60)) {
+        const key = `${r.file_id}\u0000${r.kind}\u0000${r.title}`;
+        if (!rowMap.has(key)) {
+          rowMap.set(key, r);
+          if (r.kind !== 'doc') nonDocStage1++;
+        }
+      }
     }
+    if (nonDocStage1 < 10 || groups.length < 2) {
+      for (const r of runIntentFts(orExpr, 120)) {
+        const key = `${r.file_id}\u0000${r.kind}\u0000${r.title}`;
+        if (!rowMap.has(key)) rowMap.set(key, r);
+      }
+    }
+    const rows = [...rowMap.values()];
     const scopePrefix = queryPath ? queryPath.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase() : '';
     const scored = rows
       .filter((r) => !scopePrefix || r.actual_path.toLowerCase().startsWith(scopePrefix))
@@ -938,6 +969,7 @@ export async function runPacketStyleQuery(opts: {
     const out: string[] = [`## Query ${queryIndex} [${type}] ${pattern}${kindLabel}${scopeSuffix}`];
     const declOrWriteRe = new RegExp(`^(?:[\\w:*&<>]+\\s+)+${esc}\\s*(?:=|;|,|\\(|\\[)|(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?!=)`);
     let emitted = 0;
+    const emittedSites = new Set<string>();
 
     for (const h of sweep.kept) {
       if (emitted >= maxMatches) break;
@@ -959,6 +991,7 @@ export async function runPacketStyleQuery(opts: {
       if (type === 'readers_of' && declOrWriteRe.test(t)) continue;
 
       emitted++;
+      emittedSites.add(`${h.relPath}:${h.line}`);
       const enc = info.sym ? ` [${info.sym.fqn} L${info.sym.start_line}-${info.sym.end_line}]` : '';
       const parseFlag = info.parseError ? ' [incomplete_parse]' : '';
       out.push(`${h.relPath}:${h.line}${enc}${parseFlag}`);
@@ -976,7 +1009,84 @@ export async function runPacketStyleQuery(opts: {
       }
     }
 
-    if (emitted === 0) out.push('(no matches)');
+    if (type === 'callers_of' && kind === 'call' && emitted < maxMatches) {
+      const syms = resolveMatchingSymbols(store, pattern, rawCwd, cwd);
+      if (syms.length > 0) {
+        const symIds = syms.map((s) => s.id);
+        const symFqns = [...new Set(syms.flatMap((s) => [s.fqn, s.name]))];
+        const idPh = symIds.map(() => '?').join(',');
+        const fqnPh = symFqns.map(() => '?').join(',');
+        const graphRows = store.db
+          .prepare(
+            `SELECT DISTINCT sf.rel_path, e.line
+             FROM edges e JOIN files sf ON sf.id = e.from_file_id
+             WHERE (e.to_symbol_id IN (${idPh}) OR e.to_fqn IN (${fqnPh}))
+               AND e.kind = 'calls' AND sf.layer != 'doc'
+             ORDER BY sf.rel_path, e.line
+             LIMIT ?`,
+          )
+          .all(...symIds, ...symFqns, maxMatches * 2) as Array<{ rel_path: string; line: number }>;
+        graphRows.sort(
+          (a, b) => deps.classifyPathRank(a.rel_path) - deps.classifyPathRank(b.rel_path) || a.rel_path.localeCompare(b.rel_path) || a.line - b.line,
+        );
+        for (const gr of graphRows) {
+          if (emitted >= maxMatches) break;
+          const siteKey = `${gr.rel_path}:${gr.line}`;
+          if (emittedSites.has(siteKey)) continue;
+          const lines = getFileLines(gr.rel_path);
+          const lineText = lines[gr.line - 1] ?? '';
+          const info = findEnclosingSymbol(store, gr.rel_path, gr.line, fileSymCache);
+          if (info.sym && info.sym.name === bare && gr.line >= info.sym.start_line && gr.line <= info.sym.start_line + 3) continue;
+          emitted++;
+          emittedSites.add(siteKey);
+          const enc = info.sym ? ` [${info.sym.fqn} L${info.sym.start_line}-${info.sym.end_line}]` : '';
+          out.push(`${gr.rel_path}:${gr.line}${enc} [graph]`);
+          if (lineText) out.push(`> ${gr.line}: ${lineText}`);
+        }
+      }
+    }
+
+    if (emitted === 0) {
+      let fallbackEmitted = false;
+      if (type === 'callers_of' && bare.length >= 2) {
+        const modFiles = store.db
+          .prepare(
+            `SELECT id, rel_path FROM files
+             WHERE lower(rel_path) LIKE lower(?) OR lower(rel_path) LIKE lower(?)
+             ORDER BY (layer != 'test') DESC, length(rel_path) ASC
+             LIMIT 3`,
+          )
+          .all(`%/${bare}.%`, `${bare}.%`) as Array<{ id: number; rel_path: string }>;
+        const modCallers: string[] = [];
+        for (const mf of modFiles) {
+          for (const dc of queryDirectCallers(store, Number(mf.id))) {
+            modCallers.push(`- [module caller] ${dc.rel_path} [${dc.kind}] (references ${mf.rel_path})`);
+            if (modCallers.length >= maxMatches) break;
+          }
+          if (modCallers.length >= maxMatches) break;
+        }
+        if (modCallers.length > 0) {
+          out.push(...modCallers);
+          fallbackEmitted = true;
+        } else {
+          const nearby = store.db
+            .prepare(
+              `SELECT DISTINCT s.name, f.rel_path FROM symbols s JOIN files f ON f.id = s.file_id
+               WHERE lower(s.name) LIKE lower(?)
+               ORDER BY (f.layer != 'test') DESC, length(s.name) ASC
+               LIMIT 6`,
+            )
+            .all(`%${bare}%`) as Array<{ name: string; rel_path: string }>;
+          if (nearby.length > 0) {
+            out.push(
+              `(no exact callers matched; nearby symbols: ${nearby.map((n) => `${n.name} (${n.rel_path})`).join(', ')})`,
+            );
+            fallbackEmitted = true;
+          }
+        }
+      }
+      if (!fallbackEmitted) out.push('(no matches)');
+    }
     if (sweep.hiddenFooter) out.push(sweep.hiddenFooter);
     return enforceByteBudget(out.join('\n'), budgetBytes);
   }
@@ -1050,20 +1160,26 @@ export async function runPacketStyleQuery(opts: {
   if (unresolvedArgs.size > 0 && sweep.kept.length > 0) {
     const provLines: string[] = [];
     const wiringConsts: string[] = [];
-    for (const [, arg] of [...unresolvedArgs.entries()].slice(0, 4)) {
-      const wSweep = await runServeRankedSweep(
-        cwd,
-        {
-          type: 'regex',
-          pattern: `(?:->|\\.|\\b)${escapeRegex(arg.field)}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?:[^=]|$)`,
-          path: queryPath,
-          glob: baseGlob,
-        },
-        deps,
-        includeGenerated,
-        5,
-        allowNativeBinary,
-      );
+    const targetArgs = [...unresolvedArgs.entries()].slice(0, 4).map(([, arg]) => arg);
+    const writerResults = await Promise.all(
+      targetArgs.map(async (arg) => ({
+        arg,
+        wSweep: await runServeRankedSweep(
+          cwd,
+          {
+            type: 'regex',
+            pattern: `(?:->|\\.|\\b)${escapeRegex(arg.field)}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?:[^=]|$)`,
+            path: queryPath,
+            glob: baseGlob,
+          },
+          deps,
+          includeGenerated,
+          5,
+          allowNativeBinary,
+        ),
+      })),
+    );
+    for (const { arg, wSweep } of writerResults) {
       const rankedWriters = [...wSweep.kept].sort((a, b) => {
         const trivA = isTrivialNullWrite(a.text) || /\.(?:h|hpp|hh|cuh)$/i.test(a.relPath) ? 1 : 0;
         const trivB = isTrivialNullWrite(b.text) || /\.(?:h|hpp|hh|cuh)$/i.test(b.relPath) ? 1 : 0;
@@ -1093,16 +1209,21 @@ export async function runPacketStyleQuery(opts: {
     // Wiring bundle: readers of resolved type/quantization constants (validation sites),
     // so a blind first pass sees construction + consumers in one packet. Gated on a
     // named-constant arg, so ordinary lookups pay no extra sweeps.
-    for (const cname of wiringConsts) {
-      const esc = escapeRegex(cname);
-      const rSweep = await runServeRankedSweep(
-        cwd,
-        { type: 'regex', pattern: `\\b${esc}\\b`, path: queryPath, glob: baseGlob },
-        deps,
-        includeGenerated,
-        8,
-        allowNativeBinary,
-      );
+    const constResults = await Promise.all(
+      wiringConsts.map(async (cname) => {
+        const esc = escapeRegex(cname);
+        const rSweep = await runServeRankedSweep(
+          cwd,
+          { type: 'regex', pattern: `\\b${esc}\\b`, path: queryPath, glob: baseGlob },
+          deps,
+          includeGenerated,
+          8,
+          allowNativeBinary,
+        );
+        return { cname, esc, rSweep };
+      }),
+    );
+    for (const { cname, esc, rSweep } of constResults) {
       const declOrWriteRe = new RegExp(`^(?:[\\w:*&<>]+\\s+)${esc}\\s*(?:=|;|,|\\(|\\[)|(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?!=)`);
       const consLines: string[] = [];
       for (const h of rSweep.kept) {

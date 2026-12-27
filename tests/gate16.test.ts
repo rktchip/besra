@@ -12,7 +12,10 @@ import { runBesraBench } from '../src/cli/bench.js';
 import { DEFAULT_IGNORE_DIRS, inferLayer } from '../src/core/paths.js';
 import { extractRuntimeManifest, formatRuntimeManifestLines, formatSessionManifestLine } from '../src/extractors/manifest-extractor.js';
 import { queryCommunitiesAndGodNodes, recomputeCommunities } from '../src/store/communities.js';
-import { queryArea, queryAuto } from '../src/store/queries.js';
+import { queryArea, queryAuto, queryImpact } from '../src/store/queries.js';
+import { ensureRepoSynced } from '../src/core/sync.js';
+import { queryCoChangedFiles } from '../src/core/cochange.js';
+import { tryExtractBatchWithRustKernel, tryExtractWithRustKernel } from '../src/adapters/rust-kernel.js';
 
 const tmpDirs: string[] = [];
 function mkTmp(prefix: string): string {
@@ -628,5 +631,255 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
     for (const expected of ['src/a-noisy.ts', 'src/b-one.ts', 'src/c-two.ts', 'src/d-three.ts']) {
       assert.ok(divRes.text.includes(expected), `expected ${expected} in diverse result:\n${divRes.text}`);
     }
+  });
+});
+
+describe('Gate 16 — v0.2.7 High-ROI optimization suite', () => {
+  after(() => {
+    closeAllStores();
+  });
+
+  it('deduplicates edges, drops redundant indexes, and filters universal stdlib noise calls', () => {
+    const repo = mkTmp('besra-g16-edges-');
+    const dataDir = mkTmp('besra-g16-edges-data-');
+    const store = openRepoStore(repo, { env: { ...process.env, BESRA_DATA_DIR: dataDir } });
+
+    const edgeIdx = store.db.prepare('PRAGMA index_list(edges)').all() as Array<{ name: string }>;
+    const idxNames = new Set(edgeIdx.map((i) => i.name));
+    assert.equal(idxNames.has('idx_edges_from_file'), false, 'idx_edges_from_file must be dropped');
+    assert.equal(idxNames.has('idx_edges_to_file'), false, 'idx_edges_to_file must be dropped');
+    assert.equal(idxNames.has('idx_edges_kind'), false, 'idx_edges_kind must be dropped');
+    assert.ok(idxNames.has('idx_edges_to_fqn'));
+    assert.ok(idxNames.has('idx_edges_from_kind'));
+    assert.ok(idxNames.has('idx_edges_to_kind'));
+
+    store.upsertFiles([
+      {
+        relPath: 'src/engine.cpp',
+        lang: 'cpp',
+        mtimeMs: 1,
+        byteSize: 100,
+        contentHash: 'h1',
+        loc: 20,
+        layer: 'core',
+        parseError: null,
+        symbols: [
+          { fqn: 'src/engine.cpp#run', name: 'run', kind: 'function', signature: 'void run()', startLine: 1, endLine: 20, isExported: true, loc: 20 },
+          { fqn: 'src/engine.cpp#localHelper', name: 'localHelper', kind: 'function', signature: 'void localHelper()', startLine: 1, endLine: 5, isExported: false, loc: 5 },
+          { fqn: 'src/engine.cpp#push', name: 'push', kind: 'function', signature: 'void push()', startLine: 6, endLine: 10, isExported: false, loc: 5 },
+        ],
+        edges: [
+          { fromSymbolFqn: 'src/engine.cpp#run', toFqn: 'localHelper', kind: 'calls', line: 2 },
+          { fromSymbolFqn: 'src/engine.cpp#run', toFqn: 'localHelper', kind: 'calls', line: 5 },
+          { fromSymbolFqn: 'src/engine.cpp#run', toFqn: 'vec.push_back', kind: 'calls', line: 3 },
+          { fromSymbolFqn: 'src/engine.cpp#run', toFqn: 'printf', kind: 'calls', line: 4 },
+          { fromSymbolFqn: 'src/engine.cpp#run', toFqn: 'push', kind: 'calls', line: 8 },
+        ],
+        entities: [],
+        entityRelations: [],
+        loopIoSites: [],
+      },
+    ]);
+
+    const rows = store.db.prepare('SELECT to_fqn FROM edges ORDER BY line').all() as Array<{ to_fqn: string }>;
+    const targets = rows.map((r) => r.to_fqn);
+    assert.deepEqual(targets, ['localHelper', 'push'], `expected deduped non-noise + local override, got ${targets.join(', ')}`);
+    store.close();
+  });
+
+  it('surfaces code hits in intent search via 2-stage FTS5 + BM25 ordering even with many docs', async () => {
+    const repo = mkTmp('besra-g16-intent-');
+    const dataDir = mkTmp('besra-g16-intent-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'core'), { recursive: true });
+    for (let i = 0; i < 6; i++) {
+      fs.writeFileSync(path.join(repo, 'docs', `notes-${i}.md`), `# Notes ${i}\nGeneral kv cache notes and eviction discussion.\n`, 'utf8');
+    }
+    fs.writeFileSync(
+      path.join(repo, 'src', 'core', 'pooled_kv.cpp'),
+      'void evictKvSlot(int slot) { /* reclaim cache */ }\n',
+      'utf8',
+    );
+    await ensureRepoSynced(repo, { force: true, env });
+    const res = await runBatchSearchTool({
+      cwd: repo,
+      queries: [{ type: 'intent', pattern: 'kv cache eviction' }],
+    }, { env });
+    assert.equal(res.isError, false);
+    assert.ok(res.text.includes('src/core/pooled_kv.cpp'), `expected pooled_kv.cpp in intent result:\n${res.text}`);
+  });
+
+  it('returns module callers and nearby symbols for callers_of instead of bare (no matches)', async () => {
+    const repo = mkTmp('besra-g16-callers-');
+    const dataDir = mkTmp('besra-g16-callers-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'session.ts'), 'export function getSessionCookieOptions() { return {}; }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'handler.ts'), "import { getSessionCookieOptions } from './session';\nexport const opts = getSessionCookieOptions();\n", 'utf8');
+    await ensureRepoSynced(repo, { force: true, env });
+
+    const res = await runBatchSearchTool({
+      cwd: repo,
+      queries: [{ type: 'callers_of', pattern: 'getSession' }],
+    }, { env });
+    assert.equal(res.isError, false);
+    assert.equal(res.text.includes('(no matches)'), false, `expected fallback instead of bare no matches:\n${res.text}`);
+    assert.ok(res.text.includes('src/handler.ts') || res.text.includes('getSessionCookieOptions'), res.text);
+  });
+
+  it('uses git diff fast-path (strategy=git) after HEAD advances', async () => {
+    const repo = mkTmp('besra-g16-gitdiff-');
+    const dataDir = mkTmp('besra-g16-gitdiff-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'b.ts'), 'export const b = 2;\n', 'utf8');
+    execFileSync('git', ['-C', repo, 'init'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@besra.local'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'add', '.'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'commit', '-m', 'init'], { windowsHide: true });
+
+    const first = await ensureRepoSynced(repo, { env });
+    assert.equal(first.strategy, 'cold');
+
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 42;\n', 'utf8');
+    execFileSync('git', ['-C', repo, 'add', 'src/a.ts'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'commit', '-m', 'update a'], { windowsHide: true });
+
+    const second = await ensureRepoSynced(repo, { env });
+    assert.equal(second.strategy, 'git', `expected git diff fast-path, got ${second.strategy}`);
+    assert.equal(second.reparsed, 1);
+  });
+
+  it('inlines compact symbol source (<=35 LOC) in queryAuto spare headroom', () => {
+    const repo = mkTmp('besra-g16-inline-');
+    const dataDir = mkTmp('besra-g16-inline-data-');
+    const store = openRepoStore(repo, { env: { ...process.env, BESRA_DATA_DIR: dataDir } });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'math.ts'),
+      'export function addValues(a: number, b: number): number {\n  return a + b;\n}\n',
+      'utf8',
+    );
+    store.upsertFiles([
+      {
+        relPath: 'src/math.ts',
+        lang: 'ts',
+        mtimeMs: 1,
+        byteSize: 80,
+        contentHash: 'hm',
+        loc: 3,
+        layer: 'core',
+        parseError: null,
+        symbols: [
+          { fqn: 'src/math.ts#addValues', name: 'addValues', kind: 'function', signature: 'function addValues(a: number, b: number): number', startLine: 1, endLine: 3, isExported: true, loc: 3 },
+        ],
+        edges: [],
+        entities: [],
+        entityRelations: [],
+        loopIoSites: [],
+      },
+    ]);
+    const card = queryAuto(store, repo, 'addValues', 4096);
+    assert.ok(card.includes('## Source'), `expected ## Source section in:\n${card}`);
+    assert.ok(card.includes('return a + b;'), `expected inline body in:\n${card}`);
+    store.close();
+  });
+
+  it('surfaces co-changed files from git history in queryAuto and queryImpact', async () => {
+    const repo = mkTmp('besra-g16-cochange-');
+    const dataDir = mkTmp('besra-g16-cochange-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['-C', repo, 'init'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@besra.local'], { windowsHide: true });
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test'], { windowsHide: true });
+    for (let i = 1; i <= 3; i++) {
+      fs.writeFileSync(path.join(repo, 'src', 'alpha.ts'), `export const a = ${i};\n`, 'utf8');
+      fs.writeFileSync(path.join(repo, 'src', 'beta.ts'), `export const b = ${i};\n`, 'utf8');
+      execFileSync('git', ['-C', repo, 'add', '.'], { windowsHide: true });
+      execFileSync('git', ['-C', repo, 'commit', '-m', `pair ${i}`], { windowsHide: true });
+    }
+    const store = openRepoStore(repo, { env });
+    await ensureRepoSynced(repo, { store, env });
+    const co = queryCoChangedFiles(store, repo, 'src/alpha.ts', 4);
+    assert.ok(co.some((c) => c.relPath === 'src/beta.ts' && c.count >= 2), JSON.stringify(co));
+    const autoCard = queryAuto(store, repo, 'src/alpha.ts', 4096);
+    assert.ok(autoCard.includes('## Co-Changed Files') && autoCard.includes('src/beta.ts'), autoCard);
+    const impactCard = queryImpact(store, repo, 'src/alpha.ts', 4096);
+    assert.ok(impactCard.includes('## Git Co-Change Coupling') && impactCard.includes('src/beta.ts'), impactCard);
+    store.close();
+  });
+
+  it('produces parity between tryExtractBatchWithRustKernel and single-file extraction when kernel supports batch', () => {
+    const repo = mkTmp('besra-g16-batch-');
+    const src = 'def compute(x, y):\n    return x + y\n';
+    const stat = { mtimeMs: 1, byteSize: src.length };
+    const single = tryExtractWithRustKernel(repo, 'mod.py', src, stat, 'python', { fastKernel: true });
+    const batch = tryExtractBatchWithRustKernel(
+      repo,
+      [{ relPath: 'mod.py', source: src, stat, lang: 'python' }],
+      { fastKernel: true },
+    );
+    if (!single || batch.size === 0) return; // gracefully skip when older/absent kernel
+    const hit = batch.get('mod.py');
+    assert.ok(hit);
+    assert.deepEqual(hit.symbols.map((s) => s.name), single.symbols.map((s) => s.name));
+  });
+
+  it('clears cleanly on clearForFullRebuild and keeps foreign keys intact across fast upsert/delete', () => {
+    const repo = mkTmp('besra-g16-fk-');
+    const dataDir = mkTmp('besra-g16-fk-data-');
+    const store = openRepoStore(repo, { env: { ...process.env, BESRA_DATA_DIR: dataDir } });
+
+    const makeRec = (relPath: string, symName: string, callTo?: string) => ({
+      relPath,
+      lang: 'ts' as const,
+      mtimeMs: 1,
+      byteSize: 40,
+      contentHash: `${relPath}-${symName}`,
+      loc: 5,
+      layer: 'core',
+      parseError: null,
+      symbols: [
+        { fqn: `${relPath}#${symName}`, name: symName, kind: 'function' as const, signature: `function ${symName}()`, startLine: 1, endLine: 5, isExported: true, loc: 5 },
+      ],
+      edges: callTo ? [{ fromSymbolFqn: `${relPath}#${symName}`, toFqn: callTo, kind: 'calls' as const, line: 2 }] : [],
+      entities: [],
+      entityRelations: [],
+      loopIoSites: [],
+    });
+
+    store.upsertFiles([makeRec('a.ts', 'caller', 'callee'), makeRec('b.ts', 'callee')]);
+    store.resolveCrossFileLinks();
+    store.setMeta('custom_keep', 'yes');
+
+    // Re-upsert b.ts (referenced by a.ts) and verify FK integrity + no dangling to_symbol_id.
+    store.upsertFiles([makeRec('b.ts', 'calleeRenamed')]);
+    const fkAfterUpsert = store.db.prepare('PRAGMA foreign_key_check').all();
+    assert.deepEqual(fkAfterUpsert, [], `FK violations after upsert: ${JSON.stringify(fkAfterUpsert)}`);
+    const edgeAfterUpsert = store.db.prepare("SELECT to_file_id, to_symbol_id FROM edges WHERE to_fqn = 'callee'").get() as {
+      to_file_id: number | null;
+      to_symbol_id: number | null;
+    };
+    assert.equal(edgeAfterUpsert.to_file_id, null);
+    assert.equal(edgeAfterUpsert.to_symbol_id, null);
+
+    // Fast delete a.ts and verify edges/symbols/FTS removed cleanly.
+    store.deleteFiles(['a.ts']);
+    assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
+    assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM edges').get() as { n: number }).n, 0);
+
+    // clearForFullRebuild wipes graph tables while preserving meta.
+    store.clearForFullRebuild();
+    assert.equal(store.getMeta('custom_keep'), 'yes');
+    assert.equal(store.getFileCount(), 0);
+    assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM symbols').get() as { n: number }).n, 0);
+    assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM symbols_fts').get() as { n: number }).n, 0);
+    assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM intent_fts').get() as { n: number }).n, 0);
+    assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
+    store.close();
   });
 });

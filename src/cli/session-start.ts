@@ -1,6 +1,8 @@
+import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { readGitHeadShaFast } from '../core/cochange.js';
 import { getRepoDbPath, normalizeRepoRoot } from '../core/paths.js';
 import { isBesraMcpDisabledForClient } from './client-state.js';
 import { extractRuntimeManifest, formatSessionManifestLine } from '../extractors/manifest-extractor.js';
@@ -190,15 +192,19 @@ function readHandoffCompactLine(repoRoot: string): string | null {
 async function readExistingIndexSummary(
   repoRoot: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ summary: string; docFiles: string[]; hubs: string[] }> {
+): Promise<{ summary: string; docFiles: string[]; hubs: string[]; savedHead: string | null }> {
   const dbPath = getRepoDbPath(repoRoot, env);
-  if (!fs.existsSync(dbPath)) return { summary: 'not indexed (run besra init or arch_map)', docFiles: [], hubs: [] };
+  if (!fs.existsSync(dbPath)) {
+    return { summary: 'not indexed (run besra init or arch_map)', docFiles: [], hubs: [], savedHead: null };
+  }
   try {
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
     try {
       const files = (db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n?: number } | undefined)?.n ?? 0;
       const entities = (db.prepare('SELECT COUNT(DISTINCT norm_name) AS n FROM entities').get() as { n?: number } | undefined)?.n ?? 0;
+      const headRow = db.prepare("SELECT value FROM meta WHERE key = 'git_head'").get() as { value?: string } | undefined;
+      const savedHead = headRow?.value?.trim() || null;
       const docRows = db
         .prepare("SELECT DISTINCT rel_path FROM files WHERE lang = 'markdown' ORDER BY (rel_path LIKE 'docs/%') DESC, rel_path ASC LIMIT 12")
         .all() as Array<{ rel_path: string }>;
@@ -233,12 +239,52 @@ async function readExistingIndexSummary(
       const docFiles = (nonReadme.length > 0 ? nonReadme : allDocs).slice(0, 6);
       const hubs = hubRows.map((h) => `${path.posix.basename(h.rel_path)} (${h.fan_in})`);
       const summary = entities > 0 ? `${files} files, ${entities} entities indexed` : `${files} files indexed`;
-      return { summary, docFiles, hubs };
+      return { summary, docFiles, hubs, savedHead };
     } finally {
       db.close();
     }
   } catch {
-    return { summary: 'index ready', docFiles: [], hubs: [] };
+    return { summary: 'index ready', docFiles: [], hubs: [], savedHead: null };
+  }
+}
+
+function isTempTestEnv(env: NodeJS.ProcessEnv): boolean {
+  if (env.BESRA_DISABLE_SHADOW_SYNC === '1') return true;
+  if (env.BESRA_HOME_OVERRIDE && /[\\/]besra-|[/\\]tmp[/\\]|[/\\]Temp[/\\]/i.test(env.BESRA_HOME_OVERRIDE)) return true;
+  if (env.BESRA_DATA_DIR && /[\\/]besra-|[/\\]tmp[/\\]|[/\\]Temp[/\\]/i.test(env.BESRA_DATA_DIR)) return true;
+  return false;
+}
+
+function maybeSpawnShadowSync(
+  repoRoot: string,
+  savedHead: string | null,
+  env: NodeJS.ProcessEnv,
+): void {
+  try {
+    if (!savedHead || isTempTestEnv(env)) return;
+    const currentHead = readGitHeadShaFast(repoRoot);
+    if (!currentHead || currentHead === savedHead) return;
+    const dbPath = getRepoDbPath(repoRoot, env);
+    const stampPath = `${dbPath}.shadow-sync.stamp`;
+    try {
+      const st = fs.statSync(stampPath);
+      if (Date.now() - st.mtimeMs < 30_000) return;
+    } catch {
+      // no stamp yet
+    }
+    const entryScript = path.resolve(import.meta.dirname, '..', '..', 'bin', 'besra.js');
+    if (!fs.existsSync(entryScript)) return;
+    fs.mkdirSync(path.dirname(stampPath), { recursive: true });
+    fs.writeFileSync(stampPath, String(Date.now()), 'utf8');
+    const child = spawn(process.execPath, [entryScript, 'sync'], {
+      cwd: repoRoot,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+  } catch {
+    // never block or fail SessionStart hook
   }
 }
 
@@ -253,11 +299,14 @@ function clampUtf8(text: string, maxBytes: number): string {
 
 export async function buildTurnZeroSnapshot(
   workspaceRoot: string,
-  opts?: { env?: NodeJS.ProcessEnv; maxBytes?: number },
+  opts?: { env?: NodeJS.ProcessEnv; maxBytes?: number; disableShadowSync?: boolean },
 ): Promise<string> {
   const env = opts?.env ?? process.env;
   const root = normalizeRepoRoot(workspaceRoot);
-  const { summary: indexSummary, docFiles, hubs } = await readExistingIndexSummary(root, env);
+  const { summary: indexSummary, docFiles, hubs, savedHead } = await readExistingIndexSummary(root, env);
+  if (!opts?.disableShadowSync) {
+    maybeSpawnShadowSync(root, savedHead, env);
+  }
   const treeLine = readTopLevelTree(root);
   const manifestLine = formatSessionManifestLine(extractRuntimeManifest(root));
   const handoffLine = readHandoffCompactLine(root);

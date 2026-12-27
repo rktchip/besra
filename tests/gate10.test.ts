@@ -310,7 +310,7 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.ok(rgRes.text.includes('ts/src/dto/deal.ts'), rgRes.text);
   });
 
-  it('installs Antigravity as a native plugin bundle (4 eager core tools, SessionStart hook, rules) without repo AGENTS.md', async () => {
+  it('installs Antigravity as a native plugin bundle (5 eager tools, SessionStart hook, rules) without repo AGENTS.md', async () => {
     const repo = makeTempDir('besra-g10-agy-');
     const home = makeTempDir('besra-g10-agy-home-');
     const env = { ...process.env, BESRA_HOME_OVERRIDE: home, BESRA_DATA_DIR: makeTempDir('besra-g10-agy-data-') };
@@ -325,9 +325,9 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     const tools = mcpCfg.mcpServers.besra.tools as Record<string, { eager?: boolean }>;
     assert.equal(tools.arch_map?.eager, true);
     assert.equal(tools.batch_search?.eager, true);
+    assert.equal(tools.read_slices?.eager, true, 'read_slices is eager on Antigravity');
     assert.equal(tools.apply_edits?.eager, true);
     assert.equal(tools.run_checks?.eager, true);
-    assert.equal('read_slices' in tools, false, 'read_slices must stay lazy on Antigravity');
 
     const hooksCfg = JSON.parse(fs.readFileSync(path.join(pluginDir, 'hooks.json'), 'utf8'));
     const ss = hooksCfg['besra-session-start']?.SessionStart;
@@ -519,7 +519,7 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.ok(synced.some((a) => a.path === path.join(pluginDir, 'rules', 'AGENTS.md') && a.action === 'created'));
     const nextPluginMcp = JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp_config.json'), 'utf8'));
     assert.ok(nextPluginMcp.mcpServers.besra.args.includes('--readonly'));
-    assert.equal('read_slices' in nextPluginMcp.mcpServers.besra.tools, false);
+    assert.equal(nextPluginMcp.mcpServers.besra.tools.read_slices?.eager, true);
     const legacyMcp = JSON.parse(fs.readFileSync(path.join(agyDir, 'mcp_config.json'), 'utf8'));
     assert.equal('besra' in legacyMcp.mcpServers, false);
     assert.ok('other' in legacyMcp.mcpServers);

@@ -3,7 +3,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { openRepoStore, type BesraStore } from '../adapters/sqlite-store.js';
-import { probeRustKernel, runTsJsPrePassWithRustKernel, tryExtractWithRustKernel } from '../adapters/rust-kernel.js';
+import {
+  probeRustKernel,
+  runTsJsPrePassWithRustKernel,
+  tryExtractBatchWithRustKernel,
+  tryExtractWithRustKernel,
+} from '../adapters/rust-kernel.js';
 import { loadBesraConfig, resolveEffectiveFastKernel } from './config.js';
 import {
   detectFileLang,
@@ -276,7 +281,67 @@ function getGitDirtyPaths(repoRoot: string, bypassCache = false): { head: string
   }
 }
 
-const INDEX_SCHEMA_VERSION = '8';
+const BATCH_SKIP_LANGS = new Set<SupportedLang>([
+  'ts',
+  'markdown',
+  'sql',
+  'prisma',
+  'openapi',
+  'graphql',
+  'vue',
+  'svelte',
+  'gradle',
+  'manifest',
+  'terraform',
+  'compose',
+]);
+
+function applyCommonFilePostPass(
+  record: ExtractedFileRecord,
+  lang: SupportedLang,
+  source: string,
+): ExtractedFileRecord {
+  if (lang !== 'markdown' && lang !== 'openapi' && lang !== 'graphql' && lang !== 'manifest') {
+    const tags = extractInlineDocTags(source);
+    for (const tag of tags) {
+      record.edges.push({ toFqn: `doc:${tag.target}`, kind: 'documents', confidence: 'extracted', line: tag.line });
+    }
+    const extraHygiene: ExtractedHygieneIssue[] = [
+      ...detectPolyglotSwallowedErrors(lang, source),
+      ...findUnreasonedSuppressions(source).map((s) => ({
+        kind: 'unreasoned_suppression' as const,
+        line: s.line,
+        snippet: s.snippet,
+      })),
+    ];
+    if (extraHygiene.length > 0) {
+      record.hygieneIssues = [...(record.hygieneIssues ?? []), ...extraHygiene];
+    }
+  }
+  return record;
+}
+
+function getGitChangedSinceCommit(repoRoot: string, fromHead: string, toHead: string): string[] | null {
+  try {
+    const raw = execFileSync('git', ['-C', repoRoot, 'diff', '--name-only', '--no-renames', fromHead, toHead], {
+      encoding: 'utf8',
+      timeout: 1500,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const paths = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim().replaceAll('\\', '/'))
+      .filter(Boolean);
+    if (paths.length > 500) return null;
+    return paths;
+  } catch {
+    return null;
+  }
+}
+
+const INDEX_SCHEMA_VERSION = '9';
 // WASM kernel version stamp. Bump when the parsing modules (web-tree-sitter,
 // @repomix/tree-sitter-wasms, @lumis-sh/wasm-sql) are updated so the index
 // kernel_signature changes and sync recommends `init --force` to rebuild.
@@ -416,6 +481,8 @@ async function ensureRepoSyncedImpl(
 
   if (storedStats.size === 0 || forceFullRebuild) {
     strategy = 'cold';
+    const coldGit = getGitDirtyPaths(repoRoot, Boolean(opts?.force));
+    if (coldGit) gitHeadToSave = coldGit.head;
     const prevKeys = [...storedStats.keys()];
     if (forceFullRebuild) {
       storedStats.clear();
@@ -446,11 +513,16 @@ async function ensureRepoSyncedImpl(
   } else {
     const gitState = getGitDirtyPaths(repoRoot, Boolean(opts?.force));
     const savedHead = store.getMeta('git_head');
-    if (gitState && savedHead === gitState.head) {
+    const diffSinceSaved =
+      gitState && savedHead && savedHead !== gitState.head
+        ? getGitChangedSinceCommit(repoRoot, savedHead, gitState.head)
+        : null;
+    if (gitState && (savedHead === gitState.head || diffSinceSaved !== null)) {
       strategy = 'git';
       gitHeadToSave = gitState.head;
+      const candidates = diffSinceSaved !== null ? [...diffSinceSaved, ...gitState.dirtyPaths] : gitState.dirtyPaths;
       const seen = new Set<string>();
-      for (const rel of gitState.dirtyPaths) {
+      for (const rel of candidates) {
         if (seen.has(rel) || isIgnoredRelPath(rel, cfg.ignore)) continue;
         if (!detectFileLang(rel)) continue;
         seen.add(rel);
@@ -509,12 +581,7 @@ async function ensureRepoSyncedImpl(
   const parseTotal = toReparse.length;
   let parseDone = 0;
   let lastProgressAt = 0;
-  for (const rel of toReparse) {
-    const rec = await extractOneFile(repoRoot, rel, {
-      fastKernel: useFastKernel,
-      forceWasm: opts?.forceWasm,
-      env: opts?.env,
-    });
+  const emitParseProgress = (rel: string): void => {
     parseDone++;
     if (opts?.onProgress && parseTotal > 0) {
       const now = performance.now();
@@ -523,14 +590,92 @@ async function ensureRepoSyncedImpl(
         opts.onProgress({ phase: 'parse', current: parseDone, total: parseTotal, label: rel });
       }
     }
-    if (rec) {
-      if (!forceFullRebuild) {
-        const prev = storedStats.get(rel);
-        if (prev && prev.contentHash === rec.contentHash && prev.mtimeMs === rec.mtimeMs && prev.byteSize === rec.byteSize) {
+  };
+  const pushIfChanged = (rel: string, rec: ExtractedFileRecord | null): void => {
+    if (!rec) return;
+    if (!forceFullRebuild) {
+      const prev = storedStats.get(rel);
+      if (prev && prev.contentHash === rec.contentHash && prev.mtimeMs === rec.mtimeMs && prev.byteSize === rec.byteSize) {
+        return;
+      }
+    }
+    records.push(rec);
+  };
+
+  if (useFastKernel && !opts?.forceWasm && toReparse.length >= 8) {
+    const CHUNK_SIZE = 64;
+    for (let i = 0; i < toReparse.length; i += CHUNK_SIZE) {
+      const slice = toReparse.slice(i, i + CHUNK_SIZE);
+      const batchInput: Array<{
+        relPath: string;
+        source: string;
+        stat: { mtimeMs: number; byteSize: number };
+        lang: SupportedLang;
+      }> = [];
+      const fallbackItems: Array<{ rel: string; source: string; meta: { mtimeMs: number; byteSize: number }; lang: SupportedLang }> = [];
+      for (const rel of slice) {
+        const lang = detectFileLang(rel);
+        if (!lang) {
+          emitParseProgress(rel);
           continue;
         }
+        const abs = path.join(repoRoot, rel);
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(abs);
+          if (!st.isFile()) {
+            emitParseProgress(rel);
+            continue;
+          }
+        } catch {
+          emitParseProgress(rel);
+          continue;
+        }
+        const source = fs.readFileSync(abs, 'utf8');
+        const meta = { mtimeMs: Math.trunc(st.mtimeMs), byteSize: st.size };
+        if (BATCH_SKIP_LANGS.has(lang)) {
+          fallbackItems.push({ rel, source, meta, lang });
+        } else {
+          batchInput.push({ relPath: rel, source, stat: meta, lang });
+        }
       }
-      records.push(rec);
+
+      const batchRecords = tryExtractBatchWithRustKernel(repoRoot, batchInput, {
+        fastKernel: useFastKernel,
+        forceWasm: opts?.forceWasm,
+        env: opts?.env,
+      });
+
+      for (const item of batchInput) {
+        const hit = batchRecords.get(item.relPath);
+        if (hit) {
+          applyCommonFilePostPass(hit, item.lang, item.source);
+          pushIfChanged(item.relPath, hit);
+          emitParseProgress(item.relPath);
+        } else {
+          fallbackItems.push({ rel: item.relPath, source: item.source, meta: item.stat, lang: item.lang });
+        }
+      }
+
+      for (const fb of fallbackItems) {
+        const rec = await extractOneFileFromSource(repoRoot, fb.rel, fb.source, fb.meta, {
+          fastKernel: useFastKernel,
+          forceWasm: opts?.forceWasm,
+          env: opts?.env,
+        });
+        pushIfChanged(fb.rel, rec);
+        emitParseProgress(fb.rel);
+      }
+    }
+  } else {
+    for (const rel of toReparse) {
+      const rec = await extractOneFile(repoRoot, rel, {
+        fastKernel: useFastKernel,
+        forceWasm: opts?.forceWasm,
+        env: opts?.env,
+      });
+      pushIfChanged(rel, rec);
+      emitParseProgress(rel);
     }
   }
 
@@ -548,7 +693,9 @@ async function ensureRepoSyncedImpl(
     }
   }
 
-  if (toDelete.length > 0) {
+  if (forceFullRebuild) {
+    store.clearForFullRebuild();
+  } else if (toDelete.length > 0) {
     store.deleteFiles(toDelete);
   }
   let upsertedIds: number[] = [];
@@ -635,6 +782,7 @@ export async function syncTouchedFiles(
   const toDelete: string[] = [];
   const records: ExtractedFileRecord[] = [];
 
+  const useFastKernel = opts?.forceWasm ? false : resolveEffectiveFastKernel(undefined, repoRoot, opts?.env);
   for (const rel of unique) {
     const abs = path.join(repoRoot, rel);
     if (!fs.existsSync(abs)) {
@@ -642,8 +790,8 @@ export async function syncTouchedFiles(
       continue;
     }
     const rec = await extractOneFile(repoRoot, rel, {
-      fastKernel: false,
-      forceWasm: opts?.forceWasm ?? true,
+      fastKernel: useFastKernel,
+      forceWasm: opts?.forceWasm,
       env: opts?.env,
     });
     if (rec) records.push(rec);
@@ -670,7 +818,7 @@ export async function syncTouchedFiles(
     deleted: toDelete.length,
     skipped: false,
     strategy: 'touched',
-    engine: 'pure WASM',
+    engine: useFastKernel && probeRustKernel(opts?.env).available ? 'Rust kernel' : 'pure WASM',
     durationMs: Math.round((performance.now() - t0) * 10) / 10,
   };
 }

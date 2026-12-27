@@ -31,6 +31,26 @@ export function splitIdentifierTokens(raw: string, maxChars = 3072): string {
   return out.join(' ');
 }
 
+const NOISE_CALL_TARGETS = new Set<string>([
+  'push', 'push_back', 'emplace_back', 'pop', 'pop_back', 'size', 'len', 'length',
+  'empty', 'is_empty', 'begin', 'end', 'cbegin', 'cend', 'c_str', 'data', 'get',
+  'set', 'at', 'front', 'back', 'clear', 'reserve', 'resize', 'insert', 'erase',
+  'find', 'count', 'contains', 'to_string', 'toString', 'clone', 'copy', 'unwrap',
+  'unwrap_or', 'expect', 'ok', 'err', 'some', 'none', 'is_some', 'is_none', 'is_ok',
+  'is_err', 'map', 'filter', 'reduce', 'forEach', 'flatMap', 'slice', 'splice',
+  'concat', 'join', 'split', 'trim', 'toLowerCase', 'toUpperCase', 'startsWith',
+  'endsWith', 'includes', 'indexOf', 'replace', 'match', 'test', 'has', 'keys',
+  'values', 'entries', 'from', 'into', 'as_ref', 'as_str', 'as_bytes', 'iter',
+  'into_iter', 'collect', 'next', 'move', 'forward', 'min', 'max', 'abs', 'floor',
+  'ceil', 'round', 'sqrt', 'pow', 'clamp', 'swap', 'sort', 'printf', 'fprintf',
+  'snprintf', 'sprintf', 'memcpy', 'memset', 'memmove', 'memcmp', 'malloc', 'free',
+  'calloc', 'realloc', 'assert', 'static_assert', 'make_shared', 'make_unique',
+  'make_pair', 'make_tuple', 'log', 'warn', 'error', 'info', 'debug', 'trace',
+  'format', 'println', 'eprintln', 'print', 'write', 'writeln', 'vec', 'str', 'int',
+  'float', 'bool', 'list', 'dict', 'tuple', 'range', 'enumerate', 'zip', 'isinstance',
+  'getattr', 'setattr', 'hasattr', 'append', 'extend',
+]);
+
 export interface StoredFileStat {
   id: number;
   relPath: string;
@@ -93,6 +113,7 @@ export class BesraStore {
     if (!symColNames.has('const_value')) {
       this.db.exec('ALTER TABLE symbols ADD COLUMN const_value TEXT;');
     }
+    this.db.exec('DROP INDEX IF EXISTS idx_edges_from_file; DROP INDEX IF EXISTS idx_edges_to_file; DROP INDEX IF EXISTS idx_edges_kind;');
     this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('repo_root', ?)").run(this.repoRoot);
     this.backfillIntentFtsIfEmpty();
   }
@@ -252,13 +273,21 @@ export class BesraStore {
 
   upsertFiles(records: readonly ExtractedFileRecord[], onProgress?: (done: number, total: number) => void): number[] {
     if (records.length === 0) return [];
+    const dedupedByPath = new Map<string, ExtractedFileRecord>();
+    for (const rec of records) dedupedByPath.set(rec.relPath, rec);
+    const uniqueRecords = [...dedupedByPath.values()];
     const upsertedFileIds: number[] = [];
 
     const findFileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
-    const delFtsStmt = this.db.prepare('DELETE FROM symbols_fts WHERE file_id = ?');
-    const delDocFtsStmt = this.db.prepare('DELETE FROM doc_sections_fts WHERE file_id = ?');
-    const delIntentFtsStmt = this.db.prepare('DELETE FROM intent_fts WHERE file_id = ?');
-    const delFileStmt = this.db.prepare('DELETE FROM files WHERE id = ?');
+    const existingIds: number[] = [];
+    for (const rec of uniqueRecords) {
+      const existing = findFileStmt.get(rec.relPath) as { id: number } | undefined;
+      if (existing) existingIds.push(Number(existing.id));
+    }
+    if (existingIds.length > 0) {
+      this.deleteFileIdsFast(existingIds);
+    }
+
     const insFileStmt = this.db.prepare(
       'INSERT INTO files (rel_path, lang, mtime_ms, byte_size, content_hash, loc, layer, parse_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     );
@@ -301,16 +330,9 @@ export class BesraStore {
 
     this.transaction(() => {
       let ri = 0;
-      for (const rec of records) {
+      for (const rec of uniqueRecords) {
         ri++;
-        if (onProgress && (ri % 50 === 0 || ri === records.length)) onProgress(ri, records.length);
-        const existing = findFileStmt.get(rec.relPath) as { id: number } | undefined;
-        if (existing) {
-          delFtsStmt.run(Number(existing.id));
-          delDocFtsStmt.run(Number(existing.id));
-          delIntentFtsStmt.run(Number(existing.id));
-          delFileStmt.run(Number(existing.id));
-        }
+        if (onProgress && (ri % 50 === 0 || ri === uniqueRecords.length)) onProgress(ri, uniqueRecords.length);
 
         const fileRes = insFileStmt.run(
           rec.relPath,
@@ -392,12 +414,22 @@ export class BesraStore {
           );
         }
 
+        const localSymNames = new Set(rec.symbols.map((s) => s.name));
+        const seenEdges = new Set<string>();
         for (const edge of rec.edges) {
           const fromSymId = edge.fromSymbolFqn ? (symbolIdByFqn.get(edge.fromSymbolFqn) ?? null) : null;
+          const target = edge.toFqPath ?? edge.toFqn;
+          if (edge.kind === 'calls' && !edge.toFqPath) {
+            const bare = target.split(/::|\./).pop() ?? target;
+            if (NOISE_CALL_TARGETS.has(bare) && !localSymNames.has(bare)) continue;
+          }
+          const edgeKey = `${fromSymId ?? ''}\u0000${target}\u0000${edge.kind}`;
+          if (seenEdges.has(edgeKey)) continue;
+          seenEdges.add(edgeKey);
           insEdgeStmt.run(
             fileId,
             fromSymId,
-            edge.toFqPath ?? edge.toFqn,
+            target,
             edge.kind,
             edge.confidence ?? 'extracted',
             edge.line,
@@ -475,25 +507,77 @@ export class BesraStore {
     return upsertedFileIds;
   }
 
+  clearForFullRebuild(): void {
+    const toggledFk = this.txDepth === 0;
+    if (toggledFk) this.db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      this.transaction(() => {
+        this.db.exec(`
+          DELETE FROM edges;
+          DELETE FROM symbols;
+          DELETE FROM entities;
+          DELETE FROM entity_relations;
+          DELETE FROM loop_io_sites;
+          DELETE FROM doc_sections;
+          DELETE FROM call_sites;
+          DELETE FROM hygiene_issues;
+          DELETE FROM reexports;
+          DELETE FROM communities;
+          DELETE FROM symbols_fts;
+          DELETE FROM doc_sections_fts;
+          DELETE FROM intent_fts;
+          DELETE FROM files;
+        `);
+      });
+    } finally {
+      if (toggledFk) this.db.exec('PRAGMA foreign_keys = ON;');
+    }
+    this.checkpoint();
+    this.vacuum();
+  }
+
+  private deleteFileIdsFast(fileIds: readonly number[]): void {
+    const uniqIds = [...new Set(fileIds)];
+    if (uniqIds.length === 0) return;
+    const toggledFk = this.txDepth === 0;
+    if (toggledFk) this.db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      this.transaction(() => {
+        const CHUNK = 200;
+        for (let i = 0; i < uniqIds.length; i += CHUNK) {
+          const chunk = uniqIds.slice(i, i + CHUNK);
+          const ph = chunk.map(() => '?').join(',');
+          this.db.prepare(`DELETE FROM edges WHERE from_file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`UPDATE edges SET to_file_id = NULL, to_symbol_id = NULL WHERE to_file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM symbols WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM entities WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM entity_relations WHERE source_file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM loop_io_sites WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM doc_sections WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM call_sites WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM hygiene_issues WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM reexports WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM communities WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM symbols_fts WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM doc_sections_fts WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM intent_fts WHERE file_id IN (${ph})`).run(...chunk);
+          this.db.prepare(`DELETE FROM files WHERE id IN (${ph})`).run(...chunk);
+        }
+      });
+    } finally {
+      if (toggledFk) this.db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
   deleteFiles(relPaths: readonly string[]): void {
     if (relPaths.length === 0) return;
     const findFileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
-    const delFtsStmt = this.db.prepare('DELETE FROM symbols_fts WHERE file_id = ?');
-    const delDocFtsStmt = this.db.prepare('DELETE FROM doc_sections_fts WHERE file_id = ?');
-    const delIntentFtsStmt = this.db.prepare('DELETE FROM intent_fts WHERE file_id = ?');
-    const delFileStmt = this.db.prepare('DELETE FROM files WHERE id = ?');
-
-    this.transaction(() => {
-      for (const rel of relPaths) {
-        const existing = findFileStmt.get(rel) as { id: number } | undefined;
-        if (existing) {
-          delFtsStmt.run(Number(existing.id));
-          delDocFtsStmt.run(Number(existing.id));
-          delIntentFtsStmt.run(Number(existing.id));
-          delFileStmt.run(Number(existing.id));
-        }
-      }
-    });
+    const existingIds: number[] = [];
+    for (const rel of relPaths) {
+      const existing = findFileStmt.get(rel) as { id: number } | undefined;
+      if (existing) existingIds.push(Number(existing.id));
+    }
+    this.deleteFileIdsFast(existingIds);
   }
 
   /**

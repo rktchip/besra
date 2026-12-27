@@ -23,6 +23,7 @@ mod tsjs;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use rayon::prelude::*;
 
 #[napi(object)]
 pub struct ExtractBuffers {
@@ -124,4 +125,52 @@ pub fn extract_besra_file(
     let (out, tree) = run_raw_extract_with_tree(&file_path, &prepared, &language).map_err(Error::from_reason)?;
     besra_signals::enrich_from_emit(&file_path, &content, &language, out, &tree, &prepared, is_cuda)
         .map_err(Error::from_reason)
+}
+
+#[napi(object)]
+pub struct BatchFileInput {
+    pub file_path: String,
+    pub content: String,
+    pub language: String,
+}
+
+#[napi(object)]
+pub struct BatchFileOutput {
+    pub file_path: String,
+    pub result: Option<besra_signals::BesraExtractResult>,
+    pub error: Option<String>,
+}
+
+#[napi]
+pub fn extract_besra_batch(files: Vec<BatchFileInput>) -> Vec<BatchFileOutput> {
+    files
+        .into_par_iter()
+        .map(|item| {
+            let (prepared, is_cuda) =
+                besra_signals::prepare_cuda_if_needed(&item.file_path, &item.content, &item.language);
+            match run_raw_extract_with_tree(&item.file_path, &prepared, &item.language)
+                .and_then(|(out, tree)| {
+                    besra_signals::enrich_from_emit(
+                        &item.file_path,
+                        &item.content,
+                        &item.language,
+                        out,
+                        &tree,
+                        &prepared,
+                        is_cuda,
+                    )
+                }) {
+                Ok(res) => BatchFileOutput {
+                    file_path: item.file_path,
+                    result: Some(res),
+                    error: None,
+                },
+                Err(err) => BatchFileOutput {
+                    file_path: item.file_path,
+                    result: None,
+                    error: Some(err),
+                },
+            }
+        })
+        .collect()
 }

@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import type { BesraStore } from '../adapters/sqlite-store.js';
 import { computeRepoTreeStamp } from '../checks/engine.js';
 import { packCardSections, type CardSection } from '../core/budget.js';
+import { queryCoChangedFiles } from '../core/cochange.js';
 import { detectRepoStacks } from '../core/config.js';
 import { isSecretEnvFile, resolveSafeRepoPath } from '../core/paths.js';
 import { getCachedActiveProviders } from '../extractors/entities/registry.js';
@@ -2043,7 +2044,7 @@ export function queryFileSkeleton(
   );
 }
 
-function queryDirectCallers(
+export function queryDirectCallers(
   store: BesraStore,
   fileId: number,
   limit = 8,
@@ -2182,6 +2183,7 @@ export function queryAuto(
     const maxFilesDefault = 5;
     const whyDocs = queryWhyDocs(store, [Number(fRow.id)], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], maxFilesDefault, 110);
     const linkedTests = queryLinkedTests(store, [Number(fRow.id)], [fRow.rel_path], [path.basename(fRow.rel_path, path.extname(fRow.rel_path))], [], 3);
+    const coChanged = queryCoChangedFiles(store, repoRoot, fRow.rel_path, 4);
     const warnings = fRow.parse_error ? [`- [incomplete_parse] ${fRow.parse_error}; symbol list may omit definitions`] : [];
     return packCardSections(
       `# Besra Auto: ${fRow.rel_path} (${fRow.lang}, ${fRow.loc}L, ${fRow.layer})`,
@@ -2191,6 +2193,7 @@ export function queryAuto(
         { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
         { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
         { heading: 'Linked Tests', priority: 2, minLines: 0, lines: linkedTests },
+        { heading: 'Co-Changed Files', priority: 2, minLines: 0, lines: coChanged.map((c) => `- ${c.relPath} (${c.count} co-commits)`) },
       ],
       maxBytes,
     );
@@ -2255,6 +2258,21 @@ export function queryAuto(
       .all(symId, fileId) as Array<{ line: number; io_kind: string; snippet: string }>;
     const whyDocs = queryWhyDocs(store, [fileId], [symHit.name], [], 5, 110);
     const linkedTests = queryLinkedTests(store, [fileId], [symHit.rel_path], [symHit.name], [], 3);
+    const sourceLines: string[] = [];
+    const span = symHit.end_line - symHit.start_line + 1;
+    if (symHit.start_line >= 1 && span >= 1 && span <= 35 && !isSecretEnvFile(symHit.rel_path)) {
+      try {
+        const abs = resolveSafeRepoPath(repoRoot, symHit.rel_path);
+        const rawLines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+        const endLn = Math.min(symHit.end_line, rawLines.length);
+        for (let ln = symHit.start_line; ln <= endLn; ln++) {
+          const line = (rawLines[ln - 1] ?? '').slice(0, 120);
+          sourceLines.push(`L${ln}: ${line}`);
+        }
+      } catch {
+        // omit source on read failure
+      }
+    }
     return packCardSections(
       `# Besra Auto: ${symHit.name} (${symHit.kind} @ ${symHit.rel_path}:${symHit.start_line}-${symHit.end_line})`,
       [
@@ -2280,6 +2298,7 @@ export function queryAuto(
         },
         { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
         { heading: 'Linked Tests', priority: 2, minLines: 0, lines: linkedTests },
+        { heading: 'Source', priority: 2, minLines: 0, lines: sourceLines },
       ],
       maxBytes,
     );
@@ -2479,6 +2498,18 @@ export function queryImpact(
   }
   const linkedTests = hopSortedTests.slice(0, 5);
   const whyDocs = queryWhyDocs(store, nearIds, [q], seedEntityNorms, 3, 88);
+  const coChangeLines: string[] = [];
+  if (seedFileIds.length === 1) {
+    const seedRel = fileInfo.get(seedFileIds[0]!)?.relPath;
+    if (seedRel) {
+      const visitedPaths = new Set([...visitedFiles].map((id) => fileInfo.get(id)?.relPath).filter(Boolean));
+      for (const cc of queryCoChangedFiles(store, repoRoot, seedRel, 6)) {
+        if (visitedPaths.has(cc.relPath)) continue;
+        coChangeLines.push(`- ${cc.relPath} (${cc.count} co-commits)`);
+        if (coChangeLines.length >= 4) break;
+      }
+    }
+  }
 
   return packCardSections(
     `# Besra Impact: ${q} (${allIds.length} files in blast radius)`,
@@ -2487,6 +2518,7 @@ export function queryImpact(
       { heading: 'Affected Tests', priority: 1, minLines: linkedTests.length > 0 ? 1 : 0, lines: linkedTests },
       { heading: 'God Node Risks', priority: 2, minLines: riskLines.length > 0 ? 1 : 0, lines: riskLines },
       { heading: 'Transitive Impact (Hop 2-3)', priority: 2, minLines: 0, lines: transLines },
+      { heading: 'Git Co-Change Coupling', priority: 2, minLines: 0, lines: coChangeLines },
       { heading: 'Affected Docs', priority: 3, minLines: 0, lines: whyDocs },
     ],
     maxBytes,

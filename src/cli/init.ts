@@ -348,6 +348,7 @@ function writeAntigravityPlugin(
         tools: {
           arch_map: { eager: true },
           batch_search: { eager: true },
+          read_slices: { eager: true },
           ...(isReadOnly ? {} : { apply_edits: { eager: true } }),
           run_checks: { eager: true },
         },

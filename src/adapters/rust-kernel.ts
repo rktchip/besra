@@ -143,6 +143,9 @@ interface KernelContractInfo {
 interface NativeKernelModule {
   extractFile(filePath: string, content: string, language: string): KernelBuffers;
   extractBesraFile?(filePath: string, content: string, language: string): BesraNativeResult;
+  extractBesraBatch?(
+    files: Array<{ filePath: string; content: string; language: string }>,
+  ): Array<{ filePath: string; result?: BesraNativeResult | null; error?: string | null }>;
   contractInfo(): KernelContractInfo;
 }
 
@@ -657,6 +660,232 @@ function applyPythonPostPass(
   return { entities, entityRelations: ormResult.entityRelations, callSites, reexports };
 }
 
+function buildRecordFromNativeResult(
+  repoRoot: string,
+  relPath: string,
+  source: string,
+  stat: { mtimeMs: number; byteSize: number },
+  lang: SupportedLang,
+  rich: BesraNativeResult,
+): ExtractedFileRecord | null {
+  if (rich.parseError && !rich.isCuda && lang !== 'c' && lang !== 'cpp') {
+    return null;
+  }
+
+  const symbols: ExtractedSymbol[] = rich.symbols.map((s) => ({
+    fqn: s.fqn,
+    name: s.name,
+    kind: mapKernelKind(s.kind),
+    signature: s.signature,
+    startLine: s.startLine,
+    endLine: s.endLine,
+    isExported: s.isExported,
+    loc: Math.max(1, s.loc),
+    bodyHash: s.bodyHash ?? undefined,
+    normAstHash: s.normAstHash ?? undefined,
+    shingles: s.shingles && s.shingles.length > 0 ? s.shingles : undefined,
+    lshBands: s.lshBands ?? undefined,
+    constValue: s.constValue ?? undefined,
+    paramSpec: s.paramSpec
+      ? ({
+          params: s.paramSpec.params,
+          minArgs: s.paramSpec.minArgs,
+          maxArgs: s.paramSpec.maxArgs ?? null,
+          hasKwargs: s.paramSpec.hasKwargs,
+        } satisfies SymbolParamSpec)
+      : undefined,
+  }));
+
+  const edges: ExtractedEdge[] = [];
+  const absFile = path.resolve(repoRoot, relPath);
+  if (rich.includes.length > 0 && (lang === 'c' || lang === 'cpp')) {
+    for (const inc of rich.includes) {
+      const target = resolveLocalInclude(repoRoot, absFile, inc.path);
+      if (target && target !== relPath) {
+        edges.push({ toFqPath: target, toFqn: inc.path, kind: 'imports', confidence: 'extracted', line: inc.line });
+      }
+    }
+  }
+
+  for (const e of rich.edges) {
+    const mapped = mapEdgeKind(e.kind);
+    if (!mapped) continue;
+    if (mapped === 'imports' && (lang === 'c' || lang === 'cpp' || lang === 'python')) continue;
+
+    if (mapped === 'imports') {
+      let resolved: string | null = null;
+      if (lang === 'go') resolved = resolveGoImport(repoRoot, absFile, e.toFqn.replace(/^"|"$/g, ''));
+      else if (lang === 'rust') resolved = resolveRustUsePath(repoRoot, absFile, e.toFqn);
+      else if (lang === 'csharp') resolved = resolveCsUsing(repoRoot, absFile, e.toFqn);
+      else if (lang === 'php') resolved = resolvePsr4Class(repoRoot, absFile, e.toFqn);
+      else if (lang === 'js') resolved = resolveTsImport(repoRoot, absFile, e.toFqn.replace(/^['"]|['"]$/g, ''));
+      if (resolved && resolved !== relPath) {
+        edges.push({ toFqPath: resolved, toFqn: e.toFqn, kind: 'imports', confidence: 'extracted', line: Math.max(1, e.line) });
+      } else {
+        edges.push({ toFqn: e.toFqn, kind: 'imports', confidence: 'extracted', line: Math.max(1, e.line) });
+      }
+      continue;
+    }
+
+    edges.push({
+      fromSymbolFqn:
+        e.fromSymbolFqn && lang === 'python' && !e.fromSymbolFqn.includes('#')
+          ? `${relPath}#${e.fromSymbolFqn}`
+          : e.fromSymbolFqn ?? undefined,
+      toFqn: e.toFqn,
+      kind: mapped,
+      confidence: 'extracted',
+      line: Math.max(1, e.line),
+    });
+  }
+
+  let entities: ExtractedEntity[] = [];
+  let entityRelations: ExtractedEntityRelation[] = [];
+  let callSites: ExtractedCallSite[] = [];
+  let reexports: ExtractedReexport[] = [];
+
+  if (lang === 'python') {
+    const pyPost = applyPythonPostPass(repoRoot, relPath, source, symbols, edges, rich.callSites);
+    entities = pyPost.entities;
+    entityRelations = pyPost.entityRelations;
+    callSites = pyPost.callSites;
+    reexports = pyPost.reexports;
+  } else if (lang === 'csharp') {
+    if (hasEfCoreMarkers(source)) {
+      const ef = extractEfCoreEntities(relPath, source);
+      entities = ef.entities;
+      entityRelations = ef.entityRelations;
+    }
+    if (entities.length === 0) {
+      entities = extractBraceDtoEntities(
+        source,
+        /\b(?:public|internal)?\s*(?:sealed\s+)?(?:partial\s+)?(?:record|struct|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\{/,
+        /^(?:public|internal)?\s*([A-Za-z_][A-Za-z0-9_<>,?]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/,
+      ).map((e) => ({
+        ...e,
+        fields: e.fields.map((f) => ({ name: f.type, type: f.name, required: f.required })),
+      }));
+    }
+  } else if (lang === 'go') {
+    entities = extractBraceDtoEntities(
+      source,
+      /^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\s*\{/,
+      /^([A-Za-z_][A-Za-z0-9_]*)\s+([*[\]A-Za-z0-9_.]+)(?:\s+`[^`]*`)?$/,
+    );
+  } else if (lang === 'rust') {
+    entities = extractBraceDtoEntities(
+      source,
+      /^(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/,
+      /^(?:pub(?:\([^)]*\))?\s+)?([a-z_][A-Za-z0-9_]*)\s*:\s*([^,]+),?$/,
+    );
+    // Rust `mod foo;` module edges
+    const lines = source.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const modM = /^(?:pub\s+)?mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;/.exec(lines[i]!.trim());
+      if (modM?.[1]) {
+        const modTarget = resolveRustUsePath(repoRoot, absFile, `use self::${modM[1]};`);
+        if (modTarget) {
+          edges.push({ toFqPath: modTarget, toFqn: `mod ${modM[1]}`, kind: 'imports', confidence: 'extracted', line: i + 1 });
+        }
+      }
+    }
+  }
+
+  const loopIoSites: ExtractedLoopIo[] = rich.loopIoSites.map((io) => ({
+    symbolFqn:
+      io.symbolFqn && lang === 'python' && !io.symbolFqn.includes('#')
+        ? `${relPath}#${io.symbolFqn}`
+        : io.symbolFqn ?? undefined,
+    line: io.line,
+    ioKind:
+      io.ioKind === 'http' || io.ioKind === 'orm_lazy' || io.ioKind === 'llm'
+        ? io.ioKind
+        : 'db_query',
+    snippet: io.snippet,
+  }));
+
+  const hygieneIssues: ExtractedHygieneIssue[] = rich.hygieneIssues.map((h) => ({
+    kind:
+      h.kind === 'unreasoned_suppression' || h.kind === 'env_key' || h.kind === 'client_server_leak'
+        ? h.kind
+        : 'swallowed_error',
+    line: h.line,
+    snippet: h.snippet,
+  }));
+
+  return {
+    relPath,
+    lang,
+    mtimeMs: stat.mtimeMs,
+    byteSize: stat.byteSize,
+    contentHash: sha1Hex(source),
+    loc: countLines(source),
+    layer: inferLayer(relPath),
+    parseError: rich.parseError ?? null,
+    symbols,
+    edges,
+    entities,
+    entityRelations,
+    loopIoSites,
+    callSites: callSites.length > 0 ? callSites : undefined,
+    hygieneIssues: hygieneIssues.length > 0 ? hygieneIssues : undefined,
+    reexports: reexports.length > 0 ? reexports : undefined,
+  };
+}
+
+export function tryExtractBatchWithRustKernel(
+  repoRoot: string,
+  items: ReadonlyArray<{
+    relPath: string;
+    source: string;
+    stat: { mtimeMs: number; byteSize: number };
+    lang: SupportedLang;
+  }>,
+  opts: { fastKernel?: boolean; forceWasm?: boolean; env?: NodeJS.ProcessEnv },
+): Map<string, ExtractedFileRecord> {
+  const out = new Map<string, ExtractedFileRecord>();
+  if (items.length === 0 || !opts.fastKernel || opts.forceWasm) return out;
+  const loaded = loadKernelCached(opts.env);
+  if (!loaded.mod || typeof loaded.mod.extractBesraBatch !== 'function') return out;
+
+  const eligible: Array<{
+    item: (typeof items)[number];
+    kLang: string;
+  }> = [];
+  for (const item of items) {
+    if (!canRouteToRustKernel(item.lang, item.source, opts)) continue;
+    const kLang = mapSupportedLangToKernel(item.relPath, item.lang);
+    if (!kLang) continue;
+    eligible.push({ item, kLang });
+  }
+  if (eligible.length === 0) return out;
+
+  try {
+    const batchResults = loaded.mod.extractBesraBatch(
+      eligible.map((e) => ({ filePath: e.item.relPath, content: e.item.source, language: e.kLang })),
+    );
+    const byPath = new Map<string, { item: (typeof items)[number] }>();
+    for (const e of eligible) byPath.set(e.item.relPath, { item: e.item });
+    for (const res of batchResults) {
+      if (!res?.result || res.error) continue;
+      const hit = byPath.get(res.filePath);
+      if (!hit) continue;
+      const rec = buildRecordFromNativeResult(
+        repoRoot,
+        hit.item.relPath,
+        hit.item.source,
+        hit.item.stat,
+        hit.item.lang,
+        res.result,
+      );
+      if (rec) out.set(hit.item.relPath, rec);
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
 export function tryExtractWithRustKernel(
   repoRoot: string,
   relPath: string,
@@ -674,169 +903,7 @@ export function tryExtractWithRustKernel(
       const kLang = mapSupportedLangToKernel(relPath, lang);
       if (!kLang) return null;
       const rich = loaded.mod.extractBesraFile(relPath, source, kLang);
-      if (rich.parseError && !rich.isCuda && lang !== 'c' && lang !== 'cpp') {
-        return null;
-      }
-
-      const symbols: ExtractedSymbol[] = rich.symbols.map((s) => ({
-        fqn: s.fqn,
-        name: s.name,
-        kind: mapKernelKind(s.kind),
-        signature: s.signature,
-        startLine: s.startLine,
-        endLine: s.endLine,
-        isExported: s.isExported,
-        loc: Math.max(1, s.loc),
-        bodyHash: s.bodyHash ?? undefined,
-        normAstHash: s.normAstHash ?? undefined,
-        shingles: s.shingles && s.shingles.length > 0 ? s.shingles : undefined,
-        lshBands: s.lshBands ?? undefined,
-        constValue: s.constValue ?? undefined,
-        paramSpec: s.paramSpec
-          ? ({
-              params: s.paramSpec.params,
-              minArgs: s.paramSpec.minArgs,
-              maxArgs: s.paramSpec.maxArgs ?? null,
-              hasKwargs: s.paramSpec.hasKwargs,
-            } satisfies SymbolParamSpec)
-          : undefined,
-      }));
-
-      const edges: ExtractedEdge[] = [];
-      const absFile = path.resolve(repoRoot, relPath);
-      if (rich.includes.length > 0 && (lang === 'c' || lang === 'cpp')) {
-        for (const inc of rich.includes) {
-          const target = resolveLocalInclude(repoRoot, absFile, inc.path);
-          if (target && target !== relPath) {
-            edges.push({ toFqPath: target, toFqn: inc.path, kind: 'imports', confidence: 'extracted', line: inc.line });
-          }
-        }
-      }
-
-      for (const e of rich.edges) {
-        const mapped = mapEdgeKind(e.kind);
-        if (!mapped) continue;
-        if (mapped === 'imports' && (lang === 'c' || lang === 'cpp' || lang === 'python')) continue;
-
-        if (mapped === 'imports') {
-          let resolved: string | null = null;
-          if (lang === 'go') resolved = resolveGoImport(repoRoot, absFile, e.toFqn.replace(/^"|"$/g, ''));
-          else if (lang === 'rust') resolved = resolveRustUsePath(repoRoot, absFile, e.toFqn);
-          else if (lang === 'csharp') resolved = resolveCsUsing(repoRoot, absFile, e.toFqn);
-          else if (lang === 'php') resolved = resolvePsr4Class(repoRoot, absFile, e.toFqn);
-          else if (lang === 'js') resolved = resolveTsImport(repoRoot, absFile, e.toFqn.replace(/^['"]|['"]$/g, ''));
-          if (resolved && resolved !== relPath) {
-            edges.push({ toFqPath: resolved, toFqn: e.toFqn, kind: 'imports', confidence: 'extracted', line: Math.max(1, e.line) });
-          } else {
-            edges.push({ toFqn: e.toFqn, kind: 'imports', confidence: 'extracted', line: Math.max(1, e.line) });
-          }
-          continue;
-        }
-
-        edges.push({
-          fromSymbolFqn:
-            e.fromSymbolFqn && lang === 'python' && !e.fromSymbolFqn.includes('#')
-              ? `${relPath}#${e.fromSymbolFqn}`
-              : e.fromSymbolFqn ?? undefined,
-          toFqn: e.toFqn,
-          kind: mapped,
-          confidence: 'extracted',
-          line: Math.max(1, e.line),
-        });
-      }
-
-      let entities: ExtractedEntity[] = [];
-      let entityRelations: ExtractedEntityRelation[] = [];
-      let callSites: ExtractedCallSite[] = [];
-      let reexports: ExtractedReexport[] = [];
-
-      if (lang === 'python') {
-        const pyPost = applyPythonPostPass(repoRoot, relPath, source, symbols, edges, rich.callSites);
-        entities = pyPost.entities;
-        entityRelations = pyPost.entityRelations;
-        callSites = pyPost.callSites;
-        reexports = pyPost.reexports;
-      } else if (lang === 'csharp') {
-        if (hasEfCoreMarkers(source)) {
-          const ef = extractEfCoreEntities(relPath, source);
-          entities = ef.entities;
-          entityRelations = ef.entityRelations;
-        }
-        if (entities.length === 0) {
-          entities = extractBraceDtoEntities(
-            source,
-            /\b(?:public|internal)?\s*(?:sealed\s+)?(?:partial\s+)?(?:record|struct|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\{/,
-            /^(?:public|internal)?\s*([A-Za-z_][A-Za-z0-9_<>,?]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/,
-          ).map((e) => ({
-            ...e,
-            fields: e.fields.map((f) => ({ name: f.type, type: f.name, required: f.required })),
-          }));
-        }
-      } else if (lang === 'go') {
-        entities = extractBraceDtoEntities(
-          source,
-          /^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\s*\{/,
-          /^([A-Za-z_][A-Za-z0-9_]*)\s+([*[\]A-Za-z0-9_.]+)(?:\s+`[^`]*`)?$/,
-        );
-      } else if (lang === 'rust') {
-        entities = extractBraceDtoEntities(
-          source,
-          /^(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/,
-          /^(?:pub(?:\([^)]*\))?\s+)?([a-z_][A-Za-z0-9_]*)\s*:\s*([^,]+),?$/,
-        );
-        // Rust `mod foo;` module edges
-        const lines = source.split(/\r?\n/);
-        for (let i = 0; i < lines.length; i++) {
-          const modM = /^(?:pub\s+)?mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;/.exec(lines[i]!.trim());
-          if (modM?.[1]) {
-            const modTarget = resolveRustUsePath(repoRoot, absFile, `use self::${modM[1]};`);
-            if (modTarget) {
-              edges.push({ toFqPath: modTarget, toFqn: `mod ${modM[1]}`, kind: 'imports', confidence: 'extracted', line: i + 1 });
-            }
-          }
-        }
-      }
-
-      const loopIoSites: ExtractedLoopIo[] = rich.loopIoSites.map((io) => ({
-        symbolFqn:
-          io.symbolFqn && lang === 'python' && !io.symbolFqn.includes('#')
-            ? `${relPath}#${io.symbolFqn}`
-            : io.symbolFqn ?? undefined,
-        line: io.line,
-        ioKind:
-          io.ioKind === 'http' || io.ioKind === 'orm_lazy' || io.ioKind === 'llm'
-            ? io.ioKind
-            : 'db_query',
-        snippet: io.snippet,
-      }));
-
-      const hygieneIssues: ExtractedHygieneIssue[] = rich.hygieneIssues.map((h) => ({
-        kind:
-          h.kind === 'unreasoned_suppression' || h.kind === 'env_key' || h.kind === 'client_server_leak'
-            ? h.kind
-            : 'swallowed_error',
-        line: h.line,
-        snippet: h.snippet,
-      }));
-
-      return {
-        relPath,
-        lang,
-        mtimeMs: stat.mtimeMs,
-        byteSize: stat.byteSize,
-        contentHash: sha1Hex(source),
-        loc: countLines(source),
-        layer: inferLayer(relPath),
-        parseError: rich.parseError ?? null,
-        symbols,
-        edges,
-        entities,
-        entityRelations,
-        loopIoSites,
-        callSites: callSites.length > 0 ? callSites : undefined,
-        hygieneIssues: hygieneIssues.length > 0 ? hygieneIssues : undefined,
-        reexports: reexports.length > 0 ? reexports : undefined,
-      };
+      return buildRecordFromNativeResult(repoRoot, relPath, source, stat, lang, rich);
     }
 
     // Legacy raw-buffer fallback
