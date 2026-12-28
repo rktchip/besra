@@ -246,17 +246,16 @@ Error: Boom (x40)
 - **Seams & Knowledge:** `Vue` & `Svelte` SFCs, Android Gradle/Hilt/Koin/Manifest/Compose Nav, Web `"use client"`/`"use server"` + `.env.example`, `OpenAPI`/`GraphQL`, `Terraform`/`Docker Compose`, Markdown docs/ADRs/decisions.
 - **9 Auto-Detected Entity Providers (silent on non-DB repos):** `sql-ddl` *(strips `INSERT`/`REPLACE`/`COPY` rows on dumps `> 512 KB`)*, `prisma`, `drizzle` *(content-checked)*, `laravel`, `android-room`, `pocketbase` *(3-tier local + `pb_hooks`)*, `sqlalchemy-django`, `efcore`, `postgres-diff`.
 
-### Parsing stack versions
+### Parsing stack
 
-The WASM parsing stack is version-stamped as **wasm kernel `0.1.0`** — recorded in each index's `kernel_signature` meta as `w:wasm@0.1.0`. When any parsing module below is updated, bump this number: the next `besra sync`/`init` detects the kernel-signature change and recommends `besra init --force` to rebuild (it will not rebuild silently).
+The WASM and optional Rust parsing engines record their active `kernel_signature` in each index's SQLite `meta` table (check active versions anytime with `besra doctor` or [package.json](package.json)). When a parsing engine updates, the next `besra sync`/`init` detects the signature change and recommends `besra init --force` to rebuild rather than rebuilding silently.
 
-| Module | Version | Role |
-| :--- | :--- | :--- |
-| `web-tree-sitter` | 0.27.3 | Pure-WASM tree-sitter runtime |
-| `@repomix/tree-sitter-wasms` | 0.1.19 | Prebuilt WASM grammars (php, kotlin, java, python, go, rust, c_sharp, c, cpp) |
-| `@lumis-sh/wasm-sql` | 0.26.8 | SQL WASM grammar |
-| tree-sitter ABI window | 13–15 | Grammar ABI compatibility gate (`wasm-loader.ts`) |
-| `besra-kernel` (optional Rust accel) | 0.2.1 (ABI 2) | Native AST kernel — signature `r:besra-kernel@0.2.1` |
+| Module | Role |
+| :--- | :--- |
+| `web-tree-sitter` | Pure-WASM tree-sitter runtime |
+| `@repomix/tree-sitter-wasms` | Prebuilt WASM grammars (php, kotlin, java, python, go, rust, c_sharp, c, cpp) |
+| `@lumis-sh/wasm-sql` | SQL WASM grammar |
+| `besra-kernel` (optional Rust accel) | Native AST & signal kernel (GitHub Release asset, ABI-checked in `rust-kernel.ts`) |
 
 <a id="safety"></a>
 
