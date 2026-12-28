@@ -153,24 +153,7 @@ export async function extractOneFileFromSource(
         : makeStubRecord(repoRoot, relPath, meta, lang);
     }
   }
-  if (lang !== 'markdown' && lang !== 'openapi' && lang !== 'graphql' && lang !== 'manifest') {
-    const tags = extractInlineDocTags(source);
-    for (const tag of tags) {
-      record.edges.push({ toFqn: `doc:${tag.target}`, kind: 'documents', confidence: 'extracted', line: tag.line });
-    }
-    const extraHygiene: ExtractedHygieneIssue[] = [
-      ...detectPolyglotSwallowedErrors(lang, source),
-      ...findUnreasonedSuppressions(source).map((s) => ({
-        kind: 'unreasoned_suppression' as const,
-        line: s.line,
-        snippet: s.snippet,
-      })),
-    ];
-    if (extraHygiene.length > 0) {
-      record.hygieneIssues = [...(record.hygieneIssues ?? []), ...extraHygiene];
-    }
-  }
-  return record;
+  return applyCommonFilePostPass(record, lang, source);
 }
 
 export interface SyncResult {
@@ -341,36 +324,78 @@ function findPythonTypeCheckingLines(source: string): Set<number> {
   return out;
 }
 
-const SELF_CHAIN_NOISE_ATTRS = new Set(['self', 'this', 'super', 'cls', 'obj', 'item', 'node', 'res', 'ret', 'val', 'tmp', 'ctx', 'req', 'app', 'data', 'list', 'dict', 'set', 'map', 'str', 'int']);
+const SELF_CHAIN_NOISE_ATTRS = new Set([
+  'self', 'this', 'super', 'cls', 'obj', 'item', 'node', 'res', 'ret', 'val', 'tmp', 'ctx', 'req', 'app',
+  'data', 'list', 'dict', 'set', 'map', 'str', 'int', 'args', 'kwargs', 'self', 'cls', 'out', 'err', 'log',
+  'logger', 'config', 'conf', 'opts', 'options', 'params', 'state', 'result', 'results', 'response',
+  'client', 'server', 'path', 'file', 'dir', 'name', 'type', 'key', 'value', 'values', 'keys', 'items',
+  'text', 'body', 'line', 'lines', 'headers', 'meta', 'info', 'json', 'yaml', 'xml', 'http', 'url', 'env',
+  'os', 'sys', 're', 'io', 'math', 'time', 'pytest', 'mock', 'unittest', 'assert', 'typing', 'asyncio',
+]);
+
+const PY_ATTR_CTOR_RE = /\b(?:self|this|[A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Z][A-Za-z0-9_]*)\s*\(/g;
+const PY_VAR_CTOR_RE = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Z][A-Za-z0-9_]*))?\s*=\s*([A-Z][A-Za-z0-9_]*)\s*\(/gm;
 
 /**
- * For chained attribute calls like `self.inventory.add_child(...)` or `this.controller.step(...)`,
- * enriches bare unqualified call edges (`add_child`) with the immediate receiver attribute (`inventory.add_child`)
- * so cross-file receiver-stem resolution binds them to `InventoryData::add_child` / `AgentController::step`.
+ * For chained attribute calls like `self.inventory.add_child(...)`, `inventory_module.inventory.add_host(...)`,
+ * or `this.controller.step(...)`, enriches bare unqualified call edges (`add_child` / `add_host`) with either
+ * the constructor-bound class (`InventoryData.add_host`) or the immediate receiver attribute (`inventory.add_child`)
+ * so cross-file resolution binds them to the exact target class method.
  */
 function enrichSelfAttrCallReceivers(record: ExtractedFileRecord, source: string): void {
-  if (!source.includes('self.') && !source.includes('this.')) return;
+  if (!source.includes('.')) return;
+  const attrToClass = new Map<string, string>();
+  PY_ATTR_CTOR_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PY_ATTR_CTOR_RE.exec(source)) !== null) {
+    const attr = m[1]!;
+    const cls = m[2]!;
+    if (attr.length >= 3 && cls.length >= 3 && !SELF_CHAIN_NOISE_ATTRS.has(attr.replace(/^_+/, '').toLowerCase())) {
+      attrToClass.set(attr, cls);
+    }
+  }
+  PY_VAR_CTOR_RE.lastIndex = 0;
+  while ((m = PY_VAR_CTOR_RE.exec(source)) !== null) {
+    const v = m[1]!;
+    const cls = m[2] || m[3]!;
+    if (v.length >= 3 && cls.length >= 3 && !SELF_CHAIN_NOISE_ATTRS.has(v.replace(/^_+/, '').toLowerCase())) {
+      if (!attrToClass.has(v)) attrToClass.set(v, cls);
+    }
+  }
+
   let lines: string[] | null = null;
   for (const edge of record.edges) {
     if (edge.kind !== 'calls') continue;
     const fn = edge.toFqn;
-    if (!fn || fn.includes('.') || fn.includes(':') || fn.includes('/') || edge.line < 1) continue;
+    if (!fn || fn.includes(':') || fn.includes('/') || edge.line < 1) continue;
+    // Upgrade `inventory.add_host` or `holder.inventory.add_host` -> `InventoryData.add_host` when constructor-bound in the same file.
+    if (fn.includes('.')) {
+      const dot = fn.lastIndexOf('.');
+      const recv = fn.slice(0, dot);
+      const lastSeg = recv.includes('.') ? recv.slice(recv.lastIndexOf('.') + 1) : recv;
+      const method = fn.slice(dot + 1);
+      const boundCls = attrToClass.get(recv) ?? attrToClass.get(lastSeg);
+      if (boundCls && method) {
+        edge.toFqn = `${boundCls}.${method}`;
+      }
+      continue;
+    }
     if (!lines) lines = source.split(/\r?\n/);
     const lineText = lines[edge.line - 1];
     if (!lineText) continue;
     const needle = `.${fn}(`;
     const idx = lineText.indexOf(needle);
-    if (idx <= 5) continue;
-    // Scan backwards from `idx` for `(self|this).<attr>`
+    if (idx <= 1) continue;
     let start = idx - 1;
     while (start >= 0 && /[A-Za-z0-9_]/.test(lineText[start]!)) start--;
     const attr = lineText.slice(start + 1, idx);
-    if (attr.length < 3) continue;
-    const before = lineText.slice(Math.max(0, start - 5), start + 1);
-    if (!before.endsWith('self.') && !before.endsWith('this.')) continue;
+    if (attr.length < 3 || start < 1 || lineText[start] !== '.') continue;
+    // Must be a chained attribute `<obj>.<attr>.<fn>(` where `<obj>` is an identifier.
+    if (!/[A-Za-z0-9_\])]/.test(lineText[start - 1]!)) continue;
     const cleanAttr = attr.replace(/^_+/, '').toLowerCase();
     if (cleanAttr.length < 3 || SELF_CHAIN_NOISE_ATTRS.has(cleanAttr)) continue;
-    edge.toFqn = `${attr}.${fn}`;
+    const boundCls = attrToClass.get(attr);
+    edge.toFqn = `${boundCls ?? attr}.${fn}`;
   }
 }
 

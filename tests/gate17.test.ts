@@ -492,4 +492,73 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.equal(tcCycles.length, 0, `TYPE_CHECKING import flagged as cycle: ${JSON.stringify(tcCycles)}`);
     store.close();
   });
+
+  it('v0.3.5: excludes Fake/Mock test doubles for prod callers, matches trailing snake_case stems, and binds constructor-assigned attributes', async () => {
+    const repo = mkTmp('besra-g17-v035-');
+    const dataDir = mkTmp('besra-g17-v035-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'app/core'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(repo, 'app/core/agent_controller.py'),
+      [
+        'class AgentController:',
+        '    def get_state(self):',
+        '        return "ok"',
+        '    def _on_event(self, ev):',
+        '        return ev',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests/fakes.py'),
+      [
+        'class FakeController:',
+        '    def get_state(self):',
+        '        return "fake"',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'app/core/main.py'),
+      [
+        'def run(controller, delegate_controller):',
+        '    s = controller.get_state()',
+        '    delegate_controller._on_event(s)',
+        '    return s',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'app/core/inv_data.py'),
+      'class InventoryData:\n    def add_host(self, h):\n        return h\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'app/core/inv_manager.py'),
+      'class InventoryManager:\n    def add_host(self, h):\n        return h\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests/test_inv.py'),
+      [
+        'def make_holder():',
+        '    holder = object()',
+        '    holder.inventory = InventoryData()',
+        '    return holder',
+        'def test_add(holder):',
+        '    holder.inventory.add_host("web1")',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await ensureRepoSynced(repo, { fastKernel: true, env });
+    const acCard = await runArchMapTool({ mode: 'flow', target: 'AgentController', cwd: repo }, { env });
+    assert.ok(acCard.text.includes('app/core/main.py:2'), `missing prod controller.get_state caller: ${acCard.text}`);
+    assert.ok(acCard.text.includes('app/core/main.py:3'), `missing delegate_controller._on_event caller: ${acCard.text}`);
+
+    const invCard = await runArchMapTool({ mode: 'flow', target: 'InventoryData', cwd: repo }, { env });
+    assert.ok(invCard.text.includes('tests/test_inv.py:6'), `missing constructor-bound holder.inventory.add_host caller: ${invCard.text}`);
+  });
 });
