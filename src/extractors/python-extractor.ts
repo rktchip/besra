@@ -373,6 +373,33 @@ export async function extractPythonFile(
               line: node.startPosition.row + 1,
             });
           }
+        } else if (!target && fnNode?.type === 'attribute') {
+          const obj = fnNode.childForFieldName('object');
+          const attr = fnNode.childForFieldName('attribute');
+          if (attr?.type === 'identifier') {
+            let callTarget: string | null = null;
+            if (obj?.type === 'identifier') {
+              callTarget = `${obj.text}.${attr.text}`;
+            } else if (obj?.type === 'attribute') {
+              const innerAttr = obj.childForFieldName('attribute');
+              callTarget = innerAttr?.type === 'identifier' ? `${innerAttr.text}.${attr.text}` : attr.text;
+            } else if (obj?.type === 'call') {
+              callTarget = attr.text;
+            }
+            if (callTarget) {
+              const line = node.startPosition.row + 1;
+              const ck = `recv:${callTarget}:${line}`;
+              if (!seenCallEdges.has(ck)) {
+                seenCallEdges.add(ck);
+                edges.push({
+                  toFqn: callTarget,
+                  kind: 'calls',
+                  confidence: 'extracted',
+                  line,
+                });
+              }
+            }
+          }
         }
       }
       if (node.type === 'except_clause') {

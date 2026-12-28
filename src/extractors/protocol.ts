@@ -90,6 +90,7 @@ export interface ExtractedSymbol {
   shingles?: string[];
   lshBands?: string;
   constValue?: string;
+  returnType?: string;
 }
 
 export interface ExtractedEdge {
@@ -463,4 +464,143 @@ export function extractApiCallPathsFromLine(line: string): string[] {
     if (norm.startsWith('/api')) out.push(norm);
   }
   return out;
+}
+
+const NON_CLASS_RETURN_TYPES = new Set([
+  'None', 'Null', 'Void', 'Any', 'Unknown', 'Never', 'Object', 'String', 'Number', 'Boolean',
+  'Symbol', 'BigInt', 'Error', 'Exception', 'Promise', 'Array', 'ReadonlyArray', 'Map', 'Set',
+  'WeakMap', 'WeakSet', 'Record', 'Partial', 'Required', 'Pick', 'Omit', 'Date', 'RegExp',
+  'Buffer', 'Uint8Array', 'Dict', 'List', 'Tuple', 'Callable', 'Iterable', 'Iterator',
+  'Generator', 'Sequence', 'Mapping', 'Union', 'Optional', 'Final', 'Literal', 'Self', 'Type',
+  'Vec', 'Option', 'Result', 'Box', 'Arc', 'Rc', 'HashMap', 'HashSet', 'BTreeMap', 'BTreeSet',
+  'PathBuf', 'OsString', 'Cow', 'Future', 'Stream', 'Task', 'ValueTask', 'IEnumerable', 'IList',
+  'IDictionary', 'Dictionary', 'Collection', 'CompletableFuture', 'Mono', 'Flux',
+  'ResponseEntity', 'JsonResponse', 'HttpResponse', 'NextResponse', 'JSX', 'ReactNode',
+  'ReactElement', 'FC', 'Component', 'Integer', 'Long', 'Double', 'Float', 'Short', 'Byte',
+  'Char', 'Bool', 'Unit', 'Nothing', 'MutableList', 'MutableMap', 'MutableSet', 'Pair', 'Triple',
+]);
+
+const WRAPPER_RETURN_TYPES = new Set([
+  'Optional', 'Option', 'Result', 'Promise', 'Task', 'ValueTask', 'Arc', 'Rc', 'Box', 'Pin',
+  'Mutex', 'RwLock', 'RefCell', 'Cell', 'Cow', 'Annotated', 'Awaitable', 'CompletableFuture',
+  'Mono', 'Flux', 'Readonly', 'NonNullable', 'Awaited', 'unique_ptr', 'shared_ptr', 'weak_ptr',
+  'optional', 'expected', 'Ref', 'ComputedRef', 'ShallowRef',
+]);
+
+function unwrapReturnTypeExpr(raw: string): string | null {
+  let s = raw.trim();
+  if (!s) return null;
+  // Strip trailing body/delimiter characters (`:`, `{`, `;`, `=`, `where ...`).
+  s = s.replace(/\s+where\b.*$/i, '').replace(/[:{;=].*$/, '').trim();
+  if (!s) return null;
+
+  // Go multi-return tuple `(*Manager, error)` -> take first non-error element.
+  if (s.startsWith('(') && s.endsWith(')')) {
+    const inner = s.slice(1, -1).trim();
+    const first = inner.split(',')[0]?.trim() ?? '';
+    if (first) s = first;
+  }
+
+  // Union syntax `OrderService | None`, `None | OrderService`, `OrderService | null | undefined`.
+  if (s.includes('|')) {
+    const parts = s
+      .split('|')
+      .map((p) => p.trim())
+      .filter((p) => p && !/^(?:none|null|undefined|nil|void|error)$/i.test(p));
+    if (parts.length === 1) s = parts[0]!;
+    else if (parts.length > 1) return null;
+  }
+
+  // Strip pointer/reference/nullable/quotes prefixes & suffixes (`&mut `, `&'a `, `*`, `?`, `dyn `, `impl `, `const `, quotes).
+  for (let pass = 0; pass < 4; pass++) {
+    s = s
+      .replace(/^["']|["']$/g, '')
+      .replace(/^(?:&'?\w*\s*mut\s+|&'?\w*\s+|mut\s+|dyn\s+|impl\s+|const\s+|volatile\s+|struct\s+|class\s+|enum\s+|\*+|\?+)/, '')
+      .replace(/(?:\?|\*|&)+$/, '')
+      .trim();
+
+    // Unwrap wrapper generics: Optional[Foo], Result<Foo, Err>, Promise<Foo>, std::unique_ptr<Foo>.
+    const genMatch = /^([A-Za-z_][A-Za-z0-9_.:<>]*?)\s*(?:<|\[)(.+)(?:>|\])$/.exec(s);
+    if (genMatch) {
+      const outerRaw = genMatch[1]!;
+      const outer = outerRaw.split(/::|\./).pop() ?? outerRaw;
+      const inner = genMatch[2]!.trim();
+      if (WRAPPER_RETURN_TYPES.has(outer)) {
+        // Take first top-level type argument (e.g. `T` in `Result<T, E>`).
+        let depth = 0;
+        let splitIdx = -1;
+        for (let i = 0; i < inner.length; i++) {
+          const ch = inner[i]!;
+          if (ch === '<' || ch === '[' || ch === '(') depth++;
+          else if (ch === '>' || ch === ']' || ch === ')') depth--;
+          else if (ch === ',' && depth === 0) {
+            splitIdx = i;
+            break;
+          }
+        }
+        s = (splitIdx >= 0 ? inner.slice(0, splitIdx) : inner).trim();
+        continue;
+      }
+      // Generic class like `Repository<User>` -> use outer class `Repository`.
+      s = outerRaw;
+      break;
+    }
+    break;
+  }
+
+  // Strip namespace/module prefix (`models.OrderService`, `crate::svc::OrderService`, `std::...`).
+  const base = s.split(/::|\./).pop()?.trim() ?? '';
+  if (!/^[A-Z][A-Za-z0-9_]+$/.test(base)) return null;
+  if (base.length < 3 || /^[A-Z0-9_]+$/.test(base)) return null;
+  if (NON_CLASS_RETURN_TYPES.has(base)) return null;
+  return base;
+}
+
+/**
+ * Extracts a normalized non-primitive return type class/struct/interface name from a
+ * function or method signature across Python, TS/JS, Rust, Go, Java, Kotlin, C#, PHP, and C/C++.
+ */
+export function extractReturnTypeFromSignature(
+  signature: string,
+  symbolName?: string,
+  kind?: string,
+): string | null {
+  if (!signature) return null;
+  if (kind && kind !== 'function' && kind !== 'method' && kind !== 'composable') return null;
+
+  const closeParen = signature.lastIndexOf(')');
+  if (closeParen >= 0) {
+    const tail = signature.slice(closeParen + 1).trim();
+    if (tail.startsWith('->')) {
+      const hit = unwrapReturnTypeExpr(tail.slice(2));
+      if (hit) return hit;
+    } else if (tail.startsWith(':')) {
+      const hit = unwrapReturnTypeExpr(tail.slice(1));
+      if (hit) return hit;
+    } else if (tail.length > 0 && !tail.startsWith('{') && !tail.startsWith('=>') && !tail.startsWith(';')) {
+      // Go style: `func GetMgr() *Manager` or `func GetMgr() (*Manager, error)`
+      const hit = unwrapReturnTypeExpr(tail);
+      if (hit) return hit;
+    }
+  }
+
+  // Leading return type style (Java / C# / C / C++): `public static OrderService getOrder(...)`
+  if (symbolName) {
+    const fnCallIdx = signature.indexOf(`${symbolName}(`);
+    if (fnCallIdx > 0) {
+      const prefix = signature
+        .slice(0, fnCallIdx)
+        .replace(
+          /\b(?:public|private|protected|internal|static|final|async|virtual|override|inline|extern|const|constexpr|abstract|synchronized|sealed|readonly|unsafe|export|default|declare|pub|def|fn|func|function|fun|suspend)\b/g,
+          ' ',
+        )
+        .trim();
+      if (prefix) {
+        const hit = unwrapReturnTypeExpr(prefix);
+        if (hit) return hit;
+      }
+    }
+  }
+
+  return null;
 }

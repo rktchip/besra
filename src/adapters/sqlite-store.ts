@@ -10,7 +10,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { getRepoDbPath, normalizeRepoRoot } from '../core/paths.js';
-import type { ExtractedFileRecord } from '../extractors/protocol.js';
+import {
+  extractReturnTypeFromSignature,
+  type ExtractedFileRecord,
+} from '../extractors/protocol.js';
 
 export function splitIdentifierTokens(raw: string, maxChars = 3072): string {
   const spaced = raw
@@ -137,6 +140,9 @@ export class BesraStore {
     }
     if (!symColNames.has('const_value')) {
       this.db.exec('ALTER TABLE symbols ADD COLUMN const_value TEXT;');
+    }
+    if (!symColNames.has('return_type')) {
+      this.db.exec('ALTER TABLE symbols ADD COLUMN return_type TEXT;');
     }
     this.db.exec('DROP INDEX IF EXISTS idx_edges_from_file; DROP INDEX IF EXISTS idx_edges_to_file; DROP INDEX IF EXISTS idx_edges_kind;');
     this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('repo_root', ?)").run(this.repoRoot);
@@ -317,7 +323,7 @@ export class BesraStore {
       'INSERT INTO files (rel_path, lang, mtime_ms, byte_size, content_hash, loc, layer, parse_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     );
     const insSymbolStmt = this.db.prepare(
-      'INSERT INTO symbols (file_id, fqn, name, kind, signature, start_line, end_line, is_exported, body_hash, norm_ast_hash, loc, params_json, shingles_json, lsh_bands, const_value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO symbols (file_id, fqn, name, kind, signature, start_line, end_line, is_exported, body_hash, norm_ast_hash, loc, params_json, shingles_json, lsh_bands, const_value, return_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     );
     const insCallSiteStmt = this.db.prepare(
       'INSERT INTO call_sites (file_id, callee_name, callee_file_path, positional_count, keyword_names_json, has_star_args, has_double_star, line) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -382,6 +388,7 @@ export class BesraStore {
         }
 
         for (const sym of rec.symbols) {
+          const returnType = sym.returnType ?? extractReturnTypeFromSignature(sym.signature, sym.name, sym.kind);
           const symRes = insSymbolStmt.run(
             fileId,
             sym.fqn,
@@ -398,6 +405,7 @@ export class BesraStore {
             sym.shingles ? JSON.stringify(sym.shingles) : null,
             sym.lshBands ?? null,
             sym.constValue ?? null,
+            returnType ?? null,
           );
           const symId = Number(symRes.lastInsertRowid);
           symbolIdByFqn.set(sym.fqn, symId);
@@ -636,6 +644,28 @@ export class BesraStore {
       const tail = fqn.includes('#') ? fqn.slice(fqn.lastIndexOf('#') + 1) : fqn;
       const m = /([A-Za-z_][A-Za-z0-9_]*)(?:::|\.)([A-Za-z_][A-Za-z0-9_]*)$/.exec(tail);
       return m?.[1] && m[2] ? `${m[1]}::${m[2]}` : null;
+    };
+    const FACTORY_RET_CALL_RE = /^(?:([A-Za-z_][A-Za-z0-9_]*):)?([A-Za-z_][A-Za-z0-9_]*)\(\)::([A-Za-z_][A-Za-z0-9_]*)$/;
+    const extractFactoryReturnCall = (
+      raw: string,
+    ): { recv: string | null; factoryFn: string; method: string } | null => {
+      if (!raw.includes('()::')) return null;
+      const m = FACTORY_RET_CALL_RE.exec(raw);
+      return m?.[2] && m[3] ? { recv: m[1] ?? null, factoryFn: m[2], method: m[3] } : null;
+    };
+    const resolveFactoryReturnType = <T extends { fileId: number; returnType?: string | null }>(
+      fromFileId: number,
+      srcLang: string,
+      factoryCandidates: ReadonlyArray<T>,
+      importScope: ReadonlyMap<number, ReadonlySet<number>>,
+      dirByFileId: ReadonlyMap<number, string>,
+    ): string | null => {
+      const typed = factoryCandidates.filter((c) => Boolean(c.returnType));
+      if (typed.length === 0) return null;
+      const scoped = pickScopedCandidate(fromFileId, srcLang, typed, importScope, dirByFileId, 'return_type');
+      if (scoped?.hit.returnType) return scoped.hit.returnType;
+      const distinct = new Set(typed.map((c) => c.returnType!));
+      return distinct.size === 1 ? typed[0]!.returnType! : null;
     };
     const NOISE_RECEIVERS = new Set(['self', 'this', 'super', 'cls', 'obj', 'item', 'node', 'res', 'ret', 'val', 'tmp', 'ctx', 'req', 'app']);
     const TEST_STUB_CLASS_RE = /^(?:fake|mock|stub|dummy)/i;
@@ -943,7 +973,7 @@ export class BesraStore {
         'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.fqn = ? LIMIT 8',
       );
       const symNameStmt = this.db.prepare(
-        'SELECT s.id, s.file_id, s.fqn, f.lang, f.layer FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? LIMIT 64',
+        'SELECT s.id, s.file_id, s.fqn, s.return_type, f.lang, f.layer FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? LIMIT 64',
       );
       const symNameInFileStmt = this.db.prepare('SELECT id FROM symbols WHERE file_id = ? AND name = ? LIMIT 1');
 
@@ -965,11 +995,11 @@ export class BesraStore {
         fqnCache.set(fqn, hits);
         return hits;
       };
-      const nameHitsCache = new Map<string, Array<{ id: number; fileId: number; fqn: string; lang: string; layer: string; normCls: string }>>();
-      const getNameHits = (name: string): Array<{ id: number; fileId: number; fqn: string; lang: string; layer: string; normCls: string }> => {
+      const nameHitsCache = new Map<string, Array<{ id: number; fileId: number; fqn: string; returnType: string | null; lang: string; layer: string; normCls: string }>>();
+      const getNameHits = (name: string): Array<{ id: number; fileId: number; fqn: string; returnType: string | null; lang: string; layer: string; normCls: string }> => {
         if (nameHitsCache.has(name)) return nameHitsCache.get(name)!;
-        const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number; fqn: string; lang: string; layer: string }>;
-        const hits = rows.map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), fqn: r.fqn, lang: r.lang, layer: r.layer, normCls: extractNormClass(r.fqn) }));
+        const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number; fqn: string; return_type: string | null; lang: string; layer: string }>;
+        const hits = rows.map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), fqn: r.fqn, returnType: r.return_type ?? null, lang: r.lang, layer: r.layer, normCls: extractNormClass(r.fqn) }));
         nameHitsCache.set(name, hits);
         return hits;
       };
@@ -1045,8 +1075,35 @@ export class BesraStore {
               toSymId = compatFqn[0]!.id;
               nextConf = rawTarget.startsWith('ipc:') ? 'ipc_seam' : 'fqn';
             } else {
-              const qual = e.kind === 'calls' && !isCrossLangSeamTarget(rawTarget) ? extractQualifierSuffix(rawTarget) : null;
+              const factoryCall = e.kind === 'calls' ? extractFactoryReturnCall(rawTarget) : null;
               let resolvedQual = false;
+              if (factoryCall) {
+                const fHits = getNameHits(factoryCall.factoryFn);
+                const compatF = restrictLang && srcFam ? fHits.filter((h) => langFamily(h.lang) === srcFam) : fHits;
+                const retType = resolveFactoryReturnType(fromFid, srcLang, compatF, importScope, dirByFileId);
+                if (retType) {
+                  const retQual = `${retType}::${factoryCall.method}`;
+                  const sHits = getSuffixHits(retQual);
+                  const compatSuffix = restrictLang && srcFam ? sHits.filter((h) => langFamily(h.lang) === srcFam) : sHits;
+                  const picked = pickScopedCandidate(fromFid, srcLang, compatSuffix, importScope, dirByFileId, 'return_type');
+                  if (picked) {
+                    toFileId = picked.hit.fileId;
+                    toSymId = picked.hit.id;
+                    nextConf = 'return_type';
+                    resolvedQual = true;
+                  } else if (compatSuffix.length > 0) {
+                    toFileId = compatSuffix[0]!.fileId;
+                    toSymId = compatSuffix[0]!.id;
+                    nextConf = 'return_type';
+                    resolvedQual = true;
+                  }
+                }
+              }
+              const qual = !resolvedQual && e.kind === 'calls' && !isCrossLangSeamTarget(rawTarget)
+                ? factoryCall
+                  ? (factoryCall.recv ? `${factoryCall.recv}::${factoryCall.method}` : null)
+                  : extractQualifierSuffix(rawTarget)
+                : null;
               if (qual) {
                 const sHits = getSuffixHits(qual);
                 const compatSuffix = restrictLang && srcFam ? sHits.filter((h) => langFamily(h.lang) === srcFam) : sHits;
@@ -1075,7 +1132,8 @@ export class BesraStore {
                 }
               }
               if (!resolvedQual) {
-                const nameHits = getNameHits(pathPart);
+                const bareLookup = factoryCall ? factoryCall.method : pathPart;
+                const nameHits = getNameHits(bareLookup);
                 const compatName =
                   restrictLang && srcFam ? nameHits.filter((h) => langFamily(h.lang) === srcFam) : nameHits;
                 const picked = pickScopedCandidate(fromFid, srcLang, compatName, importScope, dirByFileId, 'unique_name');
@@ -1118,20 +1176,21 @@ export class BesraStore {
     }
 
     const symRows = this.db
-      .prepare('SELECT s.id, s.file_id, s.fqn, s.name, f.lang, f.layer FROM symbols s JOIN files f ON f.id = s.file_id')
+      .prepare('SELECT s.id, s.file_id, s.fqn, s.name, s.return_type, f.lang, f.layer FROM symbols s JOIN files f ON f.id = s.file_id')
       .all() as Array<{
       id: number;
       file_id: number;
       fqn: string;
       name: string;
+      return_type: string | null;
       lang: string;
       layer: string;
     }>;
-    const symByFqn = new Map<string, Array<{ id: number; fileId: number; lang: string; layer: string; normCls: string }>>();
-    const symByName = new Map<string, Array<{ id: number; fileId: number; lang: string; layer: string; normCls: string }>>();
-    const symBySuffix = new Map<string, Array<{ id: number; fileId: number; lang: string; layer: string; normCls: string }>>();
+    const symByFqn = new Map<string, Array<{ id: number; fileId: number; returnType: string | null; lang: string; layer: string; normCls: string }>>();
+    const symByName = new Map<string, Array<{ id: number; fileId: number; returnType: string | null; lang: string; layer: string; normCls: string }>>();
+    const symBySuffix = new Map<string, Array<{ id: number; fileId: number; returnType: string | null; lang: string; layer: string; normCls: string }>>();
     for (const r of symRows) {
-      const entry = { id: Number(r.id), fileId: Number(r.file_id), lang: r.lang, layer: r.layer, normCls: extractNormClass(r.fqn) };
+      const entry = { id: Number(r.id), fileId: Number(r.file_id), returnType: r.return_type ?? null, lang: r.lang, layer: r.layer, normCls: extractNormClass(r.fqn) };
       const fqnList = symByFqn.get(r.fqn) ?? [];
       fqnList.push(entry);
       symByFqn.set(r.fqn, fqnList);
@@ -1219,8 +1278,35 @@ export class BesraStore {
             toSymId = compatFqn[0]!.id;
             nextConf = rawTarget.startsWith('ipc:') ? 'ipc_seam' : 'fqn';
           } else {
-            const qual = e.kind === 'calls' && !isCrossLangSeamTarget(rawTarget) ? extractQualifierSuffix(rawTarget) : null;
+            const factoryCall = e.kind === 'calls' ? extractFactoryReturnCall(rawTarget) : null;
             let resolvedQual = false;
+            if (factoryCall) {
+              const fHits = symByName.get(factoryCall.factoryFn) ?? [];
+              const compatF = restrictLang && srcFam ? fHits.filter((h) => langFamily(h.lang) === srcFam) : fHits;
+              const retType = resolveFactoryReturnType(fromFid, srcLang, compatF, importScope, dirByFileId);
+              if (retType) {
+                const retQual = `${retType}::${factoryCall.method}`;
+                const sHits = symBySuffix.get(retQual) ?? [];
+                const compatSuffix = restrictLang && srcFam ? sHits.filter((h) => langFamily(h.lang) === srcFam) : sHits;
+                const picked = pickScopedCandidate(fromFid, srcLang, compatSuffix, importScope, dirByFileId, 'return_type');
+                if (picked) {
+                  toFileId = picked.hit.fileId;
+                  toSymId = picked.hit.id;
+                  nextConf = 'return_type';
+                  resolvedQual = true;
+                } else if (compatSuffix.length > 0) {
+                  toFileId = compatSuffix[0]!.fileId;
+                  toSymId = compatSuffix[0]!.id;
+                  nextConf = 'return_type';
+                  resolvedQual = true;
+                }
+              }
+            }
+            const qual = !resolvedQual && e.kind === 'calls' && !isCrossLangSeamTarget(rawTarget)
+              ? factoryCall
+                ? (factoryCall.recv ? `${factoryCall.recv}::${factoryCall.method}` : null)
+                : extractQualifierSuffix(rawTarget)
+              : null;
             if (qual) {
               const sHits = symBySuffix.get(qual) ?? [];
               const compatSuffix = restrictLang && srcFam ? sHits.filter((h) => langFamily(h.lang) === srcFam) : sHits;
@@ -1249,7 +1335,8 @@ export class BesraStore {
               }
             }
             if (!resolvedQual) {
-              const nameHits = symByName.get(pathPart) ?? [];
+              const bareLookup = factoryCall ? factoryCall.method : pathPart;
+              const nameHits = symByName.get(bareLookup) ?? [];
               const compatName =
                 restrictLang && srcFam ? nameHits.filter((h) => langFamily(h.lang) === srcFam) : nameHits;
               const picked = pickScopedCandidate(fromFid, srcLang, compatName, importScope, dirByFileId, 'unique_name');

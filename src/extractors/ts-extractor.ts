@@ -833,6 +833,30 @@ export function extractTsFile(
               line,
             });
           }
+        } else if (ts.isPropertyAccessExpression(node.expression)) {
+          const methodName = node.expression.name.text;
+          const recvExpr = node.expression.expression;
+          let callTarget: string | null = null;
+          if (ts.isIdentifier(recvExpr)) {
+            callTarget = `${recvExpr.text}.${methodName}`;
+          } else if (ts.isPropertyAccessExpression(recvExpr)) {
+            callTarget = `${recvExpr.name.text}.${methodName}`;
+          } else if (ts.isCallExpression(recvExpr)) {
+            callTarget = methodName;
+          }
+          if (callTarget) {
+            const ck = `recv:${nextFn ?? ''}:${callTarget}:${line}`;
+            if (!seenCallEdges.has(ck)) {
+              seenCallEdges.add(ck);
+              edges.push({
+                fromSymbolFqn: nextFn,
+                toFqn: callTarget,
+                kind: 'calls',
+                confidence: 'extracted',
+                line,
+              });
+            }
+          }
         }
       }
     }

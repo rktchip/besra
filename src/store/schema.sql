@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS symbols (
   params_json TEXT,
   shingles_json TEXT,
   lsh_bands TEXT,
-  const_value TEXT
+  const_value TEXT,
+  return_type TEXT
 );
 
 CREATE TABLE IF NOT EXISTS edges (

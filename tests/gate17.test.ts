@@ -916,4 +916,269 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(tightSnap.includes('handoff:'), `handoff was truncated: ${tightSnap}`);
     assert.ok(tightSnap.includes('MCP: pass cwd='), `MCP instruction was truncated: ${tightSnap}`);
   });
+
+  it('v0.6.0: auto-rebuilds stale schema v9 DBs, propagates 1-hop cross-file return_type calls, and performs AST-backed astRename across Rust/TS/Python', async () => {
+    const repo = mkTmp('besra-g17-v060-');
+    const dataDir = mkTmp('besra-g17-v060-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'py'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'ts'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'rs'), { recursive: true });
+
+    // --- 1. 1-hop cross-file return_type propagation (Python + TS + Rust) ---
+    // Two distinct classes both implement `process` / `charge` / `run` so bare name or stem heuristics cannot guess.
+    fs.writeFileSync(
+      path.join(repo, 'py/models.py'),
+      [
+        'class BillingEngine:',
+        '    def execute(self, amount: int) -> bool:',
+        '        return amount > 0',
+        '',
+        'class DummyEngine:',
+        '    def execute(self, amount: int) -> bool:',
+        '        return False',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'py/factory.py'),
+      [
+        'from py.models import BillingEngine',
+        'def acquire_worker() -> BillingEngine:',
+        '    return BillingEngine()',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'py/caller.py'),
+      [
+        'from py.factory import acquire_worker',
+        'def handle():',
+        '    handle_obj = acquire_worker()',
+        '    handle_obj.execute(42)',
+        '    acquire_worker().execute(7)',
+      ].join('\n'),
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      path.join(repo, 'ts/clients.ts'),
+      [
+        'export class StripeGateway { charge(cents: number): boolean { return cents > 0; } }',
+        'export class MockGateway { charge(cents: number): boolean { return false; } }',
+        'export async function createPaymentGateway(): Promise<StripeGateway> { return new StripeGateway(); }',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'ts/checkout.ts'),
+      [
+        'import { createPaymentGateway } from "./clients";',
+        'export async function pay() {',
+        '  const gw = await createPaymentGateway();',
+        '  return gw.charge(999);',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      path.join(repo, 'rs/engine.rs'),
+      [
+        'pub struct QueryPlanner;',
+        'impl QueryPlanner { pub fn dispatch(&self) -> u64 { 1 } }',
+        'pub struct NoopPlanner;',
+        'impl NoopPlanner { pub fn dispatch(&self) -> u64 { 0 } }',
+        'pub fn build_planner() -> Result<QueryPlanner, String> { Ok(QueryPlanner) }',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'rs/runner.rs'),
+      [
+        'use crate::engine::build_planner;',
+        'pub fn go() -> u64 {',
+        '    let p = build_planner();',
+        '    p.dispatch()',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await ensureRepoSynced(repo, { fastKernel: false, env });
+    const store = openRepoStore(repo, { env });
+
+    // Verify return_type column populated for Python, TS, and Rust factory functions.
+    const retRows = store.db
+      .prepare("SELECT name, return_type FROM symbols WHERE name IN ('acquire_worker', 'createPaymentGateway', 'build_planner')")
+      .all() as Array<{ name: string; return_type: string | null }>;
+    const retByName = new Map(retRows.map((r) => [r.name, r.return_type]));
+    assert.equal(retByName.get('acquire_worker'), 'BillingEngine');
+    assert.equal(retByName.get('createPaymentGateway'), 'StripeGateway');
+    assert.equal(retByName.get('build_planner'), 'QueryPlanner');
+
+    // Verify cross-file calls resolved to the exact return-type class methods with confidence = 'return_type'.
+    const pyEdges = store.db
+      .prepare(
+        `SELECT s.fqn, e.confidence, e.line FROM edges e
+         JOIN files sf ON sf.id = e.from_file_id
+         JOIN symbols s ON s.id = e.to_symbol_id
+         WHERE sf.rel_path = 'py/caller.py' AND e.kind = 'calls' AND e.confidence = 'return_type'`,
+      )
+      .all() as Array<{ fqn: string; confidence: string; line: number }>;
+    assert.ok(pyEdges.length >= 2, `expected >=2 Python return_type edges, got ${JSON.stringify(pyEdges)}`);
+    assert.ok(pyEdges.every((e) => e.fqn.includes('BillingEngine') && e.fqn.endsWith('execute')), JSON.stringify(pyEdges));
+
+    const tsEdge = store.db
+      .prepare(
+        `SELECT s.fqn, e.confidence FROM edges e
+         JOIN files sf ON sf.id = e.from_file_id
+         JOIN symbols s ON s.id = e.to_symbol_id
+         WHERE sf.rel_path = 'ts/checkout.ts' AND e.kind = 'calls' AND e.confidence = 'return_type'`,
+      )
+      .get() as { fqn: string; confidence: string } | undefined;
+    assert.ok(tsEdge && tsEdge.fqn.includes('StripeGateway') && tsEdge.fqn.endsWith('charge'), JSON.stringify(tsEdge));
+
+    const rsEdge = store.db
+      .prepare(
+        `SELECT s.fqn, e.confidence FROM edges e
+         JOIN files sf ON sf.id = e.from_file_id
+         JOIN symbols s ON s.id = e.to_symbol_id
+         WHERE sf.rel_path = 'rs/runner.rs' AND e.kind = 'calls' AND e.confidence = 'return_type'`,
+      )
+      .get() as { fqn: string; confidence: string } | undefined;
+    assert.ok(rsEdge && rsEdge.fqn.includes('QueryPlanner') && rsEdge.fqn.endsWith('dispatch'), JSON.stringify(rsEdge));
+
+    // --- 2. Stale INDEX_SCHEMA_VERSION ('9') auto-invalidates & rebuilds cleanly ---
+    store.setMeta('index_schema_version', '9');
+    store.close();
+    closeAllStores();
+    const rebuilt = await ensureRepoSynced(repo, { fastKernel: false, env });
+    assert.equal(rebuilt.strategy, 'cold');
+    const store2 = openRepoStore(repo, { env });
+    assert.equal(store2.getMeta('index_schema_version'), '10');
+    store2.close();
+
+    // --- 3. True AST-backed astRename across Rust, TypeScript, and Python ---
+    fs.writeFileSync(
+      path.join(repo, 'rs/timer.rs'),
+      [
+        '// elapsed_ms measures wall time',
+        'pub struct Metric { pub elapsed_ms: u64 }',
+        'pub fn elapsed_ms(t: u64) -> u64 { t }',
+        'pub fn report(s: &Metric, start: u64) -> Metric {',
+        '    let label = "elapsed_ms";',
+        '    let elapsed_ms = crate::timer::elapsed_ms(start);',
+        '    let _ = (label, s.elapsed_ms, elapsed_ms);',
+        '    Metric { elapsed_ms: elapsed_ms(start) }',
+        '}',
+        'pub fn show(elapsed_ms: u64) -> u64 { elapsed_ms }',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'rs/use_timer.rs'),
+      [
+        'use crate::timer::elapsed_ms;',
+        'pub fn bench(t: u64) -> u64 { elapsed_ms(t) }',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'ts/api.ts'),
+      [
+        '// fetchUser helper',
+        'export interface ApiShape { fetchUser: string }',
+        'export function fetchUser(id: string): string { return id; }',
+        'export function wrap(fetchUser: string): string { return fetchUser; }',
+        'export function run(res: ApiShape, api: { fetchUser: (id: string) => string }) {',
+        '  const tag = "fetchUser";',
+        '  const obj = { fetchUser: fetchUser("1") };',
+        '  return [tag, res.fetchUser, obj.fetchUser, api.fetchUser("2")];',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'py/inv.py'),
+      [
+        '# get_host lookup',
+        'def get_host(name: str, get_host: str = "") -> str:',
+        '    return name or get_host',
+        'def call_it(obj, inv):',
+        '    tag = "get_host"',
+        '    a = get_host("a", get_host="kw")',
+        '    b = inv.get_host("b")',
+        '    return (tag, obj.get_host, a, b)',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+
+    // Rust AST rename: no excludePattern needed, handles same-line field+call & let-shadow+call!
+    const rsEd = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: [
+          {
+            paths: ['rs/timer.rs', 'rs/use_timer.rs'],
+            target: 'elapsed_ms',
+            replacement: 'elapsed_millis',
+            astRename: true,
+          } as unknown as never,
+        ],
+      },
+      { env },
+    );
+    assert.equal(rsEd.isError, false, rsEd.text);
+    const rsTimer = fs.readFileSync(path.join(repo, 'rs/timer.rs'), 'utf8');
+    const rsUse = fs.readFileSync(path.join(repo, 'rs/use_timer.rs'), 'utf8');
+    assert.ok(rsTimer.includes('// elapsed_ms measures wall time'), rsTimer);
+    assert.ok(rsTimer.includes('pub struct Metric { pub elapsed_ms: u64 }'), rsTimer);
+    assert.ok(rsTimer.includes('pub fn elapsed_millis(t: u64) -> u64 { t }'), rsTimer);
+    assert.ok(rsTimer.includes('let label = "elapsed_ms";'), rsTimer);
+    assert.ok(rsTimer.includes('let elapsed_ms = crate::timer::elapsed_millis(start);'), rsTimer);
+    assert.ok(rsTimer.includes('let _ = (label, s.elapsed_ms, elapsed_ms);'), rsTimer);
+    assert.ok(rsTimer.includes('Metric { elapsed_ms: elapsed_millis(start) }'), rsTimer);
+    assert.ok(rsTimer.includes('pub fn show(elapsed_ms: u64) -> u64 { elapsed_ms }'), rsTimer);
+    assert.ok(rsUse.includes('use crate::timer::elapsed_millis;'), rsUse);
+    assert.ok(rsUse.includes('elapsed_millis(t)'), rsUse);
+
+    // TS AST rename
+    const tsEd = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: [{ path: 'ts/api.ts', target: 'fetchUser', replacement: 'loadUser', astRename: true } as unknown as never],
+      },
+      { env },
+    );
+    assert.equal(tsEd.isError, false, tsEd.text);
+    const tsApi = fs.readFileSync(path.join(repo, 'ts/api.ts'), 'utf8');
+    assert.ok(tsApi.includes('// fetchUser helper'), tsApi);
+    assert.ok(tsApi.includes('export interface ApiShape { fetchUser: string }'), tsApi);
+    assert.ok(tsApi.includes('export function loadUser(id: string): string'), tsApi);
+    assert.ok(tsApi.includes('export function wrap(fetchUser: string): string { return fetchUser; }'), tsApi);
+    assert.ok(tsApi.includes('const tag = "fetchUser";'), tsApi);
+    assert.ok(tsApi.includes('const obj = { fetchUser: loadUser("1") };'), tsApi);
+    assert.ok(tsApi.includes('res.fetchUser, obj.fetchUser, api.loadUser("2")'), tsApi);
+
+    // Python AST rename
+    const pyEd = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: [{ path: 'py/inv.py', target: 'get_host', replacement: 'fetch_host', astRename: true } as unknown as never],
+      },
+      { env },
+    );
+    assert.equal(pyEd.isError, false, pyEd.text);
+    const pyInv = fs.readFileSync(path.join(repo, 'py/inv.py'), 'utf8');
+    assert.ok(pyInv.includes('# get_host lookup'), pyInv);
+    assert.ok(pyInv.includes('def fetch_host(name: str, get_host: str = "") -> str:'), pyInv);
+    assert.ok(pyInv.includes('return name or get_host'), pyInv);
+    assert.ok(pyInv.includes('tag = "get_host"'), pyInv);
+    assert.ok(pyInv.includes('a = fetch_host("a", get_host="kw")'), pyInv);
+    assert.ok(pyInv.includes('b = inv.fetch_host("b")'), pyInv);
+    assert.ok(pyInv.includes('obj.get_host'), pyInv);
+  });
 });

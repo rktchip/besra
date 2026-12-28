@@ -19,19 +19,19 @@ jobs:
             plat: win32-x64
             target: x86_64-pc-windows-msvc
             lib_name: besra_kernel.dll
+            optional: false
           - os: ubuntu-latest
             plat: linux-x64
             target: x86_64-unknown-linux-gnu
             lib_name: libbesra_kernel.so
+            optional: false
           - os: macos-latest
-            plat: darwin-arm64
-            target: aarch64-apple-darwin
+            plat: darwin-universal
+            target: aarch64-apple-darwin x86_64-apple-darwin
             lib_name: libbesra_kernel.dylib
-          - os: macos-latest
-            plat: darwin-x64
-            target: x86_64-apple-darwin
-            lib_name: libbesra_kernel.dylib
+            optional: true
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -39,16 +39,32 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Build besra-kernel release cdylib
         working-directory: native/besra-kernel
-        run: cargo build --release --target ${{ matrix.target }}
+        shell: pwsh
+        run: |
+          foreach ($t in ("${{ matrix.target }}" -split '\s+')) {
+            if (-not $t) { continue }
+            cargo build --release --target $t
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Stage release asset & sha256
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-assets | Out-Null
-          $src = "native/besra-kernel/target/${{ matrix.target }}/release/${{ matrix.lib_name }}"
-          $asset = "besra-kernel-${{ matrix.plat }}.node"
-          Copy-Item -Force $src "dist-assets/$asset"
-          $hash = (Get-FileHash -Algorithm SHA256 "dist-assets/$asset").Hash.ToLowerInvariant()
-          "$hash  $asset" | Out-File -FilePath "dist-assets/$asset.sha256" -Encoding ascii -NoNewline
+          $map = @{
+            'x86_64-pc-windows-msvc'   = 'win32-x64'
+            'x86_64-unknown-linux-gnu' = 'linux-x64'
+            'aarch64-apple-darwin'     = 'darwin-arm64'
+            'x86_64-apple-darwin'      = 'darwin-x64'
+          }
+          foreach ($t in ("${{ matrix.target }}" -split '\s+')) {
+            if (-not $t) { continue }
+            $plat = $map[$t]
+            $src = "native/besra-kernel/target/$t/release/${{ matrix.lib_name }}"
+            $asset = "besra-kernel-$plat.node"
+            Copy-Item -Force $src "dist-assets/$asset"
+            $hash = (Get-FileHash -Algorithm SHA256 "dist-assets/$asset").Hash.ToLowerInvariant()
+            "$hash  $asset" | Out-File -FilePath "dist-assets/$asset.sha256" -Encoding ascii -NoNewline
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: besra-kernel-${{ matrix.plat }}
@@ -56,13 +72,18 @@ jobs:
 
   publish-release:
     needs: build-kernel
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'failure')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+      - name: Verify required Windows & Linux kernel assets built
+        run: |
+          test -f release-assets/besra-kernel-win32-x64.node
+          test -f release-assets/besra-kernel-linux-x64.node
+          ls -lh release-assets/
       - uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*

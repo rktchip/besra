@@ -200,6 +200,49 @@ export async function extractRustFile(
 
       if (bodyNode) {
         collectRustLoopIo(bodyNode, fqn, false, loopIoSites, seenIoLines);
+        const callStack: SyntaxNode[] = [bodyNode];
+        const seenFnCalls = new Set<string>();
+        while (callStack.length > 0) {
+          const cn = callStack.pop()!;
+          if (cn.type === 'call_expression') {
+            const fnExpr = cn.childForFieldName('function');
+            let callTarget: string | null = null;
+            if (fnExpr?.type === 'field_expression') {
+              const val = fnExpr.childForFieldName('value');
+              const fld = fnExpr.childForFieldName('field');
+              if (fld?.type === 'field_identifier') {
+                if (val?.type === 'identifier') {
+                  callTarget = `${val.text}.${fld.text}`;
+                } else if (val?.type === 'field_expression') {
+                  const innerFld = val.childForFieldName('field');
+                  callTarget = innerFld?.type === 'field_identifier' ? `${innerFld.text}.${fld.text}` : fld.text;
+                } else if (val?.type === 'call_expression') {
+                  callTarget = fld.text;
+                }
+              }
+            } else if (fnExpr?.type === 'scoped_identifier') {
+              callTarget = fnExpr.text;
+            }
+            if (callTarget) {
+              const line = cn.startPosition.row + 1;
+              const ck = `${callTarget}:${line}`;
+              if (!seenFnCalls.has(ck)) {
+                seenFnCalls.add(ck);
+                edges.push({
+                  fromSymbolFqn: fqn,
+                  toFqn: callTarget,
+                  kind: 'calls',
+                  confidence: 'extracted',
+                  line,
+                });
+              }
+            }
+          }
+          for (let ci = cn.namedChildCount - 1; ci >= 0; ci--) {
+            const child = cn.namedChild(ci);
+            if (child) callStack.push(child);
+          }
+        }
       }
     };
 

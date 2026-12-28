@@ -8,6 +8,7 @@ import { checkBesraConfigTamper, findUnreasonedSuppressions } from '../cli/guard
 import { APPLY_EDITS_MAX_BYTES, enforceByteBudget, utf8Bytes } from '../core/budget.js';
 import { getUndoDir, isSecretEnvFile, normalizeRepoRoot, resolveSafeRepoPath, toPosixRelPath } from '../core/paths.js';
 import { syncTouchedFiles } from '../core/sync.js';
+import { computeAstRenameHunks } from './ast-rename.js';
 
 export interface BesraEditHunk {
   target?: string;
@@ -18,6 +19,7 @@ export interface BesraEditHunk {
   lastLine?: string;
   replaceAll?: boolean;
   wholeWord?: boolean;
+  astRename?: boolean;
   includePattern?: string;
   excludePattern?: string;
   skipUnmatched?: boolean;
@@ -85,6 +87,7 @@ function normalizeHunkObject(item: Record<string, unknown>, defaultReplaceAll = 
         ? { replaceAll: true }
         : {}),
     ...(typeof item.wholeWord === 'boolean' ? { wholeWord: item.wholeWord } : {}),
+    ...(typeof item.astRename === 'boolean' ? { astRename: item.astRename } : {}),
     ...(typeof item.includePattern === 'string' && item.includePattern.length > 0 ? { includePattern: item.includePattern } : {}),
     ...(typeof item.excludePattern === 'string' && item.excludePattern.length > 0 ? { excludePattern: item.excludePattern } : {}),
     ...(typeof item.skipUnmatched === 'boolean' ? { skipUnmatched: item.skipUnmatched } : {}),
@@ -280,12 +283,13 @@ export function findClosestMatchWindow(
  * Resolves anchored line-range hunks ({ startLine, endLine, firstLine, lastLine?, replacement })
  * into exact verbatim `target` slices preserving original EOL so callers avoid echoing full blocks.
  */
-function resolveAnchoredHunks(
+async function resolveAnchoredHunks(
   entries: readonly BesraFileEdit[],
   beforeTexts: ReadonlyMap<string, string>,
   repoRoot: string,
-): { resolved: FileEdit[] } | { error: string } {
+): Promise<{ resolved: FileEdit[] } | { error: string }> {
   const resolved: FileEdit[] = [];
+  const isMultiFile = entries.length > 1;
 
   for (const entry of entries) {
     if (!entry?.hunks || entry.hunks.length === 0) {
@@ -305,6 +309,29 @@ function resolveAnchoredHunks(
 
     for (const h of entry.hunks) {
       if (typeof h.target === 'string' && h.target.length > 0) {
+        if (h.astRename && content !== undefined) {
+          let incRe: RegExp | null = null;
+          let excRe: RegExp | null = null;
+          try {
+            if (h.includePattern) incRe = new RegExp(h.includePattern);
+            if (h.excludePattern) excRe = new RegExp(h.excludePattern);
+          } catch (reErr) {
+            return { error: `Invalid includePattern/excludePattern regex in "${relPath}": ${reErr instanceof Error ? reErr.message : String(reErr)}` };
+          }
+          const astHunks = await computeAstRenameHunks(relPath, content, h.target, h.replacement, {
+            isMultiFile,
+            includeRe: incRe,
+            excludeRe: excRe,
+          });
+          for (const ah of astHunks) {
+            outHunks.push(ah);
+          }
+          const allowSkip = h.skipUnmatched ?? true;
+          if (astHunks.length === 0 && !allowSkip) {
+            return { error: `AST rename target "${h.target}" had no matching symbol references in "${relPath}".` };
+          }
+          continue;
+        }
         if ((h.wholeWord || h.includePattern || h.excludePattern) && content !== undefined) {
           let incRe: RegExp | null = null;
           let excRe: RegExp | null = null;
@@ -550,7 +577,7 @@ export async function runApplyEditsTool(
 
   let resolvedEntries: FileEdit[] | null = null;
   if (rawEntries) {
-    const anchRes = resolveAnchoredHunks(rawEntries, beforeTexts, repoRoot);
+    const anchRes = await resolveAnchoredHunks(rawEntries, beforeTexts, repoRoot);
     if ('error' in anchRes) {
       return {
         text: enforceByteBudget(anchRes.error, APPLY_EDITS_MAX_BYTES),
@@ -590,6 +617,12 @@ export async function runApplyEditsTool(
   }
 
   // Strict all-or-nothing atomicity by default.
+  if (resolvedEntries !== null && resolvedEntries.length === 0) {
+    return {
+      text: 'No matching edits applied (0 hunks matched).',
+      isError: false,
+    };
+  }
   const res = await runApplyEdits({
     ...input,
     edits: resolvedEntries ?? (input.edits as ApplyEditsInput['edits']),

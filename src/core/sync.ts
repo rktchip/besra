@@ -334,13 +334,56 @@ const SELF_CHAIN_NOISE_ATTRS = new Set([
   'os', 'sys', 're', 'io', 'math', 'time', 'pytest', 'mock', 'unittest', 'assert', 'typing', 'asyncio',
 ]);
 
-const PY_ATTR_CTOR_RE = /\b(?:self|this|[A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Z][A-Za-z0-9_]*)\s*\(/g;
-const PY_VAR_CTOR_RE = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Z][A-Za-z0-9_]*))?\s*=\s*([A-Z][A-Za-z0-9_]*)\s*\(/gm;
+const PY_ATTR_CTOR_RE = /\b(?:self|this|[A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(?:new\s+)?([A-Z][A-Za-z0-9_]*)\s*(?:::\s*new\s*)?\(/g;
+const PY_VAR_CTOR_RE = /^\s*(?:(?:const|let|var|val|mut)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Z][A-Za-z0-9_]*))?\s*:?=(?!=)\s*(?:new\s+)?([A-Z][A-Za-z0-9_]*)\s*(?:::\s*new\s*)?\(/gm;
+const VAR_FACTORY_CALL_RE =
+  /^\s*(?:(?:const|let|var|val|mut|auto)\s+)?(?:(?:self|this)\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?\s*:?=(?!=)\s*(?:await\s+)?(?:[A-Za-z_][A-Za-z0-9_]*(?:\.|::))?([a-z_][A-Za-z0-9_]*)\s*\(/gm;
+
+const FACTORY_NOISE_VARS = new Set([
+  'self', 'this', 'super', 'cls', 'i', 'j', 'k', 'x', 'y', 'v', 'ok', 'err', 'tmp', 'ret', 'val',
+  'out', 'line', 'item', 'row', 'key', 'str', 'num', 'len', 'idx', 'pos', 'end', 'start', 'count',
+  'total', 'flag', 'done', 'true', 'false', 'null', 'none', 'args', 'kwargs', 'data', 'list', 'dict',
+]);
+
+const FACTORY_NOISE_FNS = new Set([
+  'len', 'str', 'int', 'float', 'bool', 'list', 'dict', 'set', 'tuple', 'open', 'range', 'print',
+  'super', 'type', 'isinstance', 'issubclass', 'getattr', 'setattr', 'hasattr', 'delattr', 'next',
+  'iter', 'sorted', 'reversed', 'filter', 'map', 'zip', 'enumerate', 'sum', 'min', 'max', 'abs',
+  'round', 'format', 'repr', 'ord', 'chr', 'hex', 'bin', 'bytes', 'bytearray', 'any', 'all', 'vars',
+  'dir', 'id', 'hash', 'input', 'eval', 'exec', 'compile', 'require', 'import', 'parseInt',
+  'parseFloat', 'fetch', 'console', 'log', 'warn', 'error', 'debug', 'info', 'assert', 'panic',
+  'vec', 'format', 'println', 'eprintln', 'todo', 'unimplemented', 'unreachable', 'sizeof', 'typeof',
+]);
+
+function extractDirectFactoryCallBeforeDot(lineText: string, dotIdx: number): string | null {
+  // Matches `...get_service(...).method(` where `lineText[dotIdx - 1] === ')'`.
+  if (dotIdx < 4 || lineText[dotIdx - 1] !== ')') return null;
+  let depth = 0;
+  let p = dotIdx - 1;
+  while (p >= 0) {
+    const ch = lineText[p]!;
+    if (ch === ')') depth++;
+    else if (ch === '(') {
+      depth--;
+      if (depth === 0) break;
+    }
+    p--;
+  }
+  if (p <= 0 || depth !== 0) return null;
+  let end = p - 1;
+  while (end >= 0 && lineText[end] === ' ') end--;
+  let start = end;
+  while (start >= 0 && /[A-Za-z0-9_]/.test(lineText[start]!)) start--;
+  const fnName = lineText.slice(start + 1, end + 1);
+  if (fnName.length < 3 || !/^[a-z_]/.test(fnName) || FACTORY_NOISE_FNS.has(fnName)) return null;
+  return fnName;
+}
 
 /**
  * For chained attribute calls like `self.inventory.add_child(...)`, `inventory_module.inventory.add_host(...)`,
- * or `this.controller.step(...)`, enriches bare unqualified call edges (`add_child` / `add_host`) with either
- * the constructor-bound class (`InventoryData.add_host`) or the immediate receiver attribute (`inventory.add_child`)
+ * `this.controller.step(...)`, or 1-hop factory return bindings like `svc = get_service(); svc.process(...)`,
+ * enriches call edges with either the constructor-bound class (`InventoryData.add_host`), a 1-hop factory
+ * return-type hint (`svc:get_service()::process`), or the immediate receiver attribute (`inventory.add_child`)
  * so cross-file resolution binds them to the exact target class method.
  */
 function enrichSelfAttrCallReceivers(record: ExtractedFileRecord, source: string): void {
@@ -351,7 +394,7 @@ function enrichSelfAttrCallReceivers(record: ExtractedFileRecord, source: string
   while ((m = PY_ATTR_CTOR_RE.exec(source)) !== null) {
     const attr = m[1]!;
     const cls = m[2]!;
-    if (attr.length >= 3 && cls.length >= 3 && !SELF_CHAIN_NOISE_ATTRS.has(attr.replace(/^_+/, '').toLowerCase())) {
+    if (attr.length >= 2 && cls.length >= 3 && !FACTORY_NOISE_VARS.has(attr.replace(/^_+/, '').toLowerCase())) {
       attrToClass.set(attr, cls);
     }
   }
@@ -359,8 +402,26 @@ function enrichSelfAttrCallReceivers(record: ExtractedFileRecord, source: string
   while ((m = PY_VAR_CTOR_RE.exec(source)) !== null) {
     const v = m[1]!;
     const cls = m[2] || m[3]!;
-    if (v.length >= 3 && cls.length >= 3 && !SELF_CHAIN_NOISE_ATTRS.has(v.replace(/^_+/, '').toLowerCase())) {
+    if (v.length >= 2 && cls.length >= 3 && !FACTORY_NOISE_VARS.has(v.replace(/^_+/, '').toLowerCase())) {
       if (!attrToClass.has(v)) attrToClass.set(v, cls);
+    }
+  }
+
+  const attrToFactoryFn = new Map<string, string>();
+  VAR_FACTORY_CALL_RE.lastIndex = 0;
+  while ((m = VAR_FACTORY_CALL_RE.exec(source)) !== null) {
+    const v = m[1]!;
+    const fn = m[2]!;
+    const cleanV = v.replace(/^_+/, '').toLowerCase();
+    if (
+      v.length >= 1 &&
+      fn.length >= 3 &&
+      !FACTORY_NOISE_VARS.has(cleanV) &&
+      !FACTORY_NOISE_FNS.has(fn) &&
+      !attrToClass.has(v) &&
+      !attrToFactoryFn.has(v)
+    ) {
+      attrToFactoryFn.set(v, fn);
     }
   }
 
@@ -369,15 +430,24 @@ function enrichSelfAttrCallReceivers(record: ExtractedFileRecord, source: string
     if (edge.kind !== 'calls') continue;
     const fn = edge.toFqn;
     if (!fn || fn.includes(':') || fn.includes('/') || edge.line < 1) continue;
-    // Upgrade `inventory.add_host` or `holder.inventory.add_host` -> `InventoryData.add_host` when constructor-bound in the same file.
+    // Upgrade `inventory.add_host` or `holder.inventory.add_host` -> `InventoryData.add_host` or `inventory:get_inv()::add_host`.
     if (fn.includes('.')) {
       const dot = fn.lastIndexOf('.');
       const recv = fn.slice(0, dot);
       const lastSeg = recv.includes('.') ? recv.slice(recv.lastIndexOf('.') + 1) : recv;
       const method = fn.slice(dot + 1);
+      if (!method) continue;
       const boundCls = attrToClass.get(recv) ?? attrToClass.get(lastSeg);
-      if (boundCls && method) {
+      if (boundCls) {
         edge.toFqn = `${boundCls}.${method}`;
+        continue;
+      }
+      // Don't overwrite already-PascalCase class/module qualifiers.
+      if (!/^[A-Z]/.test(lastSeg)) {
+        const factoryFn = attrToFactoryFn.get(recv) ?? attrToFactoryFn.get(lastSeg);
+        if (factoryFn) {
+          edge.toFqn = `${lastSeg}:${factoryFn}()::${method}`;
+        }
       }
       continue;
     }
@@ -386,17 +456,35 @@ function enrichSelfAttrCallReceivers(record: ExtractedFileRecord, source: string
     if (!lineText) continue;
     const needle = `.${fn}(`;
     const idx = lineText.indexOf(needle);
-    if (idx <= 1) continue;
+    if (idx <= 0) continue;
+
+    // Case 1: Direct chained factory call `get_service(...).process(...)`
+    const directFactory = extractDirectFactoryCallBeforeDot(lineText, idx);
+    if (directFactory) {
+      edge.toFqn = `${directFactory}()::${fn}`;
+      continue;
+    }
+
     let start = idx - 1;
     while (start >= 0 && /[A-Za-z0-9_]/.test(lineText[start]!)) start--;
     const attr = lineText.slice(start + 1, idx);
+    if (attr.length < 1) continue;
+    const boundCls = attrToClass.get(attr);
+    if (boundCls) {
+      edge.toFqn = `${boundCls}.${fn}`;
+      continue;
+    }
+    const factoryFn = attrToFactoryFn.get(attr);
+    if (factoryFn) {
+      edge.toFqn = `${attr}:${factoryFn}()::${fn}`;
+      continue;
+    }
     if (attr.length < 3 || start < 1 || lineText[start] !== '.') continue;
     // Must be a chained attribute `<obj>.<attr>.<fn>(` where `<obj>` is an identifier.
     if (!/[A-Za-z0-9_\])]/.test(lineText[start - 1]!)) continue;
     const cleanAttr = attr.replace(/^_+/, '').toLowerCase();
     if (cleanAttr.length < 3 || SELF_CHAIN_NOISE_ATTRS.has(cleanAttr)) continue;
-    const boundCls = attrToClass.get(attr);
-    edge.toFqn = `${boundCls ?? attr}.${fn}`;
+    edge.toFqn = `${attr}.${fn}`;
   }
 }
 
@@ -415,7 +503,17 @@ function applyCommonFilePostPass(
       }
     }
   }
-  if (lang === 'python' || lang === 'ts' || lang === 'js') {
+  if (
+    lang === 'python' ||
+    lang === 'ts' ||
+    lang === 'js' ||
+    lang === 'rust' ||
+    lang === 'go' ||
+    lang === 'php' ||
+    lang === 'java' ||
+    lang === 'kotlin' ||
+    lang === 'csharp'
+  ) {
     enrichSelfAttrCallReceivers(record, source);
   }
   if (lang !== 'markdown' && lang !== 'openapi' && lang !== 'graphql' && lang !== 'manifest') {
@@ -458,7 +556,7 @@ function getGitChangedSinceCommit(repoRoot: string, fromHead: string, toHead: st
   }
 }
 
-const INDEX_SCHEMA_VERSION = '9';
+const INDEX_SCHEMA_VERSION = '10';
 // WASM kernel version stamp. Bump when the parsing modules (web-tree-sitter,
 // @repomix/tree-sitter-wasms, @lumis-sh/wasm-sql) are updated so the index
 // kernel_signature changes and sync recommends `init --force` to rebuild.
