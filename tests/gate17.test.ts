@@ -887,7 +887,11 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
       'utf8',
     );
 
-    // 3. Long tree + handoff to test tight SessionStart priority clamping
+    // 3. Long tree + community boilerplate + handoff to test boilerplate filtering & tight SessionStart priority clamping
+    fs.writeFileSync(path.join(repo, 'LICENSE'), 'MIT\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'CODE_OF_CONDUCT.md'), 'be nice\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.DS_Store'), 'junk\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"demo"}\n', 'utf8');
     for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(repo, `extra_file_${i}_with_long_name.txt`), 'x\n', 'utf8');
     fs.writeFileSync(path.join(repo, '.besra/handoff.md'), '- Goal: Verify safe clamping\n- Next: Run tests\n', 'utf8');
 
@@ -905,6 +909,9 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(tsIoAuto.text.includes('src/batch.ts:4') && tsIoAuto.text.includes('[LOOP->IO]'), tsIoAuto.text);
 
     const { buildTurnZeroSnapshot } = await import('../src/cli/session-start.js');
+    const fullSnap = await buildTurnZeroSnapshot(repo, { env, disableShadowSync: true });
+    assert.ok(fullSnap.includes('package.json'), `real manifest missing: ${fullSnap}`);
+    assert.equal(/\b(?:LICENSE|CODE_OF_CONDUCT\.md|\.DS_Store)\b/.test(fullSnap), false, `boilerplate leaked: ${fullSnap}`);
     const tightSnap = await buildTurnZeroSnapshot(repo, { env, disableShadowSync: true, maxBytes: 380 });
     assert.ok(tightSnap.includes('handoff:'), `handoff was truncated: ${tightSnap}`);
     assert.ok(tightSnap.includes('MCP: pass cwd='), `MCP instruction was truncated: ${tightSnap}`);

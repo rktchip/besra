@@ -27,7 +27,6 @@ export type SessionStartFormat = 'antigravity' | 'claude';
 
 const MAX_STDIN_BYTES = 256 * 1024;
 const MAX_SNAPSHOT_BYTES = 1100;
-const LARGE_REPO_SNAPSHOT_BYTES = 880;
 const TREE_SKIP_DIRS = new Set([
   '.git',
   '.besra',
@@ -76,7 +75,12 @@ const TREE_SKIP_DIRS = new Set([
   '.gradle',
   '.idea',
   '.vs',
+  '.tx',
+  'licenses',
+  'changelogs',
 ]);
+const TREE_SKIP_FILE_RE =
+  /^(?:license(?:\.[^.]+)?|copying(?:\.[^.]+)?|notice(?:\.[^.]+)?|authors(?:\.[^.]+)?|contributors(?:\.[^.]+)?|code_of_conduct(?:\.[^.]+)?|contributing(?:\.[^.]+)?|community(?:\.[^.]+)?|issue_triage(?:\.[^.]+)?|security\.md|support\.md|citation\.cff|third_party_notices(?:\.[^.]+)?|install(?:\.(?:md|txt|rst))?|manifest\.in|\.ds_store|thumbs\.db|\.editorconfig|\.flake8|\.nvmrc|\.node-version|\.python-version|\.git-blame-ignore-revs|\.mailmap|\.cherry_picker\.toml|\.pre-commit-config\.ya?ml|\.readthedocs\.ya?ml|\.gitmodules)$/i;
 const TREE_SKIP_FILES = new Set([
   '.mcp.json',
   '.gitignore',
@@ -186,7 +190,7 @@ function readTopLevelTree(repoRoot: string, maxEntries = 24): string {
       ) continue;
       dirs.push(`${e.name}/`);
     } else if (e.isFile()) {
-      if (TREE_SKIP_FILES.has(e.name)) continue;
+      if (TREE_SKIP_FILES.has(e.name) || TREE_SKIP_FILE_RE.test(e.name)) continue;
       files.push(e.name);
     }
   }
@@ -336,12 +340,11 @@ export async function buildTurnZeroSnapshot(
 ): Promise<string> {
   const env = opts?.env ?? process.env;
   const root = normalizeRepoRoot(workspaceRoot);
-  const { summary: indexSummary, fileCount, docFiles, hubs, subprojects, savedHead } = await readExistingIndexSummary(root, env);
+  const { summary: indexSummary, docFiles, hubs, subprojects, savedHead } = await readExistingIndexSummary(root, env);
   if (!opts?.disableShadowSync) {
     maybeSpawnShadowSync(root, savedHead, env);
   }
-  const isLargeRepo = fileCount > 1000;
-  const treeLine = readTopLevelTree(root, isLargeRepo ? 16 : 22);
+  const treeLine = readTopLevelTree(root, 22);
   const manifestLine = formatSessionManifestLine(extractRuntimeManifest(root));
   const handoffLine = readHandoffCompactLine(root);
   const effectiveSubs = subprojects.length > 0 ? subprojects : detectSubprojects(root);
@@ -355,12 +358,12 @@ export async function buildTurnZeroSnapshot(
   if (nonRootSubs.length > 0) {
     middleLines.push(`subprojects: ${nonRootSubs.slice(0, 5).map((s) => `${s.rootRel}(${s.kind})`).join(', ')}`);
   }
-  if (hubs.length > 0) middleLines.push(`hubs: ${hubs.slice(0, isLargeRepo ? 3 : 4).join(', ')}`);
-  if (docFiles.length > 0) middleLines.push(`docs: ${docFiles.slice(0, isLargeRepo ? 4 : 6).join(', ')}`);
+  if (hubs.length > 0) middleLines.push(`hubs: ${hubs.slice(0, 4).join(', ')}`);
+  if (docFiles.length > 0) middleLines.push(`docs: ${docFiles.slice(0, 6).join(', ')}`);
   if (manifestLine) middleLines.push(manifestLine);
 
-  // Pin header + handoff + MCP footer so adaptive clamping NEVER truncates critical instructions.
-  const budget = opts?.maxBytes ?? (isLargeRepo ? LARGE_REPO_SNAPSHOT_BYTES : MAX_SNAPSHOT_BYTES);
+  // Pin header + handoff + MCP footer so clamping NEVER truncates critical instructions.
+  const budget = opts?.maxBytes ?? MAX_SNAPSHOT_BYTES;
   const full = [headerLine, ...middleLines, ...pinnedTail].join('\n');
   if (Buffer.byteLength(full, 'utf8') <= budget) return full;
 
