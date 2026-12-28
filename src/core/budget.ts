@@ -58,6 +58,27 @@ export function packCardSections(header: string, sections: CardSection[], maxByt
 
   const selected: string[][] = nonEmpty.map(() => []);
   const omitted: number[] = nonEmpty.map((s) => s.lines.length);
+  const headingBytes = nonEmpty.map((s) => 2 + utf8Bytes(`## ${s.heading}`));
+  const lineBytes = nonEmpty.map((s) => s.lines.map((l) => 1 + utf8Bytes(l)));
+  const footerBytesFor = (rem: number): number => (rem > 0 ? 1 + utf8Bytes(`- ... +${rem} more`) : 0);
+
+  let currentBytes = utf8Bytes(header);
+
+  const tryAddLine = (idx: number, sec: CardSection, nextIdx: number): boolean => {
+    const prevTaken = selected[idx]!.length;
+    const prevOmitted = omitted[idx]!;
+    const nextOmitted = sec.lines.length - (prevTaken + 1);
+    const delta =
+      (prevTaken === 0 ? headingBytes[idx]! : 0) +
+      lineBytes[idx]![nextIdx]! +
+      footerBytesFor(nextOmitted) -
+      (prevTaken > 0 ? footerBytesFor(prevOmitted) : 0);
+    if (currentBytes + delta > maxBytes) return false;
+    selected[idx]!.push(sec.lines[nextIdx]!);
+    omitted[idx] = nextOmitted;
+    currentBytes += delta;
+    return true;
+  };
 
   const render = (): string => {
     const parts: string[] = [header];
@@ -75,27 +96,14 @@ export function packCardSections(header: string, sections: CardSection[], maxByt
   for (const { sec, idx } of byPriority) {
     const target = Math.min(sec.minLines ?? 1, sec.lines.length);
     for (let k = 0; k < target; k++) {
-      selected[idx]!.push(sec.lines[k]!);
-      omitted[idx] = sec.lines.length - selected[idx]!.length;
-      if (utf8Bytes(render()) > maxBytes) {
-        selected[idx]!.pop();
-        omitted[idx] = sec.lines.length - selected[idx]!.length;
-        break;
-      }
+      if (!tryAddLine(idx, sec, k)) break;
     }
   }
 
   // Pass 2: fill remaining lines in priority order.
   for (const { sec, idx } of byPriority) {
     while (selected[idx]!.length < sec.lines.length) {
-      const nextIdx = selected[idx]!.length;
-      selected[idx]!.push(sec.lines[nextIdx]!);
-      omitted[idx] = sec.lines.length - selected[idx]!.length;
-      if (utf8Bytes(render()) > maxBytes) {
-        selected[idx]!.pop();
-        omitted[idx] = sec.lines.length - selected[idx]!.length;
-        break;
-      }
+      if (!tryAddLine(idx, sec, selected[idx]!.length)) break;
     }
   }
 

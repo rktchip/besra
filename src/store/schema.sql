@@ -175,6 +175,8 @@ CREATE INDEX IF NOT EXISTS idx_files_layer ON files(layer);
 CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_symbols_fqn ON symbols(fqn);
+CREATE INDEX IF NOT EXISTS idx_symbols_name_lower ON symbols(lower(name));
+CREATE INDEX IF NOT EXISTS idx_symbols_fqn_lower ON symbols(lower(fqn));
 CREATE INDEX IF NOT EXISTS idx_symbols_norm_ast ON symbols(norm_ast_hash);
 CREATE INDEX IF NOT EXISTS idx_edges_to_fqn ON edges(to_fqn);
 CREATE INDEX IF NOT EXISTS idx_edges_from_kind ON edges(from_file_id, kind);

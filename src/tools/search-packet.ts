@@ -302,17 +302,26 @@ function parseRgMatchLines(
   cwd: string,
   deps: PacketHelperDeps,
   includeGenerated: boolean,
+  genSkipCache?: Map<string, boolean>,
 ): Array<{ relPath: string; line: number; text: string }> {
   const hits: Array<{ relPath: string; line: number; text: string }> = [];
+  const skipCache = genSkipCache ?? new Map<string, boolean>();
   let curFile: string | null = null;
   for (const rawLine of rawText.split('\n')) {
     const t = rawLine.trim();
     if (!t || t.startsWith('##') || t.startsWith('(') || t.startsWith('...')) continue;
     if (!rawLine.startsWith(' ') && !rawLine.startsWith('\t')) {
       const cand = deps.extractLinePath(t, cwd) ?? t.replace(/:\d+.*$/, '').replaceAll('\\', '/');
-      if (!includeGenerated && (isGeneratedOrMinifiedFile(path.join(cwd, cand), cand).skip || deps.BINARY_MEDIA_RE.test(cand))) {
-        curFile = null;
-        continue;
+      if (!includeGenerated) {
+        let skip = skipCache.get(cand);
+        if (skip === undefined) {
+          skip = isGeneratedOrMinifiedFile(path.join(cwd, cand), cand).skip || deps.BINARY_MEDIA_RE.test(cand);
+          skipCache.set(cand, skip);
+        }
+        if (skip) {
+          curFile = null;
+          continue;
+        }
       }
       curFile = cand;
       continue;
@@ -347,7 +356,8 @@ async function runServeRankedSweep(
     },
     allowNativeBinary ? undefined : { forceNodeFallback: true },
   );
-  const parsed = parseRgMatchLines(res.text, cwd, deps, includeGenerated);
+  const genSkipCache = new Map<string, boolean>();
+  const parsed = parseRgMatchLines(res.text, cwd, deps, includeGenerated, genSkipCache);
   const byFile = new Map<string, Array<{ relPath: string; line: number; text: string }>>();
   for (const h of parsed) {
     const list = byFile.get(h.relPath) ?? [];
@@ -380,8 +390,13 @@ async function runServeRankedSweep(
         if (!cm?.[1] || !cm[2]) continue;
         const rel = cm[1].replaceAll('\\', '/');
         if (isSecretEnvFile(rel)) continue;
-        if (!includeGenerated && (isGeneratedOrMinifiedFile(path.join(cwd, rel), rel).skip || deps.BINARY_MEDIA_RE.test(rel))) {
-          continue;
+        if (!includeGenerated) {
+          let skip = genSkipCache.get(rel);
+          if (skip === undefined) {
+            skip = isGeneratedOrMinifiedFile(path.join(cwd, rel), rel).skip || deps.BINARY_MEDIA_RE.test(rel);
+            genSkipCache.set(rel, skip);
+          }
+          if (skip) continue;
         }
         const total = Number.parseInt(cm[2], 10);
         countMap.set(rel, total);
@@ -881,10 +896,29 @@ export async function runPacketStyleQuery(opts: {
     ];
     if (codeHits.length > 0) {
       out.push('### Matched Code Files');
+      const symsByFileId = new Map<number, Array<{ name: string; start_line: number; end_line: number }>>();
+      const uniqueFileIds = [...new Set(codeHits.map((c) => Number(c.file_id)))];
+      const CHUNK = 200;
+      for (let i = 0; i < uniqueFileIds.length; i += CHUNK) {
+        const chunk = uniqueFileIds.slice(i, i + CHUNK);
+        const ph = chunk.map(() => '?').join(',');
+        const rows = store.db
+          .prepare(`SELECT file_id, name, start_line, end_line FROM symbols WHERE file_id IN (${ph}) ORDER BY file_id, start_line`)
+          .all(...chunk) as Array<{ file_id: number; name: string; start_line: number; end_line: number }>;
+        for (const r of rows) {
+          const fid = Number(r.file_id);
+          let arr = symsByFileId.get(fid);
+          if (!arr) {
+            arr = [];
+            symsByFileId.set(fid, arr);
+          }
+          if (arr.length < 3) {
+            arr.push({ name: r.name, start_line: r.start_line, end_line: r.end_line });
+          }
+        }
+      }
       for (const c of codeHits) {
-        const syms = store.db
-          .prepare('SELECT name, start_line, end_line FROM symbols WHERE file_id = ? ORDER BY start_line LIMIT 3')
-          .all(c.file_id) as Array<{ name: string; start_line: number; end_line: number }>;
+        const syms = symsByFileId.get(Number(c.file_id)) ?? [];
         const symSummary = syms.length > 0 ? ` — syms: ${syms.map((s) => `${s.name} [${s.start_line}-${s.end_line}]`).join(', ')}` : '';
         out.push(`- ${c.actual_path} (${c.groupHits}/${groups.length} terms)${symSummary}`);
       }
@@ -968,47 +1002,48 @@ export async function runPacketStyleQuery(opts: {
   if (type === 'fills_of') {
     const bareField = pattern.trim().split(/\.|->/).pop() ?? pattern.trim();
     const esc = escapeRegex(bareField);
-    // 1. Find direct non-null writes AND output-arg / mutator calls passing `var` or `&var` (e.g. `moe_plan(w, ...)`, `cudaMalloc(&w.ex_ptr, ...)`).
-    const directAssignSweep = await runServeRankedSweep(
-      cwd,
-      {
-        type: 'regex',
-        pattern: `(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?:[^=]|$)|(?:->|\\.|\\b)${esc}(?:\\[[^\\]]*\\])?\\.(?:assign|fill|zero|push_back|emplace_back|resize|set)\\(`,
-        path: queryPath,
-        glob: baseGlob,
-      },
-      deps,
-      includeGenerated,
-      Math.max(12, maxMatches * 2),
-      allowNativeBinary,
-    );
-    const outArgSweep = await runServeRankedSweep(
-      cwd,
-      {
-        type: 'regex',
-        pattern: `\\b([A-Za-z_][A-Za-z0-9_:]*)\\s*\\(((?:[^()]|\\([^()]*\\))*(?:&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}|(?:->|\\.|\\b)${esc}\\b)(?:[^()]|\\([^()]*\\))*)\\)`,
-        path: queryPath,
-        glob: baseGlob,
-      },
-      deps,
-      includeGenerated,
-      Math.max(12, maxMatches * 2),
-      allowNativeBinary,
-    );
-
-    const argPassSweep = await runServeRankedSweep(
-      cwd,
-      {
-        type: 'regex',
-        pattern: `(?:->|\\.|\\b)${esc}\\b`,
-        path: queryPath,
-        glob: baseGlob,
-      },
-      deps,
-      includeGenerated,
-      Math.max(18, maxMatches * 3),
-      allowNativeBinary,
-    );
+    // 1. Find direct non-null writes AND output-arg / mutator calls passing `var` or `&var` (parallelized).
+    const [directAssignSweep, outArgSweep, argPassSweep] = await Promise.all([
+      runServeRankedSweep(
+        cwd,
+        {
+          type: 'regex',
+          pattern: `(?:->|\\.|\\b)${esc}\\s*(?:\\[[^\\]]*\\]\\s*)?=(?:[^=]|$)|(?:->|\\.|\\b)${esc}(?:\\[[^\\]]*\\])?\\.(?:assign|fill|zero|push_back|emplace_back|resize|set)\\(`,
+          path: queryPath,
+          glob: baseGlob,
+        },
+        deps,
+        includeGenerated,
+        Math.max(12, maxMatches * 2),
+        allowNativeBinary,
+      ),
+      runServeRankedSweep(
+        cwd,
+        {
+          type: 'regex',
+          pattern: `\\b([A-Za-z_][A-Za-z0-9_:]*)\\s*\\(((?:[^()]|\\([^()]*\\))*(?:&\\s*(?:[A-Za-z_][\\w]*(?:\\.|->))?${esc}|(?:->|\\.|\\b)${esc}\\b)(?:[^()]|\\([^()]*\\))*)\\)`,
+          path: queryPath,
+          glob: baseGlob,
+        },
+        deps,
+        includeGenerated,
+        Math.max(12, maxMatches * 2),
+        allowNativeBinary,
+      ),
+      runServeRankedSweep(
+        cwd,
+        {
+          type: 'regex',
+          pattern: `(?:->|\\.|\\b)${esc}\\b`,
+          path: queryPath,
+          glob: baseGlob,
+        },
+        deps,
+        includeGenerated,
+        Math.max(18, maxMatches * 3),
+        allowNativeBinary,
+      ),
+    ]);
 
     const out: string[] = [`## Query ${queryIndex} [fills_of] ${pattern}${scopeSuffix}`];
     const directReal = directAssignSweep.kept.filter((h) => !isTrivialNullWrite(h.text));

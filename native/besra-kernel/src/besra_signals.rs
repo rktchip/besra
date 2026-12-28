@@ -59,6 +59,7 @@ pub struct BesraEdgeOut {
     pub to_fqn: String,
     pub kind: String,
     pub line: u32,
+    pub confidence: Option<String>,
 }
 
 #[napi(object)]
@@ -110,6 +111,7 @@ pub struct BesraExtractResult {
     pub content_hash: Option<String>,
     pub loc: Option<u32>,
     pub byte_size: Option<u32>,
+    pub post_pass_applied: Option<bool>,
 }
 
 pub fn sha1_hex_full(text: &str) -> String {
@@ -904,7 +906,8 @@ fn walk_ast_extras(root_node: Node, initial_in_loop: bool, ctx: &mut AstExtrasCt
                             to_fqn: cleaned.to_string(),
                             kind: "calls".to_string(),
                             line,
-                        });
+            confidence: None,
+        });
                     }
                 }
             }
@@ -1058,7 +1061,8 @@ pub fn enrich_from_emit(
                 to_fqn,
                 kind: edge_kind.to_string(),
                 line: clean_line,
-            });
+            confidence: None,
+        });
         }
     }
 
@@ -1092,7 +1096,8 @@ pub fn enrich_from_emit(
                 to_fqn,
                 kind: edge_kind.to_string(),
                 line,
-            });
+            confidence: None,
+        });
         }
     }
 
@@ -1176,7 +1181,8 @@ pub fn enrich_from_emit(
                             to_fqn: callee,
                             kind: "calls".to_string(),
                             line,
-                        });
+            confidence: None,
+        });
                     }
                 }
             }
@@ -1226,7 +1232,7 @@ pub fn enrich_from_emit(
         includes,
         loop_io: loop_io_sites,
         extra_edges,
-        hygiene: hygiene_issues,
+        hygiene: mut hygiene_issues,
         call_sites,
         ..
     } = ctx;
@@ -1294,12 +1300,15 @@ pub fn enrich_from_emit(
                             to_fqn: qualified,
                             kind: "calls".to_string(),
                             line: line_num,
-                        });
+            confidence: None,
+        });
                     }
                 }
             }
         }
     }
+
+    apply_common_post_pass(&mut edges, &mut hygiene_issues, language, raw_content);
 
     Ok(BesraExtractResult {
         parse_error,
@@ -1314,8 +1323,518 @@ pub fn enrich_from_emit(
         content_hash: None,
         loc: None,
         byte_size: None,
+        post_pass_applied: Some(true),
     })
 }
+
+// ---------------------------------------------------------------------------
+// Ported common file post-pass helpers (exact parity with src/core/sync.ts
+// applyCommonFilePostPass + src/extractors/protocol.ts).
+// Eliminates JS fs.readFileSync solely for post-pass signals during disk batch.
+// ---------------------------------------------------------------------------
+
+fn py_type_checking_if_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^([ \t]*)if\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?TYPE_CHECKING\b[^#]*:").unwrap()
+    })
+}
+
+fn find_python_type_checking_lines(source: &str) -> HashSet<u32> {
+    let mut out: HashSet<u32> = HashSet::new();
+    if !source.contains("TYPE_CHECKING") {
+        return out;
+    }
+    let mut in_block = false;
+    let mut block_indent: usize = 0;
+    for (i, raw) in source.lines().enumerate() {
+        let trimmed = raw.trim();
+        let line_num = i as u32 + 1;
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            if in_block {
+                out.insert(line_num);
+            }
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        if in_block {
+            if indent > block_indent {
+                out.insert(line_num);
+                continue;
+            }
+            in_block = false;
+            block_indent = 0;
+        }
+        if let Some(cap) = py_type_checking_if_re().captures(raw) {
+            in_block = true;
+            block_indent = cap.get(1).map(|m| m.as_str().len()).unwrap_or(0);
+            out.insert(line_num);
+        }
+    }
+    out
+}
+
+fn is_self_chain_noise_attr(s: &str) -> bool {
+    matches!(
+        s,
+        "self" | "this" | "super" | "cls" | "obj" | "item" | "node" | "res" | "ret" | "val"
+        | "tmp" | "ctx" | "req" | "app" | "data" | "list" | "dict" | "set" | "map" | "str"
+        | "int" | "args" | "kwargs" | "out" | "err" | "log" | "logger" | "config" | "conf"
+        | "opts" | "options" | "params" | "state" | "result" | "results" | "response"
+        | "client" | "server" | "path" | "file" | "dir" | "name" | "type" | "key" | "value"
+        | "values" | "keys" | "items" | "text" | "body" | "line" | "lines" | "headers"
+        | "meta" | "info" | "json" | "yaml" | "xml" | "http" | "url" | "env" | "os" | "sys"
+        | "re" | "io" | "math" | "time" | "pytest" | "mock" | "unittest" | "assert"
+        | "typing" | "asyncio"
+    )
+}
+
+fn is_factory_noise_var(s: &str) -> bool {
+    matches!(
+        s,
+        "self" | "this" | "super" | "cls" | "i" | "j" | "k" | "x" | "y" | "v" | "ok" | "err"
+        | "tmp" | "ret" | "val" | "out" | "line" | "item" | "row" | "key" | "str" | "num"
+        | "len" | "idx" | "pos" | "end" | "start" | "count" | "total" | "flag" | "done"
+        | "true" | "false" | "null" | "none" | "args" | "kwargs" | "data" | "list" | "dict"
+    )
+}
+
+fn is_factory_noise_fn(s: &str) -> bool {
+    matches!(
+        s,
+        "len" | "str" | "int" | "float" | "bool" | "list" | "dict" | "set" | "tuple" | "open"
+        | "range" | "print" | "super" | "type" | "isinstance" | "issubclass" | "getattr"
+        | "setattr" | "hasattr" | "delattr" | "next" | "iter" | "sorted" | "reversed"
+        | "filter" | "map" | "zip" | "enumerate" | "sum" | "min" | "max" | "abs" | "round"
+        | "format" | "repr" | "ord" | "chr" | "hex" | "bin" | "bytes" | "bytearray" | "any"
+        | "all" | "vars" | "dir" | "id" | "hash" | "input" | "eval" | "exec" | "compile"
+        | "require" | "import" | "parseInt" | "parseFloat" | "fetch" | "console" | "log"
+        | "warn" | "error" | "debug" | "info" | "assert" | "panic" | "vec" | "println"
+        | "eprintln" | "todo" | "unimplemented" | "unreachable" | "sizeof" | "typeof"
+    )
+}
+
+fn py_attr_ctor_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:self|this|[A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:new\s+)?([A-Z][A-Za-z0-9_]*)\s*(?:::\s*new\s*)?\(").unwrap()
+    })
+}
+
+fn py_var_ctor_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*(?:(?:const|let|var|val|mut)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Z][A-Za-z0-9_]*))?\s*:?=\s*(?:new\s+)?([A-Z][A-Za-z0-9_]*)\s*(?:::\s*new\s*)?\(").unwrap()
+    })
+}
+
+fn var_factory_call_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*(?:(?:const|let|var|val|mut|auto)\s+)?(?:(?:self|this)\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?\s*:?=\s*(?:await\s+)?(?:[A-Za-z_][A-Za-z0-9_]*(?:\.|::))?([a-z_][A-Za-z0-9_]*)\s*\(").unwrap()
+    })
+}
+
+/// Rejects `==` where the JS regex used negative lookahead `=(?!=)`.
+fn eq_is_not_double_eq(source: &str, full_match_start: usize, full_match_end: usize) -> bool {
+    let slice = &source[full_match_start..full_match_end];
+    if let Some(pos) = slice.find('=') {
+        let after = slice.as_bytes().get(pos + 1).copied();
+        return after != Some(b'=');
+    }
+    true
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn extract_direct_factory_call_before_dot(line_text: &str, dot_idx: usize) -> Option<&str> {
+    let bytes = line_text.as_bytes();
+    if dot_idx < 4 || dot_idx > bytes.len() || bytes[dot_idx - 1] != b')' {
+        return None;
+    }
+    let mut depth: i32 = 0;
+    let mut p = dot_idx - 1;
+    loop {
+        match bytes[p] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if p == 0 {
+            return None;
+        }
+        p -= 1;
+    }
+    if p == 0 || depth != 0 {
+        return None;
+    }
+    let mut end = p;
+    while end > 0 && bytes[end - 1] == b' ' {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let fn_name = &line_text[start..end];
+    if fn_name.len() < 3 {
+        return None;
+    }
+    let first = fn_name.as_bytes()[0];
+    if !(first.is_ascii_lowercase() || first == b'_') || is_factory_noise_fn(fn_name) {
+        return None;
+    }
+    Some(fn_name)
+}
+
+fn enrich_self_attr_call_receivers(edges: &mut [BesraEdgeOut], source: &str) {
+    if !source.contains('.') {
+        return;
+    }
+    let has_candidate_edge = edges.iter().any(|e| {
+        e.kind == "calls"
+            && !e.to_fqn.is_empty()
+            && !e.to_fqn.contains(':')
+            && !e.to_fqn.contains('/')
+            && e.line >= 1
+    });
+    if !has_candidate_edge {
+        return;
+    }
+    let mut attr_to_class: HashMap<&str, &str> = HashMap::new();
+    let mut attr_to_factory_fn: HashMap<&str, &str> = HashMap::new();
+    let has_eq = source.contains('=');
+    if has_eq {
+        for cap in py_attr_ctor_re().captures_iter(source) {
+            let Some(whole) = cap.get(0) else { continue };
+            if !eq_is_not_double_eq(source, whole.start(), whole.end()) {
+                continue;
+            }
+            let (Some(attr_m), Some(cls_m)) = (cap.get(1), cap.get(2)) else { continue };
+            let attr = attr_m.as_str();
+            let cls = cls_m.as_str();
+            let clean_attr = attr.trim_start_matches('_').to_ascii_lowercase();
+            if attr.len() >= 2 && cls.len() >= 3 && !is_factory_noise_var(&clean_attr) {
+                attr_to_class.insert(attr, cls);
+            }
+        }
+        for cap in py_var_ctor_re().captures_iter(source) {
+            let Some(whole) = cap.get(0) else { continue };
+            if !eq_is_not_double_eq(source, whole.start(), whole.end()) {
+                continue;
+            }
+            let Some(v_m) = cap.get(1) else { continue };
+            let Some(cls_m) = cap.get(2).or_else(|| cap.get(3)) else { continue };
+            let v = v_m.as_str();
+            let cls = cls_m.as_str();
+            let clean_v = v.trim_start_matches('_').to_ascii_lowercase();
+            if v.len() >= 2 && cls.len() >= 3 && !is_factory_noise_var(&clean_v) {
+                attr_to_class.entry(v).or_insert(cls);
+            }
+        }
+
+        for cap in var_factory_call_re().captures_iter(source) {
+            let Some(whole) = cap.get(0) else { continue };
+            if !eq_is_not_double_eq(source, whole.start(), whole.end()) {
+                continue;
+            }
+            let (Some(v_m), Some(fn_m)) = (cap.get(1), cap.get(2)) else { continue };
+            let v = v_m.as_str();
+            let fn_name = fn_m.as_str();
+            let clean_v = v.trim_start_matches('_').to_ascii_lowercase();
+            if !v.is_empty()
+                && fn_name.len() >= 3
+                && !is_factory_noise_var(&clean_v)
+                && !is_factory_noise_fn(fn_name)
+                && !attr_to_class.contains_key(v)
+            {
+                attr_to_factory_fn.entry(v).or_insert(fn_name);
+            }
+        }
+    }
+
+    let mut lines: Option<Vec<&str>> = None;
+    for edge in edges.iter_mut() {
+        if edge.kind != "calls" {
+            continue;
+        }
+        let fn_name = edge.to_fqn.as_str();
+        if fn_name.is_empty() || fn_name.contains(':') || fn_name.contains('/') || edge.line < 1 {
+            continue;
+        }
+        if let Some(dot) = fn_name.rfind('.') {
+            let recv = &fn_name[..dot];
+            let last_seg = recv.rsplit_once('.').map(|(_, s)| s).unwrap_or(recv);
+            let method = &fn_name[dot + 1..];
+            if method.is_empty() {
+                continue;
+            }
+            if let Some(bound_cls) = attr_to_class.get(recv).or_else(|| attr_to_class.get(last_seg)) {
+                edge.to_fqn = format!("{bound_cls}.{method}");
+                continue;
+            }
+            let starts_upper = last_seg.as_bytes().first().map(|b| b.is_ascii_uppercase()).unwrap_or(false);
+            if !starts_upper {
+                if let Some(factory_fn) = attr_to_factory_fn.get(recv).or_else(|| attr_to_factory_fn.get(last_seg)) {
+                    edge.to_fqn = format!("{last_seg}:{factory_fn}()::{method}");
+                }
+            }
+            continue;
+        }
+        let line_vec = lines.get_or_insert_with(|| source.lines().collect());
+        let line_idx = (edge.line - 1) as usize;
+        let Some(&line_text) = line_vec.get(line_idx) else { continue };
+        let needle = format!(".{fn_name}(");
+        let Some(idx) = line_text.find(&needle) else { continue };
+        if idx == 0 {
+            continue;
+        }
+
+        if let Some(direct_factory) = extract_direct_factory_call_before_dot(line_text, idx) {
+            edge.to_fqn = format!("{direct_factory}()::{fn_name}");
+            continue;
+        }
+
+        let bytes = line_text.as_bytes();
+        let mut start = idx;
+        while start > 0 && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        let attr = &line_text[start..idx];
+        if attr.is_empty() {
+            continue;
+        }
+        if let Some(bound_cls) = attr_to_class.get(attr) {
+            edge.to_fqn = format!("{bound_cls}.{fn_name}");
+            continue;
+        }
+        if let Some(factory_fn) = attr_to_factory_fn.get(attr) {
+            edge.to_fqn = format!("{attr}:{factory_fn}()::{fn_name}");
+            continue;
+        }
+        if attr.len() < 3 || start < 2 || bytes[start - 1] != b'.' {
+            continue;
+        }
+        let prev = bytes[start - 2];
+        if !(is_ident_byte(prev) || prev == b')' || prev == b']') {
+            continue;
+        }
+        let clean_attr = attr.trim_start_matches('_').to_ascii_lowercase();
+        if clean_attr.len() < 3 || is_self_chain_noise_attr(&clean_attr) {
+            continue;
+        }
+        edge.to_fqn = format!("{attr}.{fn_name}");
+    }
+}
+
+fn inline_doc_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?://|#)\s*@doc\s+([^\s,;)]+)").unwrap())
+}
+
+fn extract_inline_doc_tags(edges: &mut Vec<BesraEdgeOut>, source: &str) {
+    if !source.contains("@doc") {
+        return;
+    }
+    let re = inline_doc_tag_re();
+    for (i, line) in source.lines().enumerate() {
+        let Some(cap) = re.captures(line) else { continue };
+        let Some(m) = cap.get(1) else { continue };
+        let raw = m.as_str().trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            continue;
+        }
+        let normalized = raw.replace('\\', "/");
+        edges.push(BesraEdgeOut {
+            from_symbol_fqn: None,
+            to_fqn: format!("doc:{normalized}"),
+            kind: "documents".to_string(),
+            line: i as u32 + 1,
+            confidence: Some("extracted".to_string()),
+        });
+    }
+}
+
+fn swallowed_catch_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}").unwrap())
+}
+
+fn swallowed_go_err_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bif\s+err\s*!=\s*nil\s*\{\s*\}").unwrap())
+}
+
+fn swallowed_rust_err_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bErr\s*\([^)]*\)\s*=>\s*\{\s*\}").unwrap())
+}
+
+fn collapse_ws_limit(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    let mut prev_ws = false;
+    let mut count = 0;
+    for ch in s.chars() {
+        if count >= max_chars {
+            break;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            count += 1;
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn detect_polyglot_swallowed_errors(
+    issues: &mut Vec<BesraHygieneIssueOut>,
+    language: &str,
+    source: &str,
+) {
+    let re = match language {
+        "php" | "kotlin" | "java" | "csharp" => {
+            if !source.contains("catch") { return; }
+            swallowed_catch_re()
+        }
+        "go" => {
+            if !source.contains("err") { return; }
+            swallowed_go_err_re()
+        }
+        "rust" => {
+            if !source.contains("Err") { return; }
+            swallowed_rust_err_re()
+        }
+        _ => return,
+    };
+    for m in re.find_iter(source) {
+        let matched = m.as_str();
+        let lower = matched.to_ascii_lowercase();
+        if lower.contains("besra-ignore") || lower.contains("allow-swallow") {
+            continue;
+        }
+        let line = source[..m.start()].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        issues.push(BesraHygieneIssueOut {
+            kind: "swallowed_error".to_string(),
+            line,
+            snippet: collapse_ws_limit(matched, 100),
+        });
+    }
+}
+
+fn suppression_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(@ts-ignore|@ts-expect-error|eslint-disable(?:-next-line|-line)?|@Suppress\b|#\s*noqa\b|besra-ignore)(.*)$").unwrap()
+    })
+}
+
+fn suppression_tail_strip_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?:\*/\s*$|-->\s*$|"\s*\)\s*$|\)\s*$)"#).unwrap())
+}
+
+fn rationale_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:--|:|because|reason\s*[:=])\s*[A-Za-z0-9]{2,}|\s+[A-Za-z][A-Za-z0-9_-]{3,}\s+[A-Za-z][A-Za-z0-9_-]{2,}").unwrap()
+    })
+}
+
+fn contains_ascii_icase(hay: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 || hay.len() < n {
+        return false;
+    }
+    hay.windows(n).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn has_suppression_marker(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.contains(&b'@')
+        && (contains_ascii_icase(b, b"@ts-ignore")
+            || contains_ascii_icase(b, b"@ts-expect-error")
+            || contains_ascii_icase(b, b"@suppress"))
+    {
+        return true;
+    }
+    if b.contains(&b'#') && contains_ascii_icase(b, b"noqa") {
+        return true;
+    }
+    contains_ascii_icase(b, b"eslint-disable") || contains_ascii_icase(b, b"besra-ignore")
+}
+
+fn find_unreasoned_suppressions(issues: &mut Vec<BesraHygieneIssueOut>, source: &str) {
+    // Whole-file zero-alloc pre-guard: skips line iteration completely on files without suppressions.
+    if !has_suppression_marker(source) {
+        return;
+    }
+    let quick_hit = has_suppression_marker;
+    let sup_re = suppression_re();
+    let strip_re = suppression_tail_strip_re();
+    let rat_re = rationale_re();
+    for (i, line) in source.lines().enumerate() {
+        if !quick_hit(line) {
+            continue;
+        }
+        let Some(cap) = sup_re.captures(line) else { continue };
+        let tail_raw = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let tail = strip_re.replace(tail_raw, "");
+        if !rat_re.is_match(tail.trim()) {
+            let snippet: String = line.trim().chars().take(100).collect();
+            issues.push(BesraHygieneIssueOut {
+                kind: "unreasoned_suppression".to_string(),
+                line: i as u32 + 1,
+                snippet,
+            });
+        }
+    }
+}
+
+fn apply_common_post_pass(
+    edges: &mut Vec<BesraEdgeOut>,
+    hygiene_issues: &mut Vec<BesraHygieneIssueOut>,
+    language: &str,
+    source: &str,
+) {
+    if language == "python" && source.contains("TYPE_CHECKING") {
+        let tc_lines = find_python_type_checking_lines(source);
+        if !tc_lines.is_empty() {
+            for edge in edges.iter_mut() {
+                if edge.kind == "imports" && tc_lines.contains(&edge.line) {
+                    edge.confidence = Some("type_only".to_string());
+                }
+            }
+        }
+    }
+    if matches!(
+        language,
+        "python" | "ts" | "tsx" | "js" | "jsx" | "rust" | "go" | "php" | "java" | "kotlin" | "csharp"
+    ) {
+        enrich_self_attr_call_receivers(edges, source);
+    }
+    extract_inline_doc_tags(edges, source);
+    detect_polyglot_swallowed_errors(hygiene_issues, language, source);
+    find_unreasoned_suppressions(hygiene_issues, source);
+}
+
 
 pub fn prepare_cuda_if_needed(file_path: &str, content: &str, language: &str) -> (String, bool) {
     if (language == "c" || language == "cpp")

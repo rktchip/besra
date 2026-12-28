@@ -309,15 +309,71 @@ export class BesraStore {
     const uniqueRecords = [...dedupedByPath.values()];
     const upsertedFileIds: number[] = [];
 
-    const findFileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
-    const existingIds: number[] = [];
-    for (const rec of uniqueRecords) {
-      const existing = findFileStmt.get(rec.relPath) as { id: number } | undefined;
-      if (existing) existingIds.push(Number(existing.id));
+    const isColdEmpty = this.db.prepare('SELECT 1 FROM files LIMIT 1').get() === undefined;
+    if (!isColdEmpty) {
+      const findFileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
+      const existingIds: number[] = [];
+      for (const rec of uniqueRecords) {
+        const existing = findFileStmt.get(rec.relPath) as { id: number } | undefined;
+        if (existing) existingIds.push(Number(existing.id));
+      }
+      if (existingIds.length > 0) {
+        this.deleteFileIdsFast(existingIds);
+      }
     }
-    if (existingIds.length > 0) {
-      this.deleteFileIdsFast(existingIds);
-    }
+    const dropIndexesForBulk = isColdEmpty && uniqueRecords.length >= 200;
+    const bulkIndexNames = [
+      'idx_files_rel_path',
+      'idx_files_layer',
+      'idx_symbols_file_id',
+      'idx_symbols_name',
+      'idx_symbols_fqn',
+      'idx_symbols_name_lower',
+      'idx_symbols_fqn_lower',
+      'idx_symbols_norm_ast',
+      'idx_edges_to_fqn',
+      'idx_edges_from_kind',
+      'idx_edges_to_kind',
+      'idx_entities_norm_name',
+      'idx_entities_file_id',
+      'idx_entity_rel_from',
+      'idx_entity_rel_to',
+      'idx_loop_io_file',
+      'idx_doc_sections_file',
+      'idx_doc_sections_decision',
+      'idx_call_sites_file',
+      'idx_call_sites_callee',
+      'idx_symbols_const',
+      'idx_hygiene_file',
+      'idx_reexports_file',
+      'idx_communities_cluster',
+    ];
+    const bulkIndexCreateSql = `
+      CREATE INDEX IF NOT EXISTS idx_files_rel_path ON files(rel_path);
+      CREATE INDEX IF NOT EXISTS idx_files_layer ON files(layer);
+      CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id);
+      CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+      CREATE INDEX IF NOT EXISTS idx_symbols_fqn ON symbols(fqn);
+      CREATE INDEX IF NOT EXISTS idx_symbols_name_lower ON symbols(lower(name));
+      CREATE INDEX IF NOT EXISTS idx_symbols_fqn_lower ON symbols(lower(fqn));
+      CREATE INDEX IF NOT EXISTS idx_symbols_norm_ast ON symbols(norm_ast_hash);
+      CREATE INDEX IF NOT EXISTS idx_edges_to_fqn ON edges(to_fqn);
+      CREATE INDEX IF NOT EXISTS idx_edges_from_kind ON edges(from_file_id, kind);
+      CREATE INDEX IF NOT EXISTS idx_edges_to_kind ON edges(to_file_id, kind);
+      CREATE INDEX IF NOT EXISTS idx_entities_norm_name ON entities(norm_name);
+      CREATE INDEX IF NOT EXISTS idx_entities_file_id ON entities(file_id);
+      CREATE INDEX IF NOT EXISTS idx_entity_rel_from ON entity_relations(from_norm);
+      CREATE INDEX IF NOT EXISTS idx_entity_rel_to ON entity_relations(to_norm);
+      CREATE INDEX IF NOT EXISTS idx_loop_io_file ON loop_io_sites(file_id);
+      CREATE INDEX IF NOT EXISTS idx_doc_sections_file ON doc_sections(file_id);
+      CREATE INDEX IF NOT EXISTS idx_doc_sections_decision ON doc_sections(is_decision);
+      CREATE INDEX IF NOT EXISTS idx_call_sites_file ON call_sites(file_id);
+      CREATE INDEX IF NOT EXISTS idx_call_sites_callee ON call_sites(callee_file_path, callee_name);
+      CREATE INDEX IF NOT EXISTS idx_symbols_const ON symbols(kind, name);
+      CREATE INDEX IF NOT EXISTS idx_hygiene_file ON hygiene_issues(file_id);
+      CREATE INDEX IF NOT EXISTS idx_reexports_file ON reexports(file_id);
+      CREATE INDEX IF NOT EXISTS idx_communities_cluster ON communities(cluster_id);
+    `;
 
     const insFileStmt = this.db.prepare(
       'INSERT INTO files (rel_path, lang, mtime_ms, byte_size, content_hash, loc, layer, parse_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -360,6 +416,10 @@ export class BesraStore {
     );
 
     this.transaction(() => {
+      if (dropIndexesForBulk) {
+        this.db.exec(bulkIndexNames.map((n) => `DROP INDEX IF EXISTS ${n};`).join('\n'));
+      }
+      try {
       let ri = 0;
       for (const rec of uniqueRecords) {
         ri++;
@@ -538,6 +598,11 @@ export class BesraStore {
 
         for (const rx of rec.reexports ?? []) {
           insReexportStmt.run(fileId, rx.exportName, rx.targetFilePath, rx.origName, rx.isStar ? 1 : 0, rx.line);
+        }
+      }
+      } finally {
+        if (dropIndexesForBulk) {
+          this.db.exec(bulkIndexCreateSql);
         }
       }
     });

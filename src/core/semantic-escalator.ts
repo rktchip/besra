@@ -23,6 +23,7 @@ interface CachedTsService {
 const MAX_TS_FILES = 800;
 const IDLE_TTL_MS = 60_000;
 const serviceCache = new Map<string, CachedTsService>();
+let activeVersionProbeCache: Map<string, string> | null = null;
 
 function isTsFilePath(relPath: string): boolean {
   return /\.(?:ts|tsx|mts|cts)$/i.test(relPath);
@@ -103,7 +104,10 @@ function getOrCreateTsService(repoRoot: string): CachedTsService | null {
       getScriptVersion: (fileName) => {
         const norm = path.resolve(fileName);
         if (normalizedSet.has(norm)) {
+          const cached = activeVersionProbeCache?.get(norm);
+          if (cached !== undefined) return cached;
           const cur = getFileVersion(norm);
+          activeVersionProbeCache?.set(norm, cur);
           fileVersions.set(norm, cur);
           return cur;
         }
@@ -191,11 +195,19 @@ export function findTsCompilerReferences(
 
     let offset = 0;
     for (let i = 0; i < lineIdx; i++) {
-      offset += (lines[i] ?? '').length + 1;
+      const nl = srcText.indexOf('\n', offset);
+      if (nl < 0) break;
+      offset = nl + 1;
     }
     offset += col;
 
-    const refs = entry.service.findReferences(absTarget, offset);
+    activeVersionProbeCache = new Map<string, string>();
+    let refs: ts.ReferencedSymbol[] | undefined;
+    try {
+      refs = entry.service.findReferences(absTarget, offset);
+    } finally {
+      activeVersionProbeCache = null;
+    }
     if (!refs || refs.length === 0) return [];
 
     const out: CompilerReferenceHit[] = [];

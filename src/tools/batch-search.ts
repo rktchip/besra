@@ -45,7 +45,11 @@ interface ParsedFileBlock {
   omittedInBlock: number;
 }
 
-function parseQueryFileBlocks(bodyLines: readonly string[], cwd: string): {
+function parseQueryFileBlocks(
+  bodyLines: readonly string[],
+  cwd: string,
+  existsCache?: Map<string, boolean>,
+): {
   blocks: ParsedFileBlock[];
   sawTruncated: boolean;
 } {
@@ -67,7 +71,7 @@ function parseQueryFileBlocks(bodyLines: readonly string[], cwd: string): {
     }
     if (t.startsWith('... [')) continue; // any other ripgrep advisory (e.g. "... [tip: ...]") — not a file block
     if (!line.startsWith(' ') && !line.startsWith('\t')) {
-      const candidate = extractLinePath(t, cwd) ?? t.replace(/:\d+.*$/, '').replaceAll('\\', '/');
+      const candidate = extractLinePath(t, cwd, existsCache) ?? t.replace(/:\d+.*$/, '').replaceAll('\\', '/');
       cur = { relPath: candidate, headerLine: line, matchLines: [], omittedInBlock: 0 };
       blocks.push(cur);
     } else if (cur) {
@@ -77,7 +81,7 @@ function parseQueryFileBlocks(bodyLines: readonly string[], cwd: string): {
   return { blocks, sawTruncated };
 }
 
-function extractLinePath(line: string, cwd: string): string | null {
+function extractLinePath(line: string, cwd: string, existsCache?: Map<string, boolean>): string | null {
   const trimmed = line.trim();
   if (!trimmed || trimmed.startsWith('##') || trimmed.startsWith('(') || trimmed.startsWith('[')) {
     return null;
@@ -87,7 +91,13 @@ function extractLinePath(line: string, cwd: string): string | null {
   if (colonMatch?.[1]) {
     const candidate = colonMatch[1].replaceAll('\\', '/');
     if (candidate.includes('/') || /\.[A-Za-z0-9]{1,10}$/.test(candidate) || /^\.env/i.test(candidate)) {
-      if (fs.existsSync(path.join(cwd, candidate))) return candidate;
+      const abs = path.join(cwd, candidate);
+      let ok = existsCache?.get(abs);
+      if (ok === undefined) {
+        ok = fs.existsSync(abs);
+        existsCache?.set(abs, ok);
+      }
+      if (ok) return candidate;
     }
   }
   return null;
@@ -487,6 +497,16 @@ export async function runBatchSearchTool(
 
   const outLines: string[] = [];
   const skippedGeneratedFiles = new Set<string>();
+  const pathExistsCache = new Map<string, boolean>();
+  const genSkipCache = new Map<string, boolean>();
+  const isSkippedGenCached = (rel: string): boolean => {
+    let hit = genSkipCache.get(rel);
+    if (hit === undefined) {
+      hit = isGeneratedOrMinifiedFile(path.join(cwd, rel), rel).skip || BINARY_MEDIA_RE.test(rel);
+      genSkipCache.set(rel, hit);
+    }
+    return hit;
+  };
   let currentFileHeader: string | null = null;
   let skipCurrentBlock = false;
 
@@ -517,10 +537,9 @@ export async function runBatchSearchTool(
       !line.startsWith(' ') &&
       !line.startsWith('\t')
     ) {
-      const candidate = extractLinePath(trimmed, cwd);
+      const candidate = extractLinePath(trimmed, cwd, pathExistsCache);
       if (candidate) {
-        const check = isGeneratedOrMinifiedFile(path.join(cwd, candidate), candidate);
-        if (check.skip || BINARY_MEDIA_RE.test(candidate)) {
+        if (isSkippedGenCached(candidate)) {
           skippedGeneratedFiles.add(candidate);
           // For `content` mode blocks (file header followed by indented lines), suppress block too.
           if (!trimmed.includes(':') || /^\S+:\d+$/.test(trimmed)) {
@@ -579,7 +598,7 @@ export async function runBatchSearchTool(
       continue;
     }
 
-    const { blocks, sawTruncated } = parseQueryFileBlocks(bodyLines, cwd);
+    const { blocks, sawTruncated } = parseQueryFileBlocks(bodyLines, cwd, pathExistsCache);
     if (blocks.length === 0) {
       const passthrough = [header, ...bodyLines].join('\n');
       if (rgIndices[qIdx] !== undefined) packetResults.set(rgIndices[qIdx]!, passthrough.trimEnd());
@@ -627,7 +646,7 @@ export async function runBatchSearchTool(
           const rel = cm[1].replaceAll('\\', '/');
           if (isSecretEnvFile(rel)) continue;
           if (!anyExplicitPb && /(?:^|[\\/])pb_data[\\/]/.test(rel)) continue;
-          if (!includeGenerated && (isGeneratedOrMinifiedFile(path.join(cwd, rel), rel).skip || BINARY_MEDIA_RE.test(rel))) {
+          if (!includeGenerated && isSkippedGenCached(rel)) {
             continue;
           }
           const fullCnt = Number.parseInt(cm[2], 10);

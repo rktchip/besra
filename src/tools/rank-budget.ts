@@ -50,11 +50,13 @@ export function isMarkdownHeadingLine(rawText: string): boolean {
  * so patterns like `\bscore\b`, `score|grade`, or `calculateScore` still match `SCORING.md`.
  */
 export function queryTokens(pattern: string): string[] {
-  const cleaned = pattern
-    .replace(/\\(?:u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[bBdDsSwWnrtfv0QE])/g, ' ')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .toLowerCase();
+  const cleaned = /[\\A-Z]/.test(pattern)
+    ? pattern
+        .replace(/\\(?:u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[bBdDsSwWnrtfv0QE])/g, ' ')
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .toLowerCase()
+    : pattern;
   return [...new Set(cleaned.split(/[^a-z0-9]+/).filter((t) => t.length >= 3))];
 }
 

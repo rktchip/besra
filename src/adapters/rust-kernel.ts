@@ -13,6 +13,7 @@
 
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
+import { performance } from 'node:perf_hooks';
 import * as path from 'node:path';
 import { getDataDir, inferLayer, type SupportedLang } from '../core/paths.js';
 import { resolveLocalInclude } from '../extractors/cpp-extractor.js';
@@ -91,6 +92,7 @@ interface BesraNativeEdge {
   toFqn: string;
   kind: string;
   line: number;
+  confidence?: string | null;
 }
 
 interface BesraNativeInclude {
@@ -133,6 +135,7 @@ export interface BesraNativeResult {
   contentHash?: string;
   loc?: number;
   byteSize?: number;
+  postPassApplied?: boolean | null;
 }
 
 interface KernelContractInfo {
@@ -171,6 +174,48 @@ export type { BesraTsPrePass };
 
 const require = createRequire(import.meta.url);
 const probeCache = new Map<string, { mod: NativeKernelModule | null; info: RustKernelProbeResult }>();
+const rustPostPassRecords = new WeakSet<ExtractedFileRecord>();
+
+/**
+ * Returns true if the native Rust kernel already ran common file post-pass
+ * (TYPE_CHECKING, enrichSelfAttrCallReceivers, @doc tags, swallowed errors,
+ * unreasoned suppressions) on this record so JS must not duplicate it.
+ */
+export function hasRustPostPass(record: ExtractedFileRecord): boolean {
+  return rustPostPassRecords.has(record);
+}
+
+interface DiskBatchProfileStats {
+  calls: number;
+  filesTotal: number;
+  filesSourceRead: number;
+  nativeExtractMs: number;
+  jsReadSourceMs: number;
+  jsMapRecordsMs: number;
+}
+
+const diskBatchProfile: DiskBatchProfileStats = {
+  calls: 0,
+  filesTotal: 0,
+  filesSourceRead: 0,
+  nativeExtractMs: 0,
+  jsReadSourceMs: 0,
+  jsMapRecordsMs: 0,
+};
+
+export function resetRustKernelProfile(): void {
+  diskBatchProfile.calls = 0;
+  diskBatchProfile.filesTotal = 0;
+  diskBatchProfile.filesSourceRead = 0;
+  diskBatchProfile.nativeExtractMs = 0;
+  diskBatchProfile.jsReadSourceMs = 0;
+  diskBatchProfile.jsMapRecordsMs = 0;
+}
+
+export function formatRustKernelProfile(): string {
+  const f = (n: number) => `${Math.round(n * 10) / 10}ms`;
+  return `disk_calls=${diskBatchProfile.calls} files=${diskBatchProfile.filesTotal} js_src_reads=${diskBatchProfile.filesSourceRead} native_extract=${f(diskBatchProfile.nativeExtractMs)} js_read_src=${f(diskBatchProfile.jsReadSourceMs)} js_map_rec=${f(diskBatchProfile.jsMapRecordsMs)}`;
+}
 
 export function candidateKernelPaths(
   env: NodeJS.ProcessEnv = process.env,
@@ -482,7 +527,7 @@ function mapKernelKind(raw: string | undefined): SymbolKind {
 }
 
 function mapEdgeKind(raw: string): EdgeKind | null {
-  if (raw === 'calls' || raw === 'imports' || raw === 'extends' || raw === 'implements') {
+  if (raw === 'calls' || raw === 'imports' || raw === 'extends' || raw === 'implements' || raw === 'documents') {
     return raw;
   }
   return null;
@@ -843,7 +888,7 @@ function buildRecordFromNativeResult(
           : e.fromSymbolFqn ?? undefined,
       toFqn: e.toFqn,
       kind: mapped,
-      confidence: 'extracted',
+      confidence: e.confidence === 'type_only' ? 'type_only' : 'extracted',
       line: Math.max(1, e.line),
     });
   }
@@ -979,7 +1024,7 @@ function buildRecordFromNativeResult(
     effectiveParseError = null;
   }
 
-  return {
+  const record: ExtractedFileRecord = {
     relPath,
     lang,
     mtimeMs: stat.mtimeMs,
@@ -997,6 +1042,10 @@ function buildRecordFromNativeResult(
     hygieneIssues: hygieneIssues.length > 0 ? hygieneIssues : undefined,
     reexports: reexports.length > 0 ? reexports : undefined,
   };
+  if (rich.postPassApplied) {
+    rustPostPassRecords.add(record);
+  }
+  return record;
 }
 
 export function tryExtractDiskBatchWithRustKernel(
@@ -1021,7 +1070,12 @@ export function tryExtractDiskBatchWithRustKernel(
       item.lang !== 'cpp' &&
       item.lang !== 'go' &&
       item.lang !== 'rust' &&
-      item.lang !== 'csharp'
+      item.lang !== 'csharp' &&
+      item.lang !== 'python' &&
+      item.lang !== 'java' &&
+      item.lang !== 'kotlin' &&
+      item.lang !== 'php' &&
+      item.lang !== 'js'
     ) {
       continue;
     }
@@ -1032,20 +1086,42 @@ export function tryExtractDiskBatchWithRustKernel(
   }
   if (eligible.length === 0) return out;
 
+  const profileEnabled = (opts.env?.BESRA_PROFILE ?? process.env.BESRA_PROFILE) === '1';
   try {
+    const tNative0 = profileEnabled ? performance.now() : 0;
     const batchResults = loaded.mod.extractDiskBatch(
       eligible.map((e) => ({ filePath: e.item.relPath, absPath: e.item.absPath, language: e.kLang })),
     );
+    if (profileEnabled) {
+      diskBatchProfile.calls++;
+      diskBatchProfile.filesTotal += eligible.length;
+      diskBatchProfile.nativeExtractMs += performance.now() - tNative0;
+    }
     const byPath = new Map<string, (typeof items)[number]>();
     for (const e of eligible) byPath.set(e.item.relPath, e.item);
     for (const res of batchResults) {
       if (!res?.result || res.error) continue;
       const item = byPath.get(res.filePath);
       if (!item) continue;
-      // C/C++ with no DTO post-pass needs zero source copy; Go/Rust/C# read source only when DTOs/mods exist.
-      const needsSource = item.lang === 'go' || item.lang === 'rust' || item.lang === 'csharp';
+      // C/C++/Java/Kotlin/PHP need zero JS source copy when postPassApplied ran in Rust;
+      // Go/Rust/C#/Python/JS still read source for ORM/DTO/import/API post-pass in JS.
+      const needsSource =
+        item.lang === 'go' ||
+        item.lang === 'rust' ||
+        item.lang === 'csharp' ||
+        item.lang === 'python' ||
+        item.lang === 'js';
+      const tRead0 = profileEnabled && needsSource ? performance.now() : 0;
       const source = needsSource ? fs.readFileSync(item.absPath, 'utf8') : '';
+      if (profileEnabled && needsSource) {
+        diskBatchProfile.filesSourceRead++;
+        diskBatchProfile.jsReadSourceMs += performance.now() - tRead0;
+      }
+      const tMap0 = profileEnabled ? performance.now() : 0;
       const rec = buildRecordFromNativeResult(repoRoot, item.relPath, source, item.stat, item.lang, res.result);
+      if (profileEnabled) {
+        diskBatchProfile.jsMapRecordsMs += performance.now() - tMap0;
+      }
       if (rec) out.set(item.relPath, rec);
     }
   } catch {

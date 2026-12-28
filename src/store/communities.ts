@@ -120,6 +120,7 @@ export function recomputeCommunities(store: BesraStore, onProgress?: (done: numb
 
   const totalSteps = ids.length * 8;
   let step = 0;
+  const wToComm = new Map<number, number>();
   for (let iter = 0; iter < 8; iter++) {
     let changed = 0;
     for (const id of ids) {
@@ -130,7 +131,7 @@ export function recomputeCommunities(store: BesraStore, onProgress?: (done: numb
       const ku = nodeStrength.get(id)!;
       const cur = labelById.get(id)!;
       const curVolWithoutU = (commVol.get(cur) ?? ku) - ku;
-      const wToComm = new Map<number, number>();
+      wToComm.clear();
       for (const [nb, w] of neighbors) {
         const l = labelById.get(nb)!;
         wToComm.set(l, (wToComm.get(l) ?? 0) + w);

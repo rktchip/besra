@@ -4,7 +4,10 @@ import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { openRepoStore, type BesraStore } from '../adapters/sqlite-store.js';
 import {
+  formatRustKernelProfile,
+  hasRustPostPass,
   probeRustKernel,
+  resetRustKernelProfile,
   runTsJsBatchPrePassWithRustKernel,
   runTsJsPrePassWithRustKernel,
   tryExtractBatchWithRustKernel,
@@ -154,7 +157,7 @@ export async function extractOneFileFromSource(
         : makeStubRecord(repoRoot, relPath, meta, lang);
     }
   }
-  return applyCommonFilePostPass(record, lang, source);
+  return hasRustPostPass(record) ? record : applyCommonFilePostPass(record, lang, source);
 }
 
 export interface SyncResult {
@@ -822,11 +825,16 @@ async function ensureRepoSyncedImpl(
     records.push(rec);
   };
 
+  const profileEnabled = (opts?.env?.BESRA_PROFILE ?? process.env.BESRA_PROFILE) === '1';
+  if (profileEnabled) resetRustKernelProfile();
+  const prof = { readHashMs: 0, rustCallMs: 0, postPassMs: 0, fallbackMs: 0, storeMs: 0, linkMs: 0, communitiesMs: 0 };
+
   beginSyncProbeCache(repoRoot, allWalkedFiles);
   try {
     if (useFastKernel && !opts?.forceWasm && toReparse.length >= 8) {
-      const CHUNK_SIZE = 64;
+      const CHUNK_SIZE = 512;
       for (let i = 0; i < toReparse.length; i += CHUNK_SIZE) {
+        const tChunkReadStart = profileEnabled ? performance.now() : 0;
         const slice = toReparse.slice(i, i + CHUNK_SIZE);
         const diskBatchInput: Array<{
           relPath: string;
@@ -861,7 +869,18 @@ async function ensureRepoSyncedImpl(
             continue;
           }
           const meta = { mtimeMs: Math.trunc(st.mtimeMs), byteSize: st.size };
-          if (lang === 'c' || lang === 'cpp') {
+          if (
+            lang === 'c' ||
+            lang === 'cpp' ||
+            lang === 'go' ||
+            lang === 'rust' ||
+            lang === 'csharp' ||
+            lang === 'python' ||
+            lang === 'java' ||
+            lang === 'kotlin' ||
+            lang === 'php' ||
+            lang === 'js'
+          ) {
             diskBatchInput.push({ relPath: rel, absPath: abs, stat: meta, lang });
             continue;
           }
@@ -875,6 +894,8 @@ async function ensureRepoSyncedImpl(
           }
         }
 
+        if (profileEnabled) prof.readHashMs += performance.now() - tChunkReadStart;
+        const tRustDiskStart = profileEnabled ? performance.now() : 0;
         if (diskBatchInput.length > 0) {
           const diskRecords = tryExtractDiskBatchWithRustKernel(repoRoot, diskBatchInput, {
             fastKernel: useFastKernel,
@@ -884,6 +905,15 @@ async function ensureRepoSyncedImpl(
           for (const item of diskBatchInput) {
             const hit = diskRecords.get(item.relPath);
             if (hit) {
+              // Compat: older prebuilt .node binaries without postPassApplied fall back to JS post-pass.
+              if (!hasRustPostPass(hit)) {
+                try {
+                  const source = fs.readFileSync(item.absPath, 'utf8');
+                  applyCommonFilePostPass(hit, item.lang, source);
+                } catch {
+                  // keep record without JS post-pass if unreadable
+                }
+              }
               pushIfChanged(item.relPath, hit);
               emitParseProgress(item.relPath);
             } else {
@@ -897,22 +927,29 @@ async function ensureRepoSyncedImpl(
           }
         }
 
+        const tRustBatchStart = profileEnabled ? performance.now() : 0;
+        if (profileEnabled) prof.rustCallMs += tRustBatchStart - tRustDiskStart;
         const batchRecords = tryExtractBatchWithRustKernel(repoRoot, batchInput, {
           fastKernel: useFastKernel,
           forceWasm: opts?.forceWasm,
           env: opts?.env,
         });
+        const tPostStart = profileEnabled ? performance.now() : 0;
+        if (profileEnabled) prof.rustCallMs += tPostStart - tRustBatchStart;
 
         for (const item of batchInput) {
           const hit = batchRecords.get(item.relPath);
           if (hit) {
-            applyCommonFilePostPass(hit, item.lang, item.source);
+            if (!hasRustPostPass(hit)) {
+              applyCommonFilePostPass(hit, item.lang, item.source);
+            }
             pushIfChanged(item.relPath, hit);
             emitParseProgress(item.relPath);
           } else {
             fallbackItems.push({ rel: item.relPath, source: item.source, meta: item.stat, lang: item.lang });
           }
         }
+        if (profileEnabled) prof.postPassMs += performance.now() - tPostStart;
 
         if (tsBatchItems.length > 0) {
           const tsPrePasses = runTsJsBatchPrePassWithRustKernel(tsBatchItems, {
@@ -928,6 +965,7 @@ async function ensureRepoSyncedImpl(
           }
         }
 
+        const tFbStart = profileEnabled ? performance.now() : 0;
         for (const fb of fallbackItems) {
           const rec = await extractOneFileFromSource(repoRoot, fb.rel, fb.source, fb.meta, {
             fastKernel: useFastKernel,
@@ -937,6 +975,7 @@ async function ensureRepoSyncedImpl(
           pushIfChanged(fb.rel, rec);
           emitParseProgress(fb.rel);
         }
+        if (profileEnabled) prof.fallbackMs += performance.now() - tFbStart;
       }
     } else {
       for (const rel of toReparse) {
@@ -997,6 +1036,7 @@ async function ensureRepoSyncedImpl(
   if (records.length > 0) {
     opts?.onProgress?.({ phase: 'store', label: 'Writing index...' });
     let lastStoreAt = 0;
+    const tStoreStart = profileEnabled ? performance.now() : 0;
     upsertedIds = store.upsertFiles(records, (done, total) => {
       const now = performance.now();
       if (now - lastStoreAt >= 45 || done === total) {
@@ -1004,10 +1044,12 @@ async function ensureRepoSyncedImpl(
         opts?.onProgress?.({ phase: 'store', current: done, total, label: 'index' });
       }
     });
+    if (profileEnabled) prof.storeMs = performance.now() - tStoreStart;
   }
   if (records.length > 0 || toDelete.length > 0) {
     opts?.onProgress?.({ phase: 'link', label: 'Connecting references...' });
     let lastLinkAt = 0;
+    const tLinkStart = profileEnabled ? performance.now() : 0;
     store.resolveCrossFileLinks(strategy === 'cold' ? undefined : upsertedIds, (done, total) => {
       const now = performance.now();
       if (now - lastLinkAt >= 45 || done === total) {
@@ -1015,10 +1057,12 @@ async function ensureRepoSyncedImpl(
         opts?.onProgress?.({ phase: 'link', current: done, total, label: 'references' });
       }
     });
+    if (profileEnabled) prof.linkMs = performance.now() - tLinkStart;
     if (!(strategy !== 'cold' && records.length + toDelete.length <= 5 && indexedCount > 2500)) {
       opts?.onProgress?.({ phase: 'communities', label: 'Clustering subsystems...' });
       let lastComAt = 0;
       let comTotal = 0;
+      const tComStart = profileEnabled ? performance.now() : 0;
       recomputeCommunities(store, (done, total) => {
         comTotal = total;
         const now = performance.now();
@@ -1030,6 +1074,7 @@ async function ensureRepoSyncedImpl(
       if (comTotal > 0) {
         opts?.onProgress?.({ phase: 'communities', current: comTotal, total: comTotal, label: 'subsystems' });
       }
+      if (profileEnabled) prof.communitiesMs = performance.now() - tComStart;
     }
     gitStatusCache.delete(repoRoot);
   }
@@ -1055,6 +1100,13 @@ async function ensureRepoSyncedImpl(
   lastSyncByDb.set(store.dbPath, { atMs: Date.now(), fileCount: finalCount });
   opts?.onProgress?.({ phase: 'done', current: finalCount, total: finalCount });
 
+  const totalMs = Math.round((performance.now() - t0) * 10) / 10;
+  if (profileEnabled) {
+    const f = (n: number) => `${Math.round(n * 10) / 10}ms`;
+    process.stderr.write(
+      `[besra:profile] strategy=${strategy} engine="${engineLabel}" total=${totalMs}ms read_hash=${f(prof.readHashMs)} rust_call=${f(prof.rustCallMs)} (${formatRustKernelProfile()}) post_pass=${f(prof.postPassMs)} fallback=${f(prof.fallbackMs)} store=${f(prof.storeMs)} link=${f(prof.linkMs)} communities=${f(prof.communitiesMs)}\n`,
+    );
+  }
   return {
     repoRoot,
     indexed: finalCount,
@@ -1063,7 +1115,7 @@ async function ensureRepoSyncedImpl(
     skipped: false,
     strategy,
     engine: engineLabel,
-    durationMs: Math.round((performance.now() - t0) * 10) / 10,
+    durationMs: totalMs,
     kernelChanged: kernelChanged ? { from: prevKernelSig as string, to: curKernelSig } : undefined,
   };
 }
@@ -1125,7 +1177,9 @@ export async function syncTouchedFiles(
       for (const item of batchInput) {
         const hit = batchRecords.get(item.relPath);
         if (hit) {
-          applyCommonFilePostPass(hit, item.lang, item.source);
+          if (!hasRustPostPass(hit)) {
+            applyCommonFilePostPass(hit, item.lang, item.source);
+          }
           records.push(hit);
         } else {
           fallbackRels.push(item.relPath);
