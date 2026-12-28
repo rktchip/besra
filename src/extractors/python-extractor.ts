@@ -70,7 +70,9 @@ function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
     }
     if (isExistingFileCached(path.join(dir, '__init__.py'))) {
       const parent = path.dirname(dir);
-      if (parent.length >= resolvedRoot.length) roots.add(parent);
+      if (parent.length >= resolvedRoot.length && !isExistingFileCached(path.join(parent, '__init__.py'))) {
+        roots.add(parent);
+      }
     }
     if (dir === resolvedRoot || path.dirname(dir) === dir) break;
     dir = path.dirname(dir);
@@ -80,7 +82,10 @@ function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
     const rootSub = path.join(resolvedRoot, sub);
     if (isExistingDirCached(rootSub)) roots.add(rootSub);
   }
-  roots.add(path.dirname(absFile));
+  const fileDir = path.dirname(absFile);
+  if (!isExistingFileCached(path.join(fileDir, '__init__.py'))) {
+    roots.add(fileDir);
+  }
   return [...roots];
 }
 

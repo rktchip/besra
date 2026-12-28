@@ -443,7 +443,10 @@ export class BesraStore {
         const seenEdges = new Set<string>();
         for (const edge of rec.edges) {
           const fromSymId = edge.fromSymbolFqn ? (symbolIdByFqn.get(edge.fromSymbolFqn) ?? null) : null;
-          const target = edge.toFqPath ?? edge.toFqn;
+          const target =
+            edge.kind === 'calls' && edge.toFqPath && edge.toFqn && edge.toFqn !== edge.toFqPath
+              ? (edge.toFqn.includes('#') ? edge.toFqn : `${edge.toFqPath}#${edge.toFqn}`)
+              : (edge.toFqPath ?? edge.toFqn);
           if (edge.kind === 'calls' && !edge.toFqPath && !target.startsWith('ipc:') && !target.startsWith('api:')) {
             if (NOISE_CALL_PREFIXES.some((p) => target.startsWith(p))) continue;
             const bare = target.split(/::|\./).pop() ?? target;
@@ -856,7 +859,7 @@ export class BesraStore {
         for (const ce of callEdges) {
           const exports = rxByBarrel.get(Number(ce.to_file_id));
           if (!exports) continue;
-          const bare = ce.to_fqn.split(/::|\./).pop() ?? ce.to_fqn;
+          const bare = ce.to_fqn.split(/#|::|\./).pop() ?? ce.to_fqn;
           const matches = exports.filter((x) => x.exportName === bare);
           if (matches.length !== 1) continue;
           const tgt = matches[0]!;
@@ -965,7 +968,7 @@ export class BesraStore {
           let nextConf: string = e.confidence || 'extracted';
           const fromFid = Number(e.from_file_id);
           const rawTarget = e.kind === 'documents' ? e.to_fqn.replace(/^doc:/, '') : e.to_fqn;
-          const hashIdx = e.kind === 'documents' ? rawTarget.indexOf('#') : -1;
+          const hashIdx = e.kind === 'documents' || e.kind === 'calls' ? rawTarget.indexOf('#') : -1;
           const pathPart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
 
           const directFile = getFileId(pathPart);
@@ -974,7 +977,10 @@ export class BesraStore {
             if (hashIdx >= 0) {
               const anchor = rawTarget.slice(hashIdx + 1);
               const anchorId = getNameInFile(directFile, anchor);
-              if (anchorId !== null) toSymId = anchorId;
+              if (anchorId !== null) {
+                toSymId = anchorId;
+                if (e.kind === 'calls') nextConf = 'fqn';
+              }
             }
           } else if (rawTarget.startsWith('api:')) {
             const apiHit = resolveApiRoute(rawTarget, routeSymbols);
@@ -1141,7 +1147,7 @@ export class BesraStore {
         const fromFid = Number(e.from_file_id);
 
         const rawTarget = e.kind === 'documents' ? e.to_fqn.replace(/^doc:/, '') : e.to_fqn;
-        const hashIdx = e.kind === 'documents' ? rawTarget.indexOf('#') : -1;
+        const hashIdx = e.kind === 'documents' || e.kind === 'calls' ? rawTarget.indexOf('#') : -1;
         const pathPart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
 
         const directFile = fileIdByPath.get(pathPart);
@@ -1150,7 +1156,10 @@ export class BesraStore {
           if (hashIdx >= 0) {
             const anchor = rawTarget.slice(hashIdx + 1);
             const symHit = symByName.get(anchor)?.find((s) => s.fileId === directFile);
-            if (symHit) toSymId = symHit.id;
+            if (symHit) {
+              toSymId = symHit.id;
+              if (e.kind === 'calls') nextConf = 'fqn';
+            }
           }
         } else if (rawTarget.startsWith('api:')) {
           const apiHit = resolveApiRoute(rawTarget, routeSymbols);

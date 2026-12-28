@@ -624,4 +624,49 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(invCard.text.includes('test/units/test_inv.py:6'), `missing inv.add_child caller: ${invCard.text}`);
     store.close();
   });
+
+  it('v0.4.1: preserves symbol-level call targets in TS/WASM Python and avoids PEP-328 stdlib shadowing cycles', async () => {
+    const repo = mkTmp('besra-g17-v041-');
+    const dataDir = mkTmp('besra-g17-v041-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src/pkg/json'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'web'), { recursive: true });
+
+    // 1. PEP 328: `import json` inside `src/pkg/json/provider.py` must NOT resolve to `src/pkg/json/__init__.py`
+    fs.writeFileSync(path.join(repo, 'src/pkg/__init__.py'), '', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/pkg/json/__init__.py'), 'from .provider import DefaultProvider\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'src/pkg/json/provider.py'),
+      'import json\nclass DefaultProvider:\n    def dumps(self, obj):\n        return json.dumps(obj)\n',
+      'utf8',
+    );
+
+    // 2. TypeScript imported call must preserve target symbol ID (not smash to file path)
+    fs.writeFileSync(
+      path.join(repo, 'web/auth.ts'),
+      'export function verifyToken(t: string): boolean { return t.length > 0; }\nexport function signToken(u: string): string { return u; }\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'web/handler.ts'),
+      'import { verifyToken, signToken } from "./auth";\nexport function handle(t: string) { return verifyToken(t) ? signToken(t) : ""; }\n',
+      'utf8',
+    );
+
+    await ensureRepoSynced(repo, { fastKernel: false, env });
+    const store = openRepoStore(repo, { env });
+
+    // No circular import from provider.py -> src/pkg/json/__init__.py
+    const cycleEdge = store.db
+      .prepare("SELECT dst.rel_path FROM edges e JOIN files src ON src.id = e.from_file_id JOIN files dst ON dst.id = e.to_file_id WHERE src.rel_path = 'src/pkg/json/provider.py' AND e.kind = 'imports'")
+      .all() as Array<{ rel_path: string }>;
+    assert.equal(cycleEdge.some((r) => r.rel_path === 'src/pkg/json/__init__.py'), false, JSON.stringify(cycleEdge));
+
+    // Both TS calls (`verifyToken` and `signToken`) must resolve to their distinct symbol IDs
+    const verifyCard = await runArchMapTool({ mode: 'auto', target: 'verifyToken', cwd: repo }, { env });
+    assert.ok(verifyCard.text.includes('web/handler.ts:2'), `missing TS verifyToken caller: ${verifyCard.text}`);
+    const signCard = await runArchMapTool({ mode: 'auto', target: 'signToken', cwd: repo }, { env });
+    assert.ok(signCard.text.includes('web/handler.ts:2'), `missing TS signToken caller: ${signCard.text}`);
+    store.close();
+  });
 });

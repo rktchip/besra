@@ -14,7 +14,7 @@ import { runBatchSearchTool } from '../tools/batch-search.js';
 import { runReadSlicesTool } from '../tools/read-slices.js';
 import { runChecksTool, type BesraRunChecksInput } from '../tools/run-checks.js';
 
-export const BESRA_VERSION = '0.4.0';
+export const BESRA_VERSION = '0.4.1';
 
 export interface BesraServerOptions {
   readOnly?: boolean;
