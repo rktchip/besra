@@ -1936,13 +1936,34 @@ export function queryLinkedTests(
     for (const r of importers) matched.set(r.rel_path, { relPath: r.rel_path, lang: r.lang });
   }
 
+  const GENERIC_FILE_STEMS = new Set([
+    'base', 'index', 'init', '__init__', 'main', 'app', 'utils', 'util', 'helpers', 'helper',
+    'types', 'common', 'core', 'config', 'mod', 'lib', 'data', 'models', 'views', 'routes',
+    'client', 'server', 'errors', 'exceptions', 'constants', 'types',
+  ]);
   const stems = new Set<string>();
+  const genericStemParents = new Map<string, Set<string>>();
   const sourceAreas = new Set<string>();
   const areaRe = /(?:^|\/)(?:models|features|modules|packages|apps|services|domains)\/([^/]+)\//i;
   for (const fp of filePaths) {
     const clean = fp.replaceAll('\\', '/');
-    const base = clean.split('/').pop()?.replace(/\.[^.]+$/, '').toLowerCase() ?? '';
-    if (base.length >= 3) stems.add(base);
+    const segs = clean.split('/');
+    const base = segs.pop()?.replace(/\.[^.]+$/, '').toLowerCase() ?? '';
+    const parent = (segs.pop() ?? '').toLowerCase();
+    if (base.length >= 3) {
+      if (GENERIC_FILE_STEMS.has(base)) {
+        if (parent.length >= 3 && !GENERIC_FILE_STEMS.has(parent)) {
+          let ps = genericStemParents.get(base);
+          if (!ps) {
+            ps = new Set();
+            genericStemParents.set(base, ps);
+          }
+          ps.add(parent);
+        }
+      } else {
+        stems.add(base);
+      }
+    }
     const am = areaRe.exec(clean);
     if (am?.[1]) sourceAreas.add(am[1].toLowerCase());
   }
@@ -1956,6 +1977,7 @@ export function queryLinkedTests(
   for (const tf of testFiles) {
     if (matched.has(tf.rel_path)) continue;
     const cleanTest = tf.rel_path.replaceAll('\\', '/');
+    const cleanTestLower = cleanTest.toLowerCase();
     const tam = areaRe.exec(cleanTest);
     // Do not link `src/models/mistral5/pack.cpp` to `tests/models/museglimmer/mx8_pack_test.cpp` via shared `pack` stem.
     if (sourceAreas.size > 0 && tam?.[1] && !sourceAreas.has(tam[1].toLowerCase())) {
@@ -1963,12 +1985,23 @@ export function queryLinkedTests(
     }
     const testBase = cleanTest.split('/').pop()?.replace(/\.(?:test|spec)\.[^.]+$|\.py$|\.go$|\.cpp$|\.cc$|\.ts$|\.js$|\.php$|\.kt$/i, '').toLowerCase() ?? '';
     const testStem = testBase.replace(/^test_+|_+test$|_+spec$|test$/i, '');
+    let hit = false;
     for (const stem of stems) {
       const exactMatch = testBase === stem || testStem === stem || testBase === `test_${stem}` || testBase === `${stem}_test`;
-      const areaScopedMatch = sourceAreas.size > 0 && [...sourceAreas].some((a) => cleanTest.toLowerCase().includes(`/${a}/`)) && testBase.includes(stem);
+      const areaScopedMatch = sourceAreas.size > 0 && [...sourceAreas].some((a) => cleanTestLower.includes(`/${a}/`)) && testBase.includes(stem);
       if (exactMatch || areaScopedMatch) {
         matched.set(tf.rel_path, { relPath: tf.rel_path, lang: tf.lang });
+        hit = true;
         break;
+      }
+    }
+    if (!hit && genericStemParents.size > 0) {
+      for (const [gStem, parents] of genericStemParents.entries()) {
+        const stemMatch = testBase === gStem || testStem === gStem || testBase === `test_${gStem}` || testBase === `${gStem}_test`;
+        if (stemMatch && [...parents].some((p) => cleanTestLower.includes(`/${p}/`) || cleanTestLower.includes(`/${p}_`))) {
+          matched.set(tf.rel_path, { relPath: tf.rel_path, lang: tf.lang });
+          break;
+        }
       }
     }
   }

@@ -35,7 +35,28 @@ export interface DetectedCheckProvider {
   command: string;
 }
 
-function findPytestBin(repoRoot: string): string {
+let cachedGlobalPytest: string | null | undefined;
+
+function probeGlobalPytest(): string | null {
+  if (cachedGlobalPytest !== undefined) return cachedGlobalPytest;
+  for (const [cmd, args, label] of [
+    ['pytest', ['--version'], 'pytest'],
+    ['python', ['-m', 'pytest', '--version'], 'python -m pytest'],
+    ['python3', ['-m', 'pytest', '--version'], 'python3 -m pytest'],
+  ] as const) {
+    try {
+      execFileSync(cmd, args, { stdio: 'ignore', timeout: 3000 });
+      cachedGlobalPytest = label;
+      return cachedGlobalPytest;
+    } catch {
+      // try next candidate
+    }
+  }
+  cachedGlobalPytest = null;
+  return null;
+}
+
+function findPytestBin(repoRoot: string): string | null {
   const candidates =
     process.platform === 'win32'
       ? ['.venv/Scripts/pytest.exe', 'venv/Scripts/pytest.exe', '.venv/Scripts/pytest.cmd']
@@ -43,7 +64,7 @@ function findPytestBin(repoRoot: string): string {
   for (const rel of candidates) {
     if (fs.existsSync(path.join(repoRoot, rel))) return rel;
   }
-  return 'pytest';
+  return probeGlobalPytest();
 }
 
 function findCppBuildDir(repoRoot: string): string | null {
@@ -101,7 +122,7 @@ export function detectProjectCheckProviders(repoRoot: string): DetectedCheckProv
             return false;
           }
         })());
-    if (hasPy) {
+    if (hasPy && pyBin) {
       providers.push({ id: 'pytest', kind: 'test', command: pyBin });
     }
   }
@@ -121,25 +142,43 @@ export function detectProjectCheckProviders(repoRoot: string): DetectedCheckProv
   return providers;
 }
 
-function detectJsTestRunner(repoRoot: string, testScript: string | undefined): 'vitest' | 'jest' | 'node' {
+function detectJsTestRunner(
+  repoRoot: string,
+  testScript: string | undefined,
+  jsUnitTests: readonly string[] = [],
+): { runner: 'vitest' | 'jest' | 'node' | 'none'; subDir?: string } {
   const s = (testScript ?? '').toLowerCase();
-  if (s.includes('vitest')) return 'vitest';
-  if (s.includes('jest')) return 'jest';
-  const pkgPath = path.join(repoRoot, 'package.json');
-  if (fs.existsSync(pkgPath)) {
+  if (s.includes('vitest')) return { runner: 'vitest' };
+  if (s.includes('jest')) return { runner: 'jest' };
+  const checkPkg = (pkgPath: string): 'vitest' | 'jest' | null => {
+    if (!fs.existsSync(pkgPath)) return null;
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
         dependencies?: Record<string, string>;
         devDependencies?: Record<string, string>;
+        scripts?: Record<string, string>;
       };
       const all = { ...pkg.dependencies, ...pkg.devDependencies };
-      if (all.vitest) return 'vitest';
-      if (all.jest) return 'jest';
+      if (all.vitest || (pkg.scripts?.test ?? '').toLowerCase().includes('vitest')) return 'vitest';
+      if (all.jest || (pkg.scripts?.test ?? '').toLowerCase().includes('jest')) return 'jest';
     } catch {
       // ignore invalid package.json
     }
+    return null;
+  };
+  const rootHit = checkPkg(path.join(repoRoot, 'package.json'));
+  if (rootHit) return { runner: rootHit };
+  // Check sub-project package.json (e.g. frontend/package.json in monorepos like OpenHands).
+  const firstDirs = [...new Set(jsUnitTests.map((f) => f.split('/')[0]).filter((d): d is string => Boolean(d && !d.includes('.'))))];
+  for (const dir of firstDirs) {
+    const subHit = checkPkg(path.join(repoRoot, dir, 'package.json'));
+    if (subHit) return { runner: subHit, subDir: dir };
   }
-  return 'node';
+  // Never pass raw .ts/.tsx files to `node --test` (fails on TS/JSX/ESM syntax).
+  if (jsUnitTests.some((f) => /\.[cm]?tsx?$/.test(f))) {
+    return { runner: 'none' };
+  }
+  return { runner: 'node' };
 }
 
 function buildAffectedTestCommands(
@@ -148,13 +187,14 @@ function buildAffectedTestCommands(
   basis?: DiffBasis,
   baseRef?: string,
   includeCompile = false,
-): { commands: CheckCommandSpec[]; basis: string; linkedTestPaths: string[]; providerIds: string[] } {
+): { commands: CheckCommandSpec[]; basis: string; linkedTestPaths: string[]; providerIds: string[]; skippedNotes: string[] } {
   const detected = detectChangedFilesWithBasis(repoRoot, basis ?? 'working-tree', baseRef, !basis);
   const dirty = detected.files;
   const projectProviders = detectProjectCheckProviders(repoRoot);
   const providerIds: string[] = [];
+  const skippedNotes: string[] = [];
   if (dirty.length === 0 && !includeCompile) {
-    return { commands: [], basis: detected.basisLabel, linkedTestPaths: [], providerIds };
+    return { commands: [], basis: detected.basisLabel, linkedTestPaths: [], providerIds, skippedNotes };
   }
 
   const store = openRepoStore(repoRoot, { env });
@@ -188,23 +228,38 @@ function buildAffectedTestCommands(
   const goTests = unique.filter((f) => /_test\.go$/.test(f));
 
   if (jsUnitTests.length > 0) {
-    const quoted = jsUnitTests.map((f) => `"${f}"`).join(' ');
-    const runner = detectJsTestRunner(repoRoot, manifest.scripts.test);
-    providerIds.push(runner);
-    if (runner === 'vitest') {
-      cmds.push({ name: 'affected-vitest', command: `npx vitest run ${quoted}` });
-    } else if (runner === 'jest') {
+    const det = detectJsTestRunner(repoRoot, manifest.scripts.test, jsUnitTests);
+    const hasSubNodeModules = det.subDir ? fs.existsSync(path.join(repoRoot, det.subDir, 'node_modules')) : fs.existsSync(path.join(repoRoot, 'node_modules'));
+    if (det.runner === 'vitest' && hasSubNodeModules) {
+      providerIds.push('vitest');
+      const scoped = det.subDir
+        ? jsUnitTests.filter((f) => f.startsWith(`${det.subDir}/`)).map((f) => `"${f.slice(det.subDir!.length + 1)}"`).join(' ')
+        : jsUnitTests.map((f) => `"${f}"`).join(' ');
+      const cmd = det.subDir ? `npx --prefix "${det.subDir}" vitest run ${scoped}` : `npx vitest run ${scoped}`;
+      cmds.push({ name: 'affected-vitest', command: cmd });
+    } else if (det.runner === 'jest' && hasSubNodeModules) {
+      providerIds.push('jest');
+      const quoted = jsUnitTests.map((f) => `"${f}"`).join(' ');
       cmds.push({ name: 'affected-jest', command: `npx jest ${quoted}` });
-    } else if (jsUnitTests.some((f) => /\.[cm]?tsx?$/.test(f)) && manifest.scripts.test) {
+    } else if (det.runner === 'node') {
+      providerIds.push('node');
+      const quoted = jsUnitTests.map((f) => `"${f}"`).join(' ');
+      cmds.push({ name: 'affected-node-tests', command: `node --no-warnings=ExperimentalWarning --test ${quoted}` });
+    } else if (manifest.scripts.test && hasSubNodeModules) {
+      providerIds.push('manifest-test');
       cmds.push({ name: 'affected-manifest-test', command: manifest.scripts.test });
     } else {
-      cmds.push({ name: 'affected-node-tests', command: `node --no-warnings=ExperimentalWarning --test ${quoted}` });
+      skippedNotes.push(`skipped ${jsUnitTests.length} JS/TS test(s) (runner/node_modules unavailable)`);
     }
   }
   if (pyTests.length > 0) {
     const pyBin = findPytestBin(repoRoot);
-    providerIds.push('pytest');
-    cmds.push({ name: 'affected-pytest', command: `${pyBin} ${pyTests.map((f) => `"${f}"`).join(' ')}` });
+    if (pyBin) {
+      providerIds.push('pytest');
+      cmds.push({ name: 'affected-pytest', command: `${pyBin} ${pyTests.map((f) => `"${f}"`).join(' ')}` });
+    } else {
+      skippedNotes.push(`pytest unavailable; skipped ${pyTests.length} python test(s)`);
+    }
   }
   if (cppTests.length > 0) {
     const ctestProv = projectProviders.find((p) => p.id === 'ctest');
@@ -223,7 +278,7 @@ function buildAffectedTestCommands(
     providerIds.push('manifest-test');
     cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
   }
-  return { commands: cmds, basis: detected.basisLabel, linkedTestPaths: unique, providerIds: [...new Set(providerIds)] };
+  return { commands: cmds, basis: detected.basisLabel, linkedTestPaths: unique, providerIds: [...new Set(providerIds)], skippedNotes };
 }
 
 export async function runBasicArchCheck(
@@ -276,10 +331,12 @@ export async function runChecksTool(
     trackedTestPaths = built.linkedTestPaths;
     if (effectiveCommands.length === 0) {
       const provHint = availableProviders.length > 0 ? ` | detected: ${availableProviders.map((p) => p.id).join(',')}` : '';
-      parts.push(`[affectedTests basis=${built.basis}${provHint}] no linked tests detected; pass commands:[...].`);
+      const skipHint = built.skippedNotes.length > 0 ? ` (${built.skippedNotes.join('; ')})` : '';
+      parts.push(`[affectedTests basis=${built.basis}${provHint}]${skipHint || ' no linked tests detected; pass commands:[...].'}`);
     } else {
       const provPart = built.providerIds.length > 0 ? ` providers=${built.providerIds.join(',')}` : '';
-      parts.push(`[affectedTests basis=${built.basis}${provPart}] running: ${effectiveCommands.map((c) => c.command).join('; ')}`);
+      const skipHint = built.skippedNotes.length > 0 ? ` | ${built.skippedNotes.join('; ')}` : '';
+      parts.push(`[affectedTests basis=${built.basis}${provPart}] running: ${effectiveCommands.map((c) => c.command).join('; ')}${skipHint}`);
     }
   } else if (allowNativeBinary && availableProviders.length > 0 && effectiveCommands.length === 0) {
     parts.push(

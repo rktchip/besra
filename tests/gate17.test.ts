@@ -690,4 +690,73 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     const updated = fs.readFileSync(path.join(repo, 'a.py'), 'utf8');
     assert.ok(updated.includes('return 10') && updated.includes('return 20'), updated);
   });
+
+  it('v0.4.3: supports paths[] wholeWord bulk rename in apply_edits, object ranges in read_slices, and path-affinity generic test filtering', async () => {
+    const repo = mkTmp('besra-g17-v043-');
+    const dataDir = mkTmp('besra-g17-v043-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src/handlers'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests/handlers'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests/storage'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(repo, 'src/handlers/base.py'),
+      'def old_fn():\n    my_old_fn = 1\n    return old_fn\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests/handlers/test_base.py'),
+      'def test_it():\n    assert old_fn() is not None\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests/storage/test_base.py'),
+      'def test_storage():\n    assert True\n',
+      'utf8',
+    );
+
+    // 1. Multi-file wholeWord rename must rename `old_fn` across both files without touching `my_old_fn`
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+    const editRes = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: [
+          {
+            paths: ['src/handlers/base.py', 'tests/handlers/test_base.py'],
+            target: 'old_fn',
+            replacement: 'new_fn',
+            replaceAll: true,
+            wholeWord: true,
+          } as unknown as never,
+        ],
+      },
+      { env },
+    );
+    assert.equal(editRes.isError, false, editRes.text);
+    const f1 = fs.readFileSync(path.join(repo, 'src/handlers/base.py'), 'utf8');
+    const f2 = fs.readFileSync(path.join(repo, 'tests/handlers/test_base.py'), 'utf8');
+    assert.ok(f1.includes('def new_fn():') && f1.includes('my_old_fn = 1') && f1.includes('return new_fn'), f1);
+    assert.ok(f2.includes('assert new_fn()'), f2);
+
+    // 2. read_slices must accept object ranges ({ start, end }) without throwing "object is not iterable"
+    const { runReadSlicesTool } = await import('../src/tools/read-slices.js');
+    const slRes = await runReadSlicesTool(
+      {
+        cwd: repo,
+        slices: [{ path: 'src/handlers/base.py', ranges: [{ start: 1, end: 3 }] }],
+      },
+      { env },
+    );
+    assert.equal(slRes.isError, false, slRes.text);
+    assert.ok(slRes.text.includes('def new_fn():'), slRes.text);
+
+    // 3. Generic stem `base.py` in `src/handlers/base.py` must link `tests/handlers/test_base.py` NOT `tests/storage/test_base.py`
+    await ensureRepoSynced(repo, { fastKernel: false, env });
+    const store = openRepoStore(repo, { env });
+    const { queryLinkedTests } = await import('../src/store/queries.js');
+    const linked = queryLinkedTests(store, [], ['src/handlers/base.py'], [], [], 6);
+    assert.ok(linked.some((l) => l.includes('tests/handlers/test_base.py')), linked.join('\n'));
+    assert.equal(linked.some((l) => l.includes('tests/storage/test_base.py')), false, linked.join('\n'));
+    store.close();
+  });
 });

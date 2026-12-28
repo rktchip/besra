@@ -17,10 +17,12 @@ export interface BesraEditHunk {
   firstLine?: string;
   lastLine?: string;
   replaceAll?: boolean;
+  wholeWord?: boolean;
 }
 
 export interface BesraFileEdit {
   path: string;
+  paths?: string[];
   hunks?: BesraEditHunk[];
   create?: string;
   overwrite?: boolean;
@@ -54,48 +56,85 @@ function makeUndoId(): string {
   return `${stamp}-${rand}`;
 }
 
+function normalizeHunkObject(item: Record<string, unknown>, defaultReplaceAll = false): BesraEditHunk {
+  // Tolerate models passing numeric firstLine/lastLine in place of startLine/endLine.
+  const startLine =
+    typeof item.startLine === 'number'
+      ? item.startLine
+      : typeof item.firstLine === 'number'
+        ? item.firstLine
+        : undefined;
+  const endLine =
+    typeof item.endLine === 'number'
+      ? item.endLine
+      : typeof item.lastLine === 'number'
+        ? item.lastLine
+        : startLine;
+  return {
+    ...(typeof item.target === 'string' ? { target: item.target } : {}),
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(typeof item.firstLine === 'string' ? { firstLine: item.firstLine } : {}),
+    ...(typeof item.lastLine === 'string' ? { lastLine: item.lastLine } : {}),
+    ...(typeof item.replaceAll === 'boolean'
+      ? { replaceAll: item.replaceAll }
+      : defaultReplaceAll
+        ? { replaceAll: true }
+        : {}),
+    ...(typeof item.wholeWord === 'boolean' ? { wholeWord: item.wholeWord } : {}),
+    replacement: typeof item.replacement === 'string' ? item.replacement : '',
+  };
+}
+
 function normalizeEditEntries(items: unknown[]): BesraFileEdit[] {
   const out: BesraFileEdit[] = [];
   const byPath = new Map<string, BesraFileEdit>();
+  const pushHunks = (filePath: string, hunks: BesraEditHunk[]): void => {
+    const existing = byPath.get(filePath);
+    if (existing && existing.hunks) {
+      existing.hunks.push(...hunks);
+    } else {
+      const entry: BesraFileEdit = { path: filePath, hunks: [...hunks] };
+      byPath.set(filePath, entry);
+      out.push(entry);
+    }
+  };
+
   for (const rawItem of items) {
     if (!rawItem || typeof rawItem !== 'object') continue;
     const item = rawItem as Record<string, unknown>;
+
+    // Expand multi-file batch rename/replace entries: { paths: [...], target, replacement, replaceAll?, wholeWord? }
+    if (Array.isArray(item.paths) && item.paths.length > 0) {
+      const pathList = item.paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+      const hunks: BesraEditHunk[] = Array.isArray(item.hunks)
+        ? (item.hunks as unknown[])
+            .filter((h): h is Record<string, unknown> => Boolean(h && typeof h === 'object'))
+            .map((h) => normalizeHunkObject(h, true))
+        : [normalizeHunkObject(item, true)];
+      for (const fp of pathList) {
+        pushHunks(fp, hunks);
+      }
+      continue;
+    }
+
     const filePath = typeof item.path === 'string' ? item.path : '';
     const isFlatHunk =
       !Array.isArray(item.hunks) &&
       item.create === undefined &&
-      (typeof item.replacement === 'string' || typeof item.target === 'string' || typeof item.startLine === 'number');
+      (typeof item.replacement === 'string' ||
+        typeof item.target === 'string' ||
+        typeof item.startLine === 'number' ||
+        typeof item.firstLine === 'number');
     if (isFlatHunk && filePath) {
-      const hunk: BesraEditHunk = {
-        ...(typeof item.target === 'string' ? { target: item.target } : {}),
-        ...(typeof item.startLine === 'number' ? { startLine: item.startLine } : {}),
-        ...(typeof item.endLine === 'number' ? { endLine: item.endLine } : {}),
-        ...(typeof item.firstLine === 'string' ? { firstLine: item.firstLine } : {}),
-        ...(typeof item.lastLine === 'string' ? { lastLine: item.lastLine } : {}),
-        ...(typeof item.replaceAll === 'boolean' ? { replaceAll: item.replaceAll } : {}),
-        replacement: typeof item.replacement === 'string' ? item.replacement : '',
-      };
-      const existing = byPath.get(filePath);
-      if (existing && existing.hunks) {
-        existing.hunks.push(hunk);
-      } else {
-        const entry: BesraFileEdit = { path: filePath, hunks: [hunk] };
-        byPath.set(filePath, entry);
-        out.push(entry);
-      }
+      pushHunks(filePath, [normalizeHunkObject(item, false)]);
     } else {
       const entry = rawItem as BesraFileEdit;
-      if (entry.path && Array.isArray(entry.hunks) && byPath.has(entry.path)) {
-        const existing = byPath.get(entry.path)!;
-        if (existing.hunks) {
-          existing.hunks.push(...entry.hunks);
-          continue;
-        }
-      }
       if (entry.path && Array.isArray(entry.hunks)) {
-        const cloned: BesraFileEdit = { ...entry, hunks: [...entry.hunks] };
-        byPath.set(entry.path, cloned);
-        out.push(cloned);
+        const normalizedHunks = (entry.hunks as unknown[])
+          .filter((h): h is Record<string, unknown> => Boolean(h && typeof h === 'object'))
+          .map((h) => normalizeHunkObject(h, false));
+        pushHunks(entry.path, normalizedHunks);
       } else {
         out.push(entry);
       }
@@ -260,6 +299,29 @@ function resolveAnchoredHunks(
 
     for (const h of entry.hunks) {
       if (typeof h.target === 'string' && h.target.length > 0) {
+        if (h.wholeWord && content !== undefined) {
+          const escaped = h.target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const wordRe = new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`, h.replaceAll ? 'g' : '');
+          let matchedAny = false;
+          for (let li = 0; li < fileLines.length; li++) {
+            const origLine = fileLines[li]!;
+            const nextLine = origLine.replace(wordRe, () => h.replacement);
+            if (nextLine !== origLine) {
+              matchedAny = true;
+              outHunks.push({
+                target: origLine,
+                replacement: nextLine,
+                startLine: li + 1,
+                endLine: li + 1,
+              });
+              if (!h.replaceAll) break;
+            }
+          }
+          if (!matchedAny) {
+            return { error: `Whole-word target "${h.target}" not found in "${relPath}".` };
+          }
+          continue;
+        }
         outHunks.push({
           target: h.target,
           replacement: h.replacement,
@@ -274,7 +336,7 @@ function resolveAnchoredHunks(
         content === undefined ||
         typeof h.startLine !== 'number' ||
         typeof h.endLine !== 'number' ||
-        typeof h.firstLine !== 'string'
+        (typeof h.firstLine !== 'string' && h.endLine - h.startLine > 20)
       ) {
         return { error: `Hunk in "${relPath}" requires either "target" or (startLine, endLine, firstLine).` };
       }
@@ -282,23 +344,26 @@ function resolveAnchoredHunks(
       const startIdx = Math.max(0, Math.trunc(h.startLine) - 1);
       const endIdx = Math.min(fileLines.length - 1, Math.trunc(h.endLine) - 1);
       if (startIdx > endIdx || startIdx >= fileLines.length) {
-        const win = findClosestMatchWindow(content, h.firstLine, 12, 500);
+        const probe = typeof h.firstLine === 'string' ? h.firstLine : h.replacement.split(/\r?\n/)[0] ?? '';
+        const win = probe ? findClosestMatchWindow(content, probe, 12, 500) : null;
         const hint = win ? `\n[closest-match ${relPath}:${win.startLine}-${win.endLine}]\n${win.snippet}` : '';
         return { error: `Anchored range ${h.startLine}-${h.endLine} out of bounds for "${relPath}" (${fileLines.length} lines).${hint}` };
       }
 
-      const actualFirst = fileLines[startIdx]!.trim();
-      const expectedFirst = h.firstLine.trim();
-      const actualLast = fileLines[endIdx]!.trim();
-      const expectedLast = h.lastLine !== undefined ? h.lastLine.trim() : null;
+      if (typeof h.firstLine === 'string') {
+        const actualFirst = fileLines[startIdx]!.trim();
+        const expectedFirst = h.firstLine.trim();
+        const actualLast = fileLines[endIdx]!.trim();
+        const expectedLast = h.lastLine !== undefined ? h.lastLine.trim() : null;
 
-      if (actualFirst !== expectedFirst || (expectedLast !== null && actualLast !== expectedLast)) {
-        const probeTarget = expectedLast !== null && actualFirst === expectedFirst ? h.lastLine! : h.firstLine;
-        const win = findClosestMatchWindow(content, probeTarget, 12, 500);
-        const hint = win ? `\n[closest-match ${relPath}:${win.startLine}-${win.endLine}]\n${win.snippet}` : '';
-        return {
-          error: `Anchor mismatch in "${relPath}" at lines ${h.startLine}-${h.endLine} (expected first="${expectedFirst}"${expectedLast !== null ? `, last="${expectedLast}"` : ''}; got first="${actualFirst}", last="${actualLast}").${hint}`,
-        };
+        if (actualFirst !== expectedFirst || (expectedLast !== null && actualLast !== expectedLast)) {
+          const probeTarget = expectedLast !== null && actualFirst === expectedFirst ? h.lastLine! : h.firstLine;
+          const win = findClosestMatchWindow(content, probeTarget, 12, 500);
+          const hint = win ? `\n[closest-match ${relPath}:${win.startLine}-${win.endLine}]\n${win.snippet}` : '';
+          return {
+            error: `Anchor mismatch in "${relPath}" at lines ${h.startLine}-${h.endLine} (expected first="${expectedFirst}"${expectedLast !== null ? `, last="${expectedLast}"` : ''}; got first="${actualFirst}", last="${actualLast}").${hint}`,
+          };
+        }
       }
 
       const verbatimTarget = fileLines.slice(startIdx, endIdx + 1).join(eol);

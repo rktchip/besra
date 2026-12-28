@@ -979,18 +979,89 @@ export async function syncTouchedFiles(
   const records: ExtractedFileRecord[] = [];
 
   const useFastKernel = opts?.forceWasm ? false : resolveEffectiveFastKernel(undefined, repoRoot, opts?.env);
-  for (const rel of unique) {
-    const abs = path.join(repoRoot, rel);
-    if (!fs.existsSync(abs)) {
-      toDelete.push(rel);
-      continue;
+  const kernelAvailable = useFastKernel && probeRustKernel(opts?.env).available;
+  const BATCH_SKIP_LANGS = new Set<string>(['sql', 'markdown', 'yaml', 'dockerfile', 'gradle', 'xml', 'powershell']);
+  if (kernelAvailable && unique.length >= 3) {
+    const batchInput: Array<{ relPath: string; source: string; stat: { mtimeMs: number; byteSize: number }; lang: SupportedLang }> = [];
+    const tsBatchItems: Array<{ relPath: string; source: string; meta: { mtimeMs: number; byteSize: number }; lang: 'ts' }> = [];
+    const fallbackRels: string[] = [];
+
+    for (const rel of unique) {
+      const abs = path.join(repoRoot, rel);
+      if (!fs.existsSync(abs)) {
+        toDelete.push(rel);
+        continue;
+      }
+      const lang = detectFileLang(rel);
+      if (!lang) continue;
+      try {
+        const stat = fs.statSync(abs);
+        const meta = { mtimeMs: Math.trunc(stat.mtimeMs), byteSize: stat.size };
+        const source = fs.readFileSync(abs, 'utf8');
+        if (lang === 'ts') {
+          tsBatchItems.push({ relPath: rel, source, meta, lang: 'ts' });
+        } else if (BATCH_SKIP_LANGS.has(lang)) {
+          fallbackRels.push(rel);
+        } else {
+          batchInput.push({ relPath: rel, source, stat: meta, lang });
+        }
+      } catch {
+        fallbackRels.push(rel);
+      }
     }
-    const rec = await extractOneFile(repoRoot, rel, {
-      fastKernel: useFastKernel,
-      forceWasm: opts?.forceWasm,
-      env: opts?.env,
-    });
-    if (rec) records.push(rec);
+
+    if (batchInput.length > 0) {
+      const batchRecords = tryExtractBatchWithRustKernel(repoRoot, batchInput, {
+        fastKernel: useFastKernel,
+        forceWasm: opts?.forceWasm,
+        env: opts?.env,
+      });
+      for (const item of batchInput) {
+        const hit = batchRecords.get(item.relPath);
+        if (hit) {
+          applyCommonFilePostPass(hit, item.lang, item.source);
+          records.push(hit);
+        } else {
+          fallbackRels.push(item.relPath);
+        }
+      }
+    }
+
+    if (tsBatchItems.length > 0) {
+      const tsPrePasses = runTsJsBatchPrePassWithRustKernel(tsBatchItems, {
+        fastKernel: useFastKernel,
+        forceWasm: opts?.forceWasm,
+        env: opts?.env,
+      });
+      for (const item of tsBatchItems) {
+        const rec = extractTsFile(repoRoot, item.relPath, item.source, item.meta, 'ts', tsPrePasses.get(item.relPath));
+        applyCommonFilePostPass(rec, 'ts', item.source);
+        records.push(rec);
+      }
+    }
+
+    for (const rel of fallbackRels) {
+      const rec = await extractOneFile(repoRoot, rel, {
+        fastKernel: useFastKernel,
+        forceWasm: opts?.forceWasm,
+        env: opts?.env,
+      });
+      if (rec) records.push(rec);
+    }
+  } else {
+    for (const rel of unique) {
+      const abs = path.join(repoRoot, rel);
+      if (!fs.existsSync(abs)) {
+        toDelete.push(rel);
+        continue;
+      }
+      const rec = await extractOneFile(repoRoot, rel, {
+        fastKernel: useFastKernel,
+        forceWasm: opts?.forceWasm,
+        env: opts?.env,
+      });
+      if (rec) records.push(rec);
+    }
   }
 
   if (toDelete.length > 0) store.deleteFiles(toDelete);

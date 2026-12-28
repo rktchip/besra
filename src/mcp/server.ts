@@ -14,7 +14,7 @@ import { runBatchSearchTool } from '../tools/batch-search.js';
 import { runReadSlicesTool } from '../tools/read-slices.js';
 import { runChecksTool, type BesraRunChecksInput } from '../tools/run-checks.js';
 
-export const BESRA_VERSION = '0.4.2';
+export const BESRA_VERSION = '0.4.3';
 
 export interface BesraServerOptions {
   readOnly?: boolean;
@@ -142,7 +142,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   if (!opts?.readOnly) {
     defs.push({
       name: 'apply_edits',
-      description: 'Atomic edit + delta + undo CLI. Hunk: {target} or {startLine,endLine,firstLine,lastLine?,replacement}, or {path,create}. dryRun, verify.',
+      description: 'Atomic edit+undo: {paths[],target,replacement,replaceAll,wholeWord} | {path,hunks|create}. dryRun, verify.',
       inputSchema: {
         type: 'object',
         required: ['edits'],

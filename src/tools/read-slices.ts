@@ -12,9 +12,46 @@ import {
 import { ensureRepoSynced } from '../core/sync.js';
 import { queryFileSkeleton } from '../store/queries.js';
 
+export type SliceRangeInput =
+  | [number, number]
+  | { start?: number; end?: number; startLine?: number; endLine?: number; from?: number; to?: number }
+  | string
+  | number;
+
 export interface SliceRequest {
   path: string;
-  ranges: Array<[number, number]>;
+  ranges: SliceRangeInput[];
+}
+
+function normalizeSliceRanges(raw: readonly SliceRangeInput[]): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  for (const r of raw) {
+    if (Array.isArray(r) && typeof r[0] === 'number') {
+      const s = Math.max(1, Math.trunc(r[0]));
+      const e = typeof r[1] === 'number' ? Math.max(s, Math.trunc(r[1])) : s;
+      out.push([s, e]);
+    } else if (typeof r === 'number' && Number.isFinite(r)) {
+      const s = Math.max(1, Math.trunc(r));
+      out.push([s, s]);
+    } else if (typeof r === 'string') {
+      const m = /^(\d+)(?:-(\d+))?$/.exec(r.trim());
+      if (m?.[1]) {
+        const s = Math.max(1, Number.parseInt(m[1], 10));
+        const e = m[2] ? Math.max(s, Number.parseInt(m[2], 10)) : s;
+        out.push([s, e]);
+      }
+    } else if (r && typeof r === 'object' && !Array.isArray(r)) {
+      const obj = r as { start?: number; end?: number; startLine?: number; endLine?: number; from?: number; to?: number };
+      const sRaw = obj.start ?? obj.startLine ?? obj.from;
+      const eRaw = obj.end ?? obj.endLine ?? obj.to ?? sRaw;
+      if (typeof sRaw === 'number' && Number.isFinite(sRaw)) {
+        const s = Math.max(1, Math.trunc(sRaw));
+        const e = typeof eRaw === 'number' && Number.isFinite(eRaw) ? Math.max(s, Math.trunc(eRaw)) : s;
+        out.push([s, e]);
+      }
+    }
+  }
+  return out;
 }
 
 export interface BesraReadSlicesInput {
@@ -332,7 +369,8 @@ export async function runReadSlicesTool(
         if (ok) resolvedRanges.push({ ...ok, ranges: parsed.ranges });
       } else if (s && typeof s.path === 'string' && Array.isArray(s.ranges)) {
         const ok = allowPath(s.path);
-        if (ok && s.ranges.length > 0) resolvedRanges.push({ ...ok, ranges: s.ranges });
+        const normRanges = normalizeSliceRanges(s.ranges);
+        if (ok && normRanges.length > 0) resolvedRanges.push({ ...ok, ranges: normRanges });
       }
     }
   }

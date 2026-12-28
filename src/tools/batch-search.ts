@@ -212,7 +212,9 @@ export async function runBatchSearchTool(
     typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 256
       ? Math.min(Math.trunc(input.maxBytes), TOOL_HARD_MAX_BYTES)
       : input.maxChars;
-  const hardBudget = Math.min(requestedChars ?? TOOL_HARD_MAX_BYTES, TOOL_HARD_MAX_BYTES);
+  // Default cap stays <= 9,200 B so host IDEs keep search output inline instead of spilling to a temp file.
+  const INLINE_SAFE_DEFAULT_BYTES = 9_200;
+  const hardBudget = Math.min(requestedChars ?? INLINE_SAFE_DEFAULT_BYTES, TOOL_HARD_MAX_BYTES);
 
   // Partition packet/graph queries (packet, definition_of, callers_of, callees_of, writers_of, readers_of)
   // vs standard rg/glob/git queries while preserving caller query order.
@@ -343,11 +345,11 @@ export async function runBatchSearchTool(
   });
 
   const batchLen = normalizedList.length || 1;
-  const defaultBatchMaxResults = batchLen >= 2 ? Math.max(12, Math.floor(48 / batchLen)) : undefined;
+  const defaultBatchMaxResults = batchLen >= 2 ? Math.max(16, Math.floor(64 / batchLen)) : undefined;
   const targetMaxPerQuery = normalizedList.map((q) =>
     q && typeof q === 'object' && typeof q.maxResults === 'number'
       ? Math.max(1, Math.trunc(q.maxResults))
-      : defaultBatchMaxResults ?? 24,
+      : defaultBatchMaxResults ?? 48,
   );
 
   const safeQueries = normalizedList.map((normalizedQ, idx) => {
@@ -715,10 +717,11 @@ export async function runBatchSearchTool(
       isSingleFileTarget || rankedBlocks.length <= 1
         ? Number.MAX_SAFE_INTEGER
         : !hasExplicitMax
-          ? Math.max(4, Math.ceil(targetMax / Math.min(rankedBlocks.length, 4)))
+          ? Math.max(3, Math.ceil(targetMax / Math.min(rankedBlocks.length, 8)))
           : rankedBlocks.length >= 3
-            ? Math.max(4, Math.ceil(targetMax / Math.min(rankedBlocks.length, 5)))
+            ? Math.max(4, Math.ceil(targetMax / Math.min(rankedBlocks.length, 6)))
             : Number.MAX_SAFE_INTEGER;
+    const clipLineLen = rankedBlocks.length >= 6 ? 140 : 220;
 
     const kept: string[] = [];
     const shownCounts = new Map<string, number>();
@@ -728,7 +731,9 @@ export async function runBatchSearchTool(
       const avail = targetMax - totalShown;
       const takeLimit = avail <= 0 ? 0 : Math.min(blk.matchLines.length, avail, maxPerFile);
       if (takeLimit > 0) {
-        const slice = blk.matchLines.slice(0, takeLimit);
+        const slice = blk.matchLines
+          .slice(0, takeLimit)
+          .map((ln) => (ln.length > clipLineLen ? `${ln.slice(0, clipLineLen - 3)}...` : ln));
         kept.push(blk.headerLine, ...slice);
         totalShown += takeLimit;
         shownCounts.set(blk.relPath, takeLimit);
