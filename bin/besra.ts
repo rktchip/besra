@@ -80,7 +80,7 @@ async function main(): Promise<void> {
     { runArchMapTool },
     { runBasicArchCheck },
     { isDbLockedError, listDbLockHolders, resolveDbLockInteractive },
-    { getRepoDbPath },
+    { getBesraDataDir, getRepoDbPath },
   ] = await Promise.all([
     import('../src/adapters/sqlite-store.js'),
     import('../src/cli/bench.js'),
@@ -614,7 +614,26 @@ async function main(): Promise<void> {
         execFileSync(bin, binArgs, { cwd: appRoot, encoding: 'utf8', windowsHide: true }).trim();
       const beforeSha = run('git', ['rev-parse', '--short', 'HEAD']);
       process.stdout.write(`Checking ${appRoot} (${beforeSha})...\n`);
-      execFileSync('git', ['pull', '--ff-only'], { cwd: appRoot, stdio: 'inherit', windowsHide: true });
+      const managedAppRoot = path.resolve(getBesraDataDir(), 'app');
+      const isManagedInstall =
+        process.platform === 'win32'
+          ? path.resolve(appRoot).toLowerCase() === managedAppRoot.toLowerCase()
+          : path.resolve(appRoot) === managedAppRoot;
+      if (isManagedInstall) {
+        const dirtyTracked = run('git', ['status', '--porcelain', '--untracked-files=no']);
+        if (dirtyTracked) {
+          process.stdout.write('Resetting local modifications in managed app checkout...\n');
+          execFileSync('git', ['checkout', '--', '.'], { cwd: appRoot, stdio: 'inherit', windowsHide: true });
+        }
+      }
+      try {
+        execFileSync('git', ['pull', '--ff-only'], { cwd: appRoot, stdio: 'inherit', windowsHide: true });
+      } catch {
+        process.stderr.write(
+          `Upgrade failed: could not fast-forward ${appRoot}. Commit or discard local changes and re-run \`besra upgrade\`.\n`,
+        );
+        process.exit(1);
+      }
       execFileSync('git', ['submodule', 'update', '--init', '--recursive'], { cwd: appRoot, stdio: 'inherit', windowsHide: true });
       const afterSha = run('git', ['rev-parse', '--short', 'HEAD']);
       if (!force && beforeSha === afterSha && fs.existsSync(path.join(appRoot, 'dist', 'bin', 'besra.js'))) {
