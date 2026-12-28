@@ -36,6 +36,7 @@ import { extractDockerComposeFile, extractTerraformFile } from '../extractors/in
 import { extractGraphQlFile, extractOpenApiFile } from '../extractors/manifest-extractor.js';
 import { extractMarkdownFile } from '../extractors/markdown-extractor.js';
 import { extractPhpFile } from '../extractors/php-extractor.js';
+import { extractPowerShellFile } from '../extractors/powershell-extractor.js';
 import { countLines, extractInlineDocTags, findUnreasonedSuppressions, sha1Hex, type ExtractedFileRecord, type ExtractedHygieneIssue } from '../extractors/protocol.js';
 import { extractPythonFile } from '../extractors/python-extractor.js';
 import { extractRustFile } from '../extractors/rust-extractor.js';
@@ -81,6 +82,7 @@ registerLanguageExtractor(['gradle'], extractGradleFile);
 registerLanguageExtractor(['manifest'], extractAndroidManifestFile);
 registerLanguageExtractor(['terraform'], extractTerraformFile);
 registerLanguageExtractor(['compose'], extractDockerComposeFile);
+registerLanguageExtractor(['powershell'], extractPowerShellFile);
 
 function detectPolyglotSwallowedErrors(
   lang: SupportedLang,
@@ -298,6 +300,7 @@ const BATCH_SKIP_LANGS = new Set<SupportedLang>([
   'manifest',
   'terraform',
   'compose',
+  'powershell',
 ]);
 
 function applyCommonFilePostPass(
@@ -747,12 +750,33 @@ async function ensureRepoSyncedImpl(
   if (strategy === 'cold' || records.length > 0 || toDelete.length > 0) {
     store.setMeta('active_providers_json', '');
   }
+  const recordIndexByPath = new Map<string, number>();
+  for (let i = 0; i < records.length; i++) {
+    recordIndexByPath.set(records[i]!.relPath, i);
+  }
   const activeProviders = getCachedActiveProviders(store, repoRoot, knownFiles);
   for (const provider of activeProviders) {
     if (!provider.extractRepo) continue;
     const providerRecords = await provider.extractRepo(repoRoot, storedStats);
     for (const rec of providerRecords) {
-      records.push(rec);
+      const existingIdx = recordIndexByPath.get(rec.relPath);
+      if (existingIdx !== undefined) {
+        const base = records[existingIdx]!;
+        const seenSyms = new Set(base.symbols.map((s) => `${s.fqn}|${s.kind}`));
+        for (const s of rec.symbols) {
+          if (!seenSyms.has(`${s.fqn}|${s.kind}`)) base.symbols.push(s);
+        }
+        base.edges.push(...rec.edges);
+        const seenEnts = new Set(base.entities.map((e) => `${e.normName}|${e.sourceKind}`));
+        for (const e of rec.entities) {
+          if (!seenEnts.has(`${e.normName}|${e.sourceKind}`)) base.entities.push(e);
+        }
+        base.entityRelations.push(...rec.entityRelations);
+        base.loopIoSites.push(...rec.loopIoSites);
+      } else {
+        recordIndexByPath.set(rec.relPath, records.length);
+        records.push(rec);
+      }
     }
   }
 

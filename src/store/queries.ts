@@ -218,25 +218,126 @@ export function queryArea(store: BesraStore, target: string, maxBytes: number): 
   }>;
 
   const normSlug = norm.replace(/[-_]/g, '');
-  const matched = files
-    .filter((f) => {
-      if (!norm) return true;
-      const p = f.rel_path.toLowerCase();
-      return (
-        p.includes(norm) ||
-        f.layer.toLowerCase() === norm ||
-        (normSlug.length >= 3 && p.replace(/[-_]/g, '').includes(normSlug))
-      );
-    })
-    .sort(
-      (a, b) =>
-        (a.layer === 'test' ? 1 : 0) - (b.layer === 'test' ? 1 : 0) ||
-        Number(b.fan_in) - Number(a.fan_in) ||
-        a.rel_path.localeCompare(b.rel_path),
-    );
+  const escapedNorm = norm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const boundaryRe = norm ? new RegExp(`(?:^|[/._\\-])${escapedNorm}(?:$|[/._\\-])`, 'i') : null;
+  const camelShortRe =
+    norm && norm.length >= 2 && norm.length <= 3
+      ? new RegExp(`(?:^|[^A-Za-z])${escapedNorm.toUpperCase()}(?:$|[^a-z])|(?<=[a-z])${escapedNorm.toUpperCase()}(?:$|[^a-z])`)
+      : null;
+
+  const scored: Array<(typeof files)[number] & { matchRank: number }> = [];
+  for (const f of files) {
+    if (!norm) {
+      scored.push({ ...f, matchRank: 0 });
+      continue;
+    }
+    const p = f.rel_path.toLowerCase();
+    const isExactLayer = f.layer.toLowerCase() === norm;
+    const isBoundary = Boolean(boundaryRe?.test(p) || camelShortRe?.test(f.rel_path));
+    if (isExactLayer || isBoundary) {
+      scored.push({ ...f, matchRank: 0 });
+    } else if (norm.length >= 4 && (p.includes(norm) || (normSlug.length >= 4 && p.replace(/[-_]/g, '').includes(normSlug)))) {
+      scored.push({ ...f, matchRank: 1 });
+    }
+  }
+  const matched = scored.sort(
+    (a, b) =>
+      a.matchRank - b.matchRank ||
+      (a.layer === 'test' ? 1 : 0) - (b.layer === 'test' ? 1 : 0) ||
+      Number(b.fan_in) - Number(a.fan_in) ||
+      a.rel_path.localeCompare(b.rel_path),
+  );
 
   if (matched.length === 0) {
-    return `# Besra Area: ${target}\nNo indexed files matched "${target}".`;
+    // Fallback: surface matching entities (incl. field names like payment_url), FTS5 symbols, and docs.
+    const likePat = `%${norm}%`;
+    const entHits = store.db
+      .prepare(
+        `SELECT e.name, e.source_kind, f.rel_path, e.start_line, e.end_line, e.fields_json
+         FROM entities e JOIN files f ON f.id = e.file_id
+         WHERE lower(e.name) LIKE ? OR lower(e.fields_json) LIKE ?
+         ORDER BY (lower(e.name) LIKE ?) DESC, f.rel_path, e.start_line
+         LIMIT 8`,
+      )
+      .all(likePat, likePat, likePat) as Array<{
+      name: string;
+      source_kind: string;
+      rel_path: string;
+      start_line: number;
+      end_line: number;
+      fields_json: string;
+    }>;
+
+    let ftsSymHits: Array<{ rel_path: string; name: string; signature: string; start_line: number; end_line: number; kind: string }> = [];
+    const ftsQ = buildSafeFtsQuery(target);
+    if (ftsQ) {
+      try {
+        ftsSymHits = store.db
+          .prepare(
+            `SELECT f.rel_path, s.name, s.signature, s.start_line, s.end_line, s.kind
+             FROM symbols_fts fts
+             JOIN symbols s ON s.id = fts.symbol_id
+             JOIN files f ON f.id = s.file_id
+             WHERE symbols_fts MATCH ?
+             ORDER BY bm25(symbols_fts)
+             LIMIT 10`,
+          )
+          .all(ftsQ) as typeof ftsSymHits;
+      } catch {
+        ftsSymHits = [];
+      }
+    }
+
+    let docHits: Array<{ rel_path: string; heading: string; start_line: number; end_line: number; summary: string }> = [];
+    if (ftsQ) {
+      try {
+        docHits = store.db
+          .prepare(
+            `SELECT d.rel_path, ds.heading, ds.start_line, ds.end_line, ds.summary
+             FROM doc_sections_fts d JOIN doc_sections ds ON ds.id = d.section_id
+             WHERE doc_sections_fts MATCH ?
+             ORDER BY ds.is_decision DESC, d.rel_path, ds.start_line
+             LIMIT 6`,
+          )
+          .all(ftsQ) as typeof docHits;
+      } catch {
+        docHits = [];
+      }
+    }
+
+    if (entHits.length === 0 && ftsSymHits.length === 0 && docHits.length === 0) {
+      return `# Besra Area: ${target}\nNo indexed files matched "${target}".`;
+    }
+
+    const entLines = entHits.map((e) => {
+      let matchingFields: string[] = [];
+      try {
+        const parsed = JSON.parse(e.fields_json) as Array<{ name?: string }>;
+        matchingFields = parsed
+          .map((fld) => fld.name ?? '')
+          .filter((n) => n && n.toLowerCase().includes(norm))
+          .slice(0, 6);
+      } catch {
+        // ignore
+      }
+      const fldNote = matchingFields.length > 0 ? ` [fields: ${matchingFields.join(', ')}]` : '';
+      return `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line})${fldNote}`;
+    });
+    const symLines = ftsSymHits.map(
+      (s) => `- ${s.rel_path}:${s.start_line}-${s.end_line} [${s.kind}] ${s.name} :: ${s.signature.slice(0, 90)}`,
+    );
+    const docLines = docHits.map(
+      (d) => `- ${d.rel_path}:${d.start_line}-${d.end_line} — ${d.heading}${d.summary ? ` (${d.summary.slice(0, 90)})` : ''}`,
+    );
+    return packCardSections(
+      `# Besra Area: ${target} (via entity/symbol/doc match)`,
+      [
+        { heading: 'Matching Entities', priority: 1, minLines: entLines.length > 0 ? 1 : 0, lines: entLines },
+        { heading: 'Matching Symbols & Files', priority: 1, minLines: symLines.length > 0 ? 1 : 0, lines: symLines },
+        { heading: 'Why / Docs', priority: 2, minLines: docLines.length > 0 ? 1 : 0, lines: docLines },
+      ],
+      maxBytes,
+    );
   }
 
   const fileLines: string[] = [];
@@ -1681,15 +1782,40 @@ export function queryDocs(store: BesraStore, target: string, maxBytes: number): 
     return `- [${kind}]${statusTag} ${r.heading} (${r.rel_path}:${r.start_line}-${endLine}) — ${summary}`;
   });
 
-  const links = store.db
-    .prepare(
-      `SELECT sf.rel_path AS from_path, e.line, e.to_fqn, e.confidence
-       FROM edges e JOIN files sf ON sf.id = e.from_file_id
-       WHERE e.kind = 'documents'
-       ORDER BY (e.confidence = 'extracted') DESC, sf.rel_path, e.line
-       LIMIT 10`,
-    )
-    .all() as Array<{ from_path: string; line: number; to_fqn: string; confidence: string }>;
+  let links: Array<{ from_path: string; line: number; to_fqn: string; confidence: string }> = [];
+  if (q) {
+    const matchedFilePaths = [...new Set(rows.map((r) => r.rel_path))];
+    if (matchedFilePaths.length > 0) {
+      const ph = matchedFilePaths.map(() => '?').join(',');
+      const candLinks = store.db
+        .prepare(
+          `SELECT sf.rel_path AS from_path, e.line, e.to_fqn, e.confidence
+           FROM edges e JOIN files sf ON sf.id = e.from_file_id
+           WHERE e.kind = 'documents' AND sf.rel_path IN (${ph})
+           ORDER BY (e.confidence = 'extracted') DESC, sf.rel_path, e.line
+           LIMIT 120`,
+        )
+        .all(...matchedFilePaths) as typeof links;
+      const qLower = q.toLowerCase();
+      links = candLinks
+        .filter(
+          (l) =>
+            rows.some((r) => r.rel_path === l.from_path && l.line >= r.start_line && l.line <= r.end_line) ||
+            l.to_fqn.toLowerCase().includes(qLower),
+        )
+        .slice(0, 10);
+    }
+  } else {
+    links = store.db
+      .prepare(
+        `SELECT sf.rel_path AS from_path, e.line, e.to_fqn, e.confidence
+         FROM edges e JOIN files sf ON sf.id = e.from_file_id
+         WHERE e.kind = 'documents'
+         ORDER BY (e.confidence = 'extracted') DESC, sf.rel_path, e.line
+         LIMIT 10`,
+      )
+      .all() as typeof links;
+  }
   const linkLines = links.map((l) => `- [${l.confidence}] ${l.from_path}:${l.line} -> ${l.to_fqn}`);
 
   return packCardSections(

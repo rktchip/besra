@@ -25,7 +25,8 @@ export type SupportedLang =
   | 'gradle'
   | 'manifest'
   | 'terraform'
-  | 'compose';
+  | 'compose'
+  | 'powershell';
 
 export const LOCKFILE_NAMES: ReadonlySet<string> = new Set([
   'package-lock.json',
@@ -134,6 +135,8 @@ const EXT_TO_LANG: Readonly<Record<string, SupportedLang>> = {
   '.cuh': 'cpp',
   '.vue': 'vue',
   '.svelte': 'svelte',
+  '.ps1': 'powershell',
+  '.psm1': 'powershell',
 };
 
 export function normalizeRepoRoot(rawPath: string): string {
@@ -359,7 +362,7 @@ export function inferLayer(relPath: string): string {
     return 'test';
   }
   if (/(^|\/)(migrations?|sql|db|schema)(\/|$)|\.(sql|prisma)$/.test(lower)) return 'schema';
-  if (/(^|\/)ai(\/|$)|tool|prompt/.test(lower)) return 'ai';
+  if (/(^|\/)ai(\/|$)|(?:^|[/_.-])(?:tools?|prompts?)(?:$|[/_.-])/.test(lower)) return 'ai';
   if (/(^|\/)(dto|types|contracts)(\/|$)|dto\./.test(lower)) return 'dto';
   if (/(^|\/)(routes?|controllers?|api|legacy)(\/|$)/.test(lower)) return 'api';
   if (/(^|\/)(ui|screens?|components?|views?)(\/|$)|screen\./.test(lower)) return 'ui';

@@ -364,11 +364,16 @@ export async function runBatchSearchTool(
       withCiPattern.outputMode !== 'files_with_matches';
     // Over-fetch candidates slightly on multi-file content queries so serve paths outrank bench/test hits before slicing.
     const desiredMax = targetMaxPerQuery[idx] ?? 24;
+    const hasExplicitGlobMax = typeof normalizedQ.maxResults === 'number';
     const fetchMax = isContent
       ? batchLen >= 3
         ? Math.min(48, Math.max(28, desiredMax * 2))
         : Math.min(80, Math.max(48, desiredMax * 3))
-      : withCiPattern.maxResults ?? defaultBatchMaxResults;
+      : withCiPattern.type === 'glob'
+        ? hasExplicitGlobMax
+          ? withCiPattern.maxResults
+          : 40
+        : withCiPattern.maxResults ?? defaultBatchMaxResults;
     const withCap =
       fetchMax !== undefined &&
       withCiPattern.outputMode !== 'count' &&
@@ -566,13 +571,17 @@ export async function runBatchSearchTool(
       origQ?.outputMode !== 'files_with_matches';
     const bodyLines = lines.slice(1);
     if (!isContent || sec.includes('(no matches)') || sec.includes('ERROR:')) {
-      reranked.push([header, ...bodyLines].join('\n'));
+      const passthrough = [header, ...bodyLines].join('\n');
+      if (rgIndices[qIdx] !== undefined) packetResults.set(rgIndices[qIdx]!, passthrough.trimEnd());
+      reranked.push(passthrough);
       continue;
     }
 
     const { blocks, sawTruncated } = parseQueryFileBlocks(bodyLines, cwd);
     if (blocks.length === 0) {
-      reranked.push([header, ...bodyLines].join('\n'));
+      const passthrough = [header, ...bodyLines].join('\n');
+      if (rgIndices[qIdx] !== undefined) packetResults.set(rgIndices[qIdx]!, passthrough.trimEnd());
+      reranked.push(passthrough);
       continue;
     }
 

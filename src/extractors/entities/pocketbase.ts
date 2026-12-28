@@ -97,7 +97,7 @@ function effectivePbDataMtime(dbPath: string): number {
   return baseMtime;
 }
 
-const PB_ROOT_PREFIXES = ['', 'vendor'] as const;
+const PB_ROOT_PREFIXES = ['', 'pb', 'pocketbase', 'vendor'] as const;
 
 function readTier1DataDb(repoRoot: string): { tier: string; collections: PbCollection[]; mtimeMs: number; byteSize: number } | null {
   for (const prefix of PB_ROOT_PREFIXES) {
@@ -384,6 +384,7 @@ function extractPbHooks(
       const source = fs.readFileSync(abs, 'utf8');
     const symbols: ExtractedSymbol[] = [];
     const edges: ExtractedEdge[] = [];
+    const entities: ExtractedEntity[] = [];
     const loopIoSites: ExtractedLoopIo[] = [];
 
     const routeRe = /routerAdd\s*\(\s*['"]([A-Z]+)['"]\s*,\s*['"]([^'"]+)['"]/g;
@@ -400,6 +401,44 @@ function extractPbHooks(
         endLine: line,
         isExported: true,
         loc: 1,
+      });
+    }
+
+    // Extract bootstrap schema helper calls like ensureCollection("contacts", [ T("name"), N("count"), B("flag") ])
+    const ensureRe = /ensureCollection\s*\(\s*['"]([A-Za-z0-9_]+)['"]\s*,\s*\[([\s\S]*?)\]/g;
+    let em: RegExpExecArray | null;
+    while ((em = ensureRe.exec(source)) !== null) {
+      const colName = em[1]!;
+      const body = em[2]!;
+      const startLine = countLines(source.slice(0, em.index));
+      const endLine = countLines(source.slice(0, em.index + em[0].length));
+      const fields: ExtractedEntityField[] = [];
+      const seenFld = new Set<string>();
+      const helperFldRe = /\b([TLNB])\s*\(\s*['"]([A-Za-z0-9_]+)['"]/g;
+      let fm: RegExpExecArray | null;
+      while ((fm = helperFldRe.exec(body)) !== null) {
+        const code = fm[1]!;
+        const fname = fm[2]!;
+        if (seenFld.has(fname)) continue;
+        seenFld.add(fname);
+        const ftype = code === 'N' ? 'number' : code === 'B' ? 'bool' : 'text';
+        fields.push({ name: fname, type: ftype, required: false });
+      }
+      const objFldRe = /name\s*:\s*['"]([A-Za-z0-9_]+)['"]/g;
+      while ((fm = objFldRe.exec(body)) !== null) {
+        const fname = fm[1]!;
+        if (seenFld.has(fname)) continue;
+        seenFld.add(fname);
+        fields.push({ name: fname, type: 'text', required: false });
+      }
+      entities.push({
+        name: colName,
+        normName: normalizeEntityName(colName),
+        sourceKind: 'pocketbase_collection',
+        startLine,
+        endLine,
+        fields,
+        meta: { provider: 'pocketbase', source: 'pb_hooks' },
       });
     }
 
@@ -436,7 +475,7 @@ function extractPbHooks(
       parseError: null,
       symbols,
       edges,
-      entities: [],
+      entities,
       entityRelations: [],
       loopIoSites,
     });
@@ -463,12 +502,13 @@ function runPocketBaseChecks(ctx: ProviderCheckContext): ProviderCheckFinding[] 
     return true;
   });
 
-  // Also include pb_hooks/*.pb.js if in scope (since pb_hooks aren't always in non-JS walks)
-  const hooksDir = path.join(ctx.repoRoot, 'pb_hooks');
-  if (fs.existsSync(hooksDir)) {
+  // Also include pb_hooks/*.pb.js if in scope across known PocketBase root prefixes.
+  for (const prefix of PB_ROOT_PREFIXES) {
+    const hooksDir = prefix ? path.join(ctx.repoRoot, prefix, 'pb_hooks') : path.join(ctx.repoRoot, 'pb_hooks');
+    if (!fs.existsSync(hooksDir)) continue;
     for (const f of fs.readdirSync(hooksDir)) {
       if (!f.endsWith('.pb.js')) continue;
-      const rel = `pb_hooks/${f}`;
+      const rel = prefix ? `${prefix}/pb_hooks/${f}` : `pb_hooks/${f}`;
       if (!scanFiles.includes(rel) && (ctx.changedFiles === null || ctx.changedFiles.has(rel))) {
         scanFiles.push(rel);
       }

@@ -13,6 +13,7 @@ import { extractSqlFile } from '../src/extractors/entities/sql-ddl.js';
 import { extractApiCallPathsFromLine } from '../src/extractors/protocol.js';
 import { extractTsFile } from '../src/extractors/ts-extractor.js';
 import { runBatchSearchTool } from '../src/tools/batch-search.js';
+import { runArchMapTool } from '../src/tools/arch-map.js';
 
 const tmpDirs: string[] = [];
 function mkTmp(prefix: string): string {
@@ -210,5 +211,117 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     const store = openRepoStore(rRepo, { env: rEnv });
     assert.ok(store.getFileCount() >= 1);
     store.close();
+  });
+
+  it('v0.3.2: preserves mixed batch_search queries, enforces word-boundary queryArea + entity fallback, scopes queryDocs links, and indexes PowerShell + PocketBase hooks', async () => {
+    const repo = mkTmp('besra-g17-v032-');
+    const dataDir = mkTmp('besra-g17-v032-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src/ai'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src/pages'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'migrations'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'engine/lib'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'pocketbase/pb_hooks'), { recursive: true });
+
+    fs.writeFileSync(path.join(repo, 'src/ai/client.ts'), 'export function runAiClient() { return 1; }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/pages/LeadDetailPage.ts'), 'export function LeadDetailPage() { return 2; }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/pages/campaign.ts'), 'export function CampaignView() { return 3; }\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'migrations/001.sql'),
+      'CREATE TABLE bookings (id INTEGER PRIMARY KEY, payment_method TEXT NOT NULL, payment_url TEXT);\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'README.md'),
+      [
+        '# App',
+        '## Unrelated Images',
+        'See `src/pages/campaign.ts` for images.',
+        '',
+        '## Character Canon',
+        'Character facts live in `src/ai/client.ts` and stay consistent.',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'engine/bridge.ps1'),
+      [
+        '. (Join-Path $EngineDir "lib\\contact_manager.ps1")',
+        'function Start-Bridge {',
+        '  if ($path -eq "/api/contacts/sync-outlook" -and $req.HttpMethod -eq "POST") {',
+        '    Invoke-OutlookContactsTwoWaySync',
+        '  }',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'engine/lib/contact_manager.ps1'),
+      [
+        'function Invoke-OutlookContactsTwoWaySync {',
+        '  $plan = Invoke-PbApi -Method "GET" -Path "/api/cbre/contacts/sync-plan"',
+        '  return $plan',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'pocketbase/pb_hooks/01_schema.pb.js'),
+      'ensureCollection("contacts", [ T("contact_id", 240), B("sync_to_outlook") ]);\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'pocketbase/pb_hooks/06_contacts_api.pb.js'),
+      'routerAdd("GET", "/api/cbre/contacts/sync-plan", (e) => { return e.json(200, { ok: true }); });\n',
+      'utf8',
+    );
+
+    // 1. Word-boundary queryArea("ai") must not pull LeadDetailPage or campaign.
+    const aiArea = await runArchMapTool({ cwd: repo, target: 'ai' }, { env });
+    assert.ok(aiArea.text.includes('src/ai/client.ts'), aiArea.text);
+    assert.equal(aiArea.text.includes('LeadDetailPage.ts'), false, aiArea.text);
+    assert.equal(aiArea.text.includes('campaign.ts'), false, aiArea.text);
+
+    // 2. Entity-field fallback when queryArea("payment") has no file path containing "payment".
+    const payArea = await runArchMapTool({ cwd: repo, target: 'payment' }, { env });
+    assert.ok(payArea.text.includes('bookings') && payArea.text.includes('payment_method'), payArea.text);
+
+    // 3. queryDocs("character") must scope Document Links to matched sections (not Unrelated Images).
+    const charDocs = await runArchMapTool({ cwd: repo, mode: 'docs', target: 'character' }, { env });
+    assert.ok(charDocs.text.includes('Character Canon'), charDocs.text);
+    assert.equal(charDocs.text.includes('src/pages/campaign.ts'), false, charDocs.text);
+
+    // 4. PowerShell + PocketBase indexing & cross-layer api_route linking + FTS5 symbol fallback.
+    const syncArea = await runArchMapTool({ cwd: repo, target: 'contact_manager' }, { env });
+    assert.ok(syncArea.text.includes('Invoke-OutlookContactsTwoWaySync'), syncArea.text);
+    const outlookArea = await runArchMapTool({ cwd: repo, target: 'outlook' }, { env });
+    assert.ok(outlookArea.text.includes('Invoke-OutlookContactsTwoWaySync'), outlookArea.text);
+    assert.ok(outlookArea.text.includes('contacts'), outlookArea.text);
+    const store = openRepoStore(repo, { env });
+    const pbEnt = store.db.prepare("SELECT name, source_kind FROM entities WHERE name = 'contacts'").get() as { name: string; source_kind: string } | undefined;
+    assert.equal(pbEnt?.source_kind, 'pocketbase_collection');
+    const apiLink = store.db
+      .prepare("SELECT e.confidence, dst.rel_path FROM edges e JOIN files dst ON dst.id = e.to_file_id WHERE e.to_fqn = 'api:/api/cbre/contacts/sync-plan'")
+      .get() as { confidence: string; rel_path: string } | undefined;
+    assert.equal(apiLink?.confidence, 'api_route');
+    assert.equal(apiLink?.rel_path, 'pocketbase/pb_hooks/06_contacts_api.pb.js');
+    store.close();
+
+    // 5. Mixed batch_search (regex + packet + glob) must NOT duplicate Query 1 or drop Query 3.
+    const mixed = await runBatchSearchTool(
+      {
+        cwd: repo,
+        queries: [
+          { type: 'regex', path: 'src', pattern: 'runAiClient' },
+          { type: 'packet', pattern: 'runAiClient' },
+          { type: 'glob', path: 'engine', pattern: '**/*.ps1' },
+        ],
+      },
+      { env },
+    );
+    assert.equal(mixed.isError, false);
+    assert.equal((mixed.text.match(/^## Query 1 \[regex\]/gm) ?? []).length, 1, mixed.text);
+    assert.ok(mixed.text.includes('## Query 3 [glob]'), mixed.text);
+    assert.ok(mixed.text.includes('bridge.ps1'), mixed.text);
   });
 });

@@ -700,8 +700,13 @@ export class BesraStore {
       return null;
     };
     const normalizeRoutePattern = (raw: string): string => {
-      const noMethod = raw.replace(/^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ALL|PAGE)\s+/i, '').trim();
-      return noMethod.replace(/\[[^\]]+\]/g, '*').replace(/:[A-Za-z_][A-Za-z0-9_]*/g, '*').replace(/\/+$/, '').toLowerCase();
+      const noMethod = raw.replace(/^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ALL|ANY|PAGE)\s+/i, '').trim();
+      return noMethod
+        .replace(/\[[^\]]+\]/g, '*')
+        .replace(/\{[^}]+\}/g, '*')
+        .replace(/:[A-Za-z_][A-Za-z0-9_]*/g, '*')
+        .replace(/\/+$/, '')
+        .toLowerCase();
     };
     const resolveApiRoute = (
       apiTarget: string,
