@@ -54,9 +54,11 @@ function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
             for (const r of cached.roots) roots.add(r);
           } else {
             const found = [dir];
-            const srcDir = path.join(dir, 'src');
-            if (isExistingDirCached(srcDir)) {
-              found.push(srcDir);
+            for (const sub of ['src', 'lib', 'python']) {
+              const subDir = path.join(dir, sub);
+              if (isExistingDirCached(subDir)) {
+                found.push(subDir);
+              }
             }
             pyRootCache.set(candidate, { mtimeMs: stat.mtimeMs, roots: found });
             for (const r of found) roots.add(r);
@@ -74,8 +76,10 @@ function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
     dir = path.dirname(dir);
   }
   roots.add(resolvedRoot);
-  const rootSrc = path.join(resolvedRoot, 'src');
-  if (isExistingDirCached(rootSrc)) roots.add(rootSrc);
+  for (const sub of ['src', 'lib', 'python']) {
+    const rootSub = path.join(resolvedRoot, sub);
+    if (isExistingDirCached(rootSub)) roots.add(rootSub);
+  }
   roots.add(path.dirname(absFile));
   return [...roots];
 }

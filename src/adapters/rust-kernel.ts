@@ -546,7 +546,7 @@ function applyPythonPostPass(
     if (!trimmed || trimmed.startsWith('#')) continue;
     const indent = raw.search(/\S/);
     if (tcIndent !== null && indent <= tcIndent) tcIndent = null;
-    if (/^if\s+(?:typing\.)?TYPE_CHECKING\s*:/.test(trimmed)) {
+    if (/^if\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?TYPE_CHECKING\b[^#]*:/.test(trimmed)) {
       tcIndent = indent;
       typeCheckLines.add(i + 1);
       continue;
@@ -634,7 +634,8 @@ function applyPythonPostPass(
       }
     }
     if (wasInTriple || pyTripleQuote !== null || openedOrClosedHere) continue;
-    if (typeCheckLines.has(lineNum)) continue;
+    const isTypeCheckLine = typeCheckLines.has(lineNum);
+    const impConf = isTypeCheckLine ? ('type_only' as const) : ('extracted' as const);
     const t = rawLine.trim();
     if (!t || t.startsWith('#')) continue;
 
@@ -643,18 +644,34 @@ function applyPythonPostPass(
       const target = resolvePythonImport(repoRoot, absFile, impM[1], 0);
       if (target && !seenImports.has(`${target}:${lineNum}`)) {
         seenImports.add(`${target}:${lineNum}`);
-        edges.push({ toFqPath: target, toFqn: impM[1], kind: 'imports', confidence: 'extracted', line: lineNum });
+        edges.push({ toFqPath: target, toFqn: impM[1], kind: 'imports', confidence: impConf, line: lineNum });
         const alias = impM[2] ?? impM[1].split('.').pop() ?? impM[1];
         importedMods.set(alias, target);
       }
       continue;
     }
 
-    const fromM = /^from\s+(\.*)\s*([A-Za-z0-9_.]*)\s+import\s+(.+)$/.exec(t);
-    if (fromM) {
-      const dots = fromM[1]?.length ?? 0;
-      const modSpec = fromM[2] ?? '';
-      const rawItems = fromM[3]!.replace(/[()]/g, '').split(',').map((s) => s.trim()).filter(Boolean);
+    const fromHead = /^from\s+(\.*)\s*([A-Za-z0-9_.]*)\s+import\s+(.*)$/.exec(t);
+    if (fromHead) {
+      const dots = fromHead[1]?.length ?? 0;
+      const modSpec = fromHead[2] ?? '';
+      let rawSpec = (fromHead[3] ?? '').replace(/#.*$/, '').trim();
+      // Accumulate multiline parenthesized imports: `from x import (\n  a,\n  b,\n)`
+      if (rawSpec.includes('(') && !rawSpec.includes(')')) {
+        const parts = [rawSpec];
+        let j = i + 1;
+        while (j < lines.length && j <= i + 40) {
+          const cont = (lines[j] ?? '').replace(/#.*$/, '').trim();
+          parts.push(cont);
+          if (cont.includes(')')) {
+            i = j;
+            break;
+          }
+          j++;
+        }
+        rawSpec = parts.join(' ');
+      }
+      const rawItems = rawSpec.replace(/[()]/g, '').split(',').map((s) => s.trim()).filter(Boolean);
       const isStar = rawItems.includes('*');
       const pairs = rawItems
         .filter((x) => x !== '*')
@@ -670,7 +687,7 @@ function applyPythonPostPass(
             toFqPath: target,
             toFqn: `${'.'.repeat(dots)}${modSpec}` || pairs[0]?.orig || target,
             kind: 'imports',
-            confidence: 'extracted',
+            confidence: impConf,
             line: lineNum,
           });
         }
@@ -678,11 +695,11 @@ function applyPythonPostPass(
           const subTarget = resolvePythonImport(repoRoot, absFile, modSpec, dots, [p.orig]);
           if (subTarget && subTarget.endsWith(`/${p.orig}.py`)) importedMods.set(p.local, subTarget);
           else importedFns.set(p.local, { file: target, name: p.orig });
-          if (isInitFile) {
+          if (isInitFile && !isTypeCheckLine) {
             reexports.push({ exportName: p.local, targetFilePath: subTarget ?? target, origName: p.orig, isStar: false, line: lineNum });
           }
         }
-        if (isInitFile && isStar) {
+        if (isInitFile && isStar && !isTypeCheckLine) {
           reexports.push({ exportName: '*', targetFilePath: target, origName: '*', isStar: true, line: lineNum });
         }
       }

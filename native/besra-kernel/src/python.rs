@@ -615,6 +615,35 @@ impl<'t> Walker<'t> {
                         } else {
                             callee_name = method_name.to_string();
                         }
+                    } else if let Some(r) = receiver.filter(|r| r.kind() == "attribute") {
+                        // Preserve simple dotted attribute chains:
+                        // - `self.inventory.add_child(...)` -> `inventory.add_child`
+                        // - `werkzeug.utils.send_from_directory(...)` -> `werkzeug.utils.send_from_directory`
+                        // - `inventory_module.inventory.add_host(...)` -> `inventory_module.inventory.add_host`
+                        let chain = self.text(r);
+                        let is_simple_chain = !chain.is_empty()
+                            && chain.len() <= 80
+                            && chain
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+                        if is_simple_chain {
+                            let stripped = chain
+                                .strip_prefix("self.")
+                                .or_else(|| chain.strip_prefix("this."))
+                                .or_else(|| chain.strip_prefix("cls."));
+                            if let Some(rest) = stripped {
+                                let last_attr = rest.rsplit('.').next().unwrap_or(rest);
+                                if !last_attr.is_empty() {
+                                    callee_name = format!("{last_attr}.{method_name}");
+                                } else {
+                                    callee_name = method_name.to_string();
+                                }
+                            } else {
+                                callee_name = format!("{chain}.{method_name}");
+                            }
+                        } else {
+                            callee_name = method_name.to_string();
+                        }
                     } else {
                         callee_name = method_name.to_string();
                     }

@@ -124,14 +124,14 @@ pub fn sha1_hex_full(text: &str) -> String {
 fn recv_ts_bind_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:(?:const|let|var|private|public|protected|readonly)\s+)?([A-Za-z_]\w*)\s*:\s*([A-Z][A-Za-z0-9_]*)\b|\b([A-Za-z_]\w*)\s*=\s*new\s+([A-Z][A-Za-z0-9_]*)\s*\(").unwrap()
+        Regex::new(r"(?:(?:const|let|var|private|public|protected|readonly)\s+)?([A-Za-z_]\w*)\s*:\s*(?:Readonly<)?([A-Z][A-Za-z0-9_]*)\b|\b([A-Za-z_]\w*)\s*=\s*new\s+([A-Z][A-Za-z0-9_]*)\s*[<(]").unwrap()
     })
 }
 
 fn recv_py_bind_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b([A-Za-z_]\w*)\s*:\s*([A-Z][A-Za-z0-9_]*)\b|self\.([A-Za-z_]\w*)\s*=\s*([A-Z][A-Za-z0-9_]*)\s*\(").unwrap()
+        Regex::new(r"\b([A-Za-z_]\w*)\s*:\s*(?:(?:Optional|Annotated|Final|ClassVar)\[)?([A-Z][A-Za-z0-9_]*)\b|(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)\s*=\s*([A-Z][A-Za-z0-9_]*)\s*\(").unwrap()
     })
 }
 
@@ -145,7 +145,7 @@ fn recv_cpp_bind_re() -> &'static Regex {
 fn recv_rs_bind_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b([a-z_][A-Za-z0-9_]*)\s*:\s*(?:&(?:mut\s+)?|Box<|Arc<|Rc<)?([A-Z][A-Za-z0-9_]*)\b").unwrap()
+        Regex::new(r"\b([a-z_][A-Za-z0-9_]*)\s*:\s*(?:&(?:mut\s+)?|(?:Box|Arc|Rc|Mutex|RwLock|RefCell|Option)<)*([A-Z][A-Za-z0-9_]*)\b|\blet\s+(?:mut\s+)?([a-z_][A-Za-z0-9_]*)\s*=\s*([A-Z][A-Za-z0-9_]*)::(?:new|default|open|from|connect|build)\b").unwrap()
     })
 }
 
@@ -216,7 +216,7 @@ fn collect_receiver_type_bindings(raw_content: &str, language: &str) -> HashMap<
                 continue;
             }
         } else if language == "rust" {
-            if !t.contains(':') || !t.bytes().any(|b| b.is_ascii_uppercase()) {
+            if (!t.contains(':') && !t.contains("::")) || !t.bytes().any(|b| b.is_ascii_uppercase()) {
                 continue;
             }
         } else if !t.contains(':') && !t.contains("new ") && !t.contains('(') {
@@ -239,7 +239,58 @@ fn collect_receiver_type_bindings(raw_content: &str, language: &str) -> HashMap<
                 || ty.len() < 2
                 || matches!(
                     ty,
-                    "String" | "Number" | "Boolean" | "Object" | "Array" | "Promise" | "Map" | "Set" | "Error" | "Date" | "Vec" | "Option" | "Result" | "Dict" | "List" | "Tuple" | "Any" | "Self" | "NULL" | "CUDA" | "MAX" | "MIN"
+                    "String"
+                        | "Number"
+                        | "Boolean"
+                        | "Object"
+                        | "Array"
+                        | "Promise"
+                        | "Map"
+                        | "Set"
+                        | "Error"
+                        | "Date"
+                        | "Vec"
+                        | "Option"
+                        | "Result"
+                        | "Dict"
+                        | "List"
+                        | "Tuple"
+                        | "Any"
+                        | "Self"
+                        | "None"
+                        | "True"
+                        | "False"
+                        | "Path"
+                        | "Exception"
+                        | "ValueError"
+                        | "TypeError"
+                        | "KeyError"
+                        | "RuntimeError"
+                        | "AttributeError"
+                        | "OSError"
+                        | "IOError"
+                        | "NotImplementedError"
+                        | "MagicMock"
+                        | "Mock"
+                        | "AsyncMock"
+                        | "Callable"
+                        | "Iterable"
+                        | "Iterator"
+                        | "Sequence"
+                        | "Mapping"
+                        | "Union"
+                        | "Literal"
+                        | "TypeVar"
+                        | "Final"
+                        | "ClassVar"
+                        | "Protocol"
+                        | "Generic"
+                        | "Optional"
+                        | "Annotated"
+                        | "NULL"
+                        | "CUDA"
+                        | "MAX"
+                        | "MIN"
                 )
             {
                 continue;

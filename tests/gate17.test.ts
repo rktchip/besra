@@ -561,4 +561,67 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     const invCard = await runArchMapTool({ mode: 'flow', target: 'InventoryData', cwd: repo }, { env });
     assert.ok(invCard.text.includes('tests/test_inv.py:6'), `missing constructor-bound holder.inventory.add_host caller: ${invCard.text}`);
   });
+
+  it('v0.4.0: preserves external Python call prefixes, resolves lib/ & multiline Python imports, and binds Rust/Python receiver constructors in kernel v0.4.0', async () => {
+    const repo = mkTmp('besra-g17-v040-');
+    const dataDir = mkTmp('besra-g17-v040-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'lib/mypkg/inventory'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test/units'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src/web'), { recursive: true });
+
+    // 1. External module prefix must NOT falsely self-resolve to local wrapper function
+    fs.writeFileSync(
+      path.join(repo, 'src/web/helpers.py'),
+      [
+        'import werkzeug.utils',
+        'def _prep():',
+        '    return {}',
+        'def send_from_directory(directory, path):',
+        '    return werkzeug.utils.send_from_directory(directory, path, **_prep())',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 2. lib/-layout Python package + multiline parenthesized import from test/units/
+    fs.writeFileSync(path.join(repo, 'lib/mypkg/__init__.py'), '', 'utf8');
+    fs.writeFileSync(path.join(repo, 'lib/mypkg/inventory/__init__.py'), '', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'lib/mypkg/inventory/data.py'),
+      'class InventoryData:\n    def add_child(self, g, c):\n        return (g, c)\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'test/units/test_inv.py'),
+      [
+        'from mypkg.inventory.data import (',
+        '    InventoryData,',
+        ')',
+        'def test_it():',
+        '    inv = InventoryData()',
+        '    inv.add_child("all", "web")',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await ensureRepoSynced(repo, { fastKernel: true, env });
+    const store = openRepoStore(repo, { env });
+
+    // Verify lib/ + multiline import resolved to lib/mypkg/inventory/data.py
+    const impRow = store.db
+      .prepare("SELECT dst.rel_path FROM edges e JOIN files src ON src.id = e.from_file_id JOIN files dst ON dst.id = e.to_file_id WHERE src.rel_path = 'test/units/test_inv.py' AND e.kind = 'imports'")
+      .get() as { rel_path: string } | undefined;
+    assert.equal(impRow?.rel_path, 'lib/mypkg/inventory/data.py');
+
+    // Verify send_from_directory has NO fake self-recursion callee to src/web/helpers.py:4
+    const sendCard = await runArchMapTool({ mode: 'auto', target: 'send_from_directory', cwd: repo }, { env });
+    assert.ok(sendCard.text.includes('_prep'), sendCard.text);
+    assert.ok(!sendCard.text.includes('calls -> send_from_directory (src/web/helpers.py:'), `false external self-call: ${sendCard.text}`);
+
+    // Verify InventoryData shows multiline Symbol Importer + local constructor call
+    const invCard = await runArchMapTool({ mode: 'flow', target: 'InventoryData', cwd: repo }, { env });
+    assert.ok(invCard.text.includes('test/units/test_inv.py:2'), `missing multiline symbol importer: ${invCard.text}`);
+    assert.ok(invCard.text.includes('test/units/test_inv.py:6'), `missing inv.add_child caller: ${invCard.text}`);
+    store.close();
+  });
 });
