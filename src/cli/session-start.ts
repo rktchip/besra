@@ -78,9 +78,30 @@ const TREE_SKIP_DIRS = new Set([
   '.tx',
   'licenses',
   'changelogs',
+  'changelog',
 ]);
 const TREE_SKIP_FILE_RE =
-  /^(?:license(?:\.[^.]+)?|copying(?:\.[^.]+)?|notice(?:\.[^.]+)?|authors(?:\.[^.]+)?|contributors(?:\.[^.]+)?|code_of_conduct(?:\.[^.]+)?|contributing(?:\.[^.]+)?|community(?:\.[^.]+)?|issue_triage(?:\.[^.]+)?|security\.md|support\.md|citation\.cff|third_party_notices(?:\.[^.]+)?|install(?:\.(?:md|txt|rst))?|manifest\.in|\.ds_store|thumbs\.db|\.editorconfig|\.flake8|\.nvmrc|\.node-version|\.python-version|\.git-blame-ignore-revs|\.mailmap|\.cherry_picker\.toml|\.pre-commit-config\.ya?ml|\.readthedocs\.ya?ml|\.gitmodules)$/i;
+  /^(?:license(?:[._-].+)?|copying(?:[._-].+)?|notice(?:[._-].+)?|authors(?:[._-].+)?|contributors(?:[._-].+)?|code_of_conduct(?:[._-].+)?|contributing(?:[._-].+)?|community(?:[._-].+)?|issue_triage(?:[._-].+)?|security\.md|support\.md|citation\.cff|third_party_(?:notices|licenses)(?:[._-].+)?|changelog(?:[._-].+)?|changes(?:\.(?:md|rst|txt))?|history(?:\.(?:md|rst|txt))?|news(?:\.(?:md|rst|txt))?|install(?:\.(?:md|txt|rst))?|manifest\.in|\.ds_store|thumbs\.db|\.editorconfig|\.flake8|\.nvmrc|\.node-version|\.python-version|\.git-blame-ignore-revs|\.mailmap|\.cherry_picker\.toml|\.pre-commit-config\.ya?ml|\.readthedocs\.ya?ml|\.gitmodules|\.coveragerc|\.?codecov\.ya?ml|\.?pylintrc|\.?bandit(?:\.ya?ml)?|\.isort\.cfg|\.bumpversion\.cfg|\.codespellrc|\.codeclimate\.ya?ml|\.mention-bot|\.backportrc\.json)$/i;
+const TREE_SKIP_EXT_RE = /\.(?:log|png|jpe?g|gif|webp|ico|bmp|svg|pdf|zip|tar|gz|7z|rar|mp4|mov|wav|mp3)$/i;
+const GENERIC_HUB_BASENAMES = new Set([
+  '__init__.py', 'index.ts', 'index.tsx', 'index.js', 'index.jsx', 'index.mjs',
+  'mod.rs', 'lib.rs', 'main.rs', 'main.py', 'main.go', 'main.ts', 'app.ts', 'app.js',
+  'types.ts', 'utils.ts', 'base.py', 'init.lua',
+]);
+const DOC_SKIP_RE = /(?:^|\/)(?:readme|contributing|code_of_conduct|security|support|changelog|changes|history|license|third_party_notices|credits|maintainers)\.(?:md|rst|txt)$/i;
+
+function formatHubLabel(relPath: string, fanIn: number): string {
+  const clean = relPath.replaceAll('\\', '/');
+  const base = path.posix.basename(clean);
+  if (GENERIC_HUB_BASENAMES.has(base.toLowerCase())) {
+    const dir = path.posix.dirname(clean);
+    if (dir && dir !== '.') {
+      const parent = path.posix.basename(dir);
+      return `${parent}/${base} (${fanIn})`;
+    }
+  }
+  return `${base} (${fanIn})`;
+}
 const TREE_SKIP_FILES = new Set([
   '.mcp.json',
   '.gitignore',
@@ -185,12 +206,12 @@ function readTopLevelTree(repoRoot: string, maxEntries = 24): string {
     if (e.isDirectory()) {
       if (
         TREE_SKIP_DIRS.has(e.name) ||
-        /\.(?:archive|bak|backup|old)$/i.test(e.name) ||
+        /\.(?:archive|bak|backup|old|egg-info)$/i.test(e.name) ||
         /^(?:cmake-)?build-[a-z0-9._-]+$/i.test(e.name)
       ) continue;
       dirs.push(`${e.name}/`);
     } else if (e.isFile()) {
-      if (TREE_SKIP_FILES.has(e.name) || TREE_SKIP_FILE_RE.test(e.name)) continue;
+      if (TREE_SKIP_FILES.has(e.name) || TREE_SKIP_FILE_RE.test(e.name) || TREE_SKIP_EXT_RE.test(e.name)) continue;
       files.push(e.name);
     }
   }
@@ -272,9 +293,10 @@ async function readExistingIndexSummary(
           .all() as Array<{ rel_path: string; fan_in: number }>;
       }
       const allDocs = docRows.map((r) => r.rel_path);
+      const substantiveDocs = allDocs.filter((p) => !DOC_SKIP_RE.test(p));
       const nonReadme = allDocs.filter((p) => !/^readme\.md$/i.test(p));
-      const docFiles = (nonReadme.length > 0 ? nonReadme : allDocs).slice(0, 6);
-      const hubs = hubRows.map((h) => `${path.posix.basename(h.rel_path)} (${h.fan_in})`);
+      const docFiles = (substantiveDocs.length > 0 ? substantiveDocs : nonReadme.length > 0 ? nonReadme : allDocs).slice(0, 6);
+      const hubs = hubRows.map((h) => formatHubLabel(h.rel_path, h.fan_in));
       const summary = entities > 0 ? `${files} files, ${entities} entities indexed` : `${files} files indexed`;
       return { summary, fileCount: files, docFiles, hubs, subprojects, savedHead };
     } finally {
