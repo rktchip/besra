@@ -705,10 +705,28 @@ export class BesraStore {
       const l = lang.toLowerCase();
       return l === 'c' || l === 'cpp' || l === 'rust' || l === 'go' || l === 'java' || l === 'kotlin';
     };
+    const QUALIFIER_SUFFIX_RE = /([A-Za-z_][A-Za-z0-9_]*)(?:::|\.)([A-Za-z_][A-Za-z0-9_]*)$/;
     const extractQualifierSuffix = (fqn: string): string | null => {
+      if (!fqn.includes('.') && !fqn.includes(':')) return null;
       const tail = fqn.includes('#') ? fqn.slice(fqn.lastIndexOf('#') + 1) : fqn;
-      const m = /([A-Za-z_][A-Za-z0-9_]*)(?:::|\.)([A-Za-z_][A-Za-z0-9_]*)$/.exec(tail);
+      const m = QUALIFIER_SUFFIX_RE.exec(tail);
       return m?.[1] && m[2] ? `${m[1]}::${m[2]}` : null;
+    };
+    const filterByFam = <T extends { fam: string }>(arr: T[], srcFam: string): T[] => {
+      if (!srcFam || arr.length === 0) return arr;
+      let allMatch = true;
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i]!.fam !== srcFam) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) return arr;
+      const out: T[] = [];
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i]!.fam === srcFam) out.push(arr[i]!);
+      }
+      return out;
     };
     const FACTORY_RET_CALL_RE = /^(?:([A-Za-z_][A-Za-z0-9_]*):)?([A-Za-z_][A-Za-z0-9_]*)\(\)::([A-Za-z_][A-Za-z0-9_]*)$/;
     const extractFactoryReturnCall = (
@@ -1228,6 +1246,7 @@ export class BesraStore {
     }>;
     const fileIdByPath = new Map<string, number>();
     const fileLangById = new Map<number, string>();
+    const fileFamById = new Map<number, string>();
     const fileLayerById = new Map<number, string>();
     const dirByFileId = new Map<number, string>();
     const normBaseByFileId = new Map<number, string>();
@@ -1235,6 +1254,7 @@ export class BesraStore {
       const id = Number(r.id);
       fileIdByPath.set(r.rel_path, id);
       fileLangById.set(id, r.lang);
+      fileFamById.set(id, langFamily(r.lang));
       fileLayerById.set(id, r.layer);
       dirByFileId.set(id, path.posix.dirname(r.rel_path));
       normBaseByFileId.set(id, path.posix.basename(r.rel_path, path.posix.extname(r.rel_path)).toLowerCase().replace(/_/g, ''));
@@ -1251,22 +1271,31 @@ export class BesraStore {
       lang: string;
       layer: string;
     }>;
-    const symByFqn = new Map<string, Array<{ id: number; fileId: number; returnType: string | null; lang: string; layer: string; normCls: string }>>();
-    const symByName = new Map<string, Array<{ id: number; fileId: number; returnType: string | null; lang: string; layer: string; normCls: string }>>();
-    const symBySuffix = new Map<string, Array<{ id: number; fileId: number; returnType: string | null; lang: string; layer: string; normCls: string }>>();
+    type ColdSymEntry = { id: number; fileId: number; returnType: string | null; lang: string; fam: string; layer: string; normCls: string };
+    const symByFqn = new Map<string, ColdSymEntry[]>();
+    const symByName = new Map<string, ColdSymEntry[]>();
+    const symBySuffix = new Map<string, ColdSymEntry[]>();
     for (const r of symRows) {
-      const entry = { id: Number(r.id), fileId: Number(r.file_id), returnType: r.return_type ?? null, lang: r.lang, layer: r.layer, normCls: extractNormClass(r.fqn) };
-      const fqnList = symByFqn.get(r.fqn) ?? [];
+      const entry: ColdSymEntry = {
+        id: Number(r.id),
+        fileId: Number(r.file_id),
+        returnType: r.return_type ?? null,
+        lang: r.lang,
+        fam: langFamily(r.lang),
+        layer: r.layer,
+        normCls: extractNormClass(r.fqn),
+      };
+      let fqnList = symByFqn.get(r.fqn);
+      if (!fqnList) { fqnList = []; symByFqn.set(r.fqn, fqnList); }
       fqnList.push(entry);
-      symByFqn.set(r.fqn, fqnList);
-      const list = symByName.get(r.name) ?? [];
+      let list = symByName.get(r.name);
+      if (!list) { list = []; symByName.set(r.name, list); }
       list.push(entry);
-      symByName.set(r.name, list);
       const qual = extractQualifierSuffix(r.fqn);
       if (qual) {
-        const sList = symBySuffix.get(qual) ?? [];
+        let sList = symBySuffix.get(qual);
+        if (!sList) { sList = []; symBySuffix.set(qual, sList); }
         sList.push(entry);
-        symBySuffix.set(qual, sList);
       }
     }
 
@@ -1298,6 +1327,11 @@ export class BesraStore {
       }
     }
 
+    const dropEdgeToIdx = edges.length >= 2000;
+    if (dropEdgeToIdx) {
+      this.db.exec('DROP INDEX IF EXISTS idx_edges_to_kind;');
+    }
+    try {
     this.transaction(() => {
       let ei = 0;
       for (const e of edges) {
@@ -1334,10 +1368,9 @@ export class BesraStore {
         } else {
           const srcLang = fileLangById.get(fromFid) ?? '';
           const restrictLang = isSameLangEdgeKind(e.kind) && !isCrossLangSeamTarget(rawTarget);
-          const srcFam = restrictLang ? langFamily(srcLang) : '';
+          const srcFam = restrictLang ? (fileFamById.get(fromFid) ?? '') : '';
           const fqnHits = symByFqn.get(rawTarget) ?? [];
-          const compatFqn =
-            restrictLang && srcFam ? fqnHits.filter((h) => langFamily(h.lang) === srcFam) : fqnHits;
+          const compatFqn = filterByFam(fqnHits, srcFam);
           if (compatFqn.length > 0) {
             toFileId = compatFqn[0]!.fileId;
             toSymId = compatFqn[0]!.id;
@@ -1347,12 +1380,12 @@ export class BesraStore {
             let resolvedQual = false;
             if (factoryCall) {
               const fHits = symByName.get(factoryCall.factoryFn) ?? [];
-              const compatF = restrictLang && srcFam ? fHits.filter((h) => langFamily(h.lang) === srcFam) : fHits;
+              const compatF = filterByFam(fHits, srcFam);
               const retType = resolveFactoryReturnType(fromFid, srcLang, compatF, importScope, dirByFileId);
               if (retType) {
                 const retQual = `${retType}::${factoryCall.method}`;
                 const sHits = symBySuffix.get(retQual) ?? [];
-                const compatSuffix = restrictLang && srcFam ? sHits.filter((h) => langFamily(h.lang) === srcFam) : sHits;
+                const compatSuffix = filterByFam(sHits, srcFam);
                 const picked = pickScopedCandidate(fromFid, srcLang, compatSuffix, importScope, dirByFileId, 'return_type');
                 if (picked) {
                   toFileId = picked.hit.fileId;
@@ -1374,7 +1407,7 @@ export class BesraStore {
               : null;
             if (qual) {
               const sHits = symBySuffix.get(qual) ?? [];
-              const compatSuffix = restrictLang && srcFam ? sHits.filter((h) => langFamily(h.lang) === srcFam) : sHits;
+              const compatSuffix = filterByFam(sHits, srcFam);
               const picked = pickScopedCandidate(fromFid, srcLang, compatSuffix, importScope, dirByFileId, 'receiver_type');
               if (picked) {
                 toFileId = picked.hit.fileId;
@@ -1389,7 +1422,7 @@ export class BesraStore {
               } else {
                 const methodPart = qual.slice(qual.indexOf('::') + 2);
                 const mHits = symByName.get(methodPart) ?? [];
-                const compatM = restrictLang && srcFam ? mHits.filter((h) => langFamily(h.lang) === srcFam) : mHits;
+                const compatM = filterByFam(mHits, srcFam);
                 const stemPicked = pickReceiverStemCandidate(fromFid, fileLayerById.get(fromFid) ?? '', srcLang, qual, compatM, importScope, dirByFileId, normBaseByFileId);
                 if (stemPicked) {
                   toFileId = stemPicked.hit.fileId;
@@ -1402,8 +1435,7 @@ export class BesraStore {
             if (!resolvedQual) {
               const bareLookup = factoryCall ? factoryCall.method : pathPart;
               const nameHits = symByName.get(bareLookup) ?? [];
-              const compatName =
-                restrictLang && srcFam ? nameHits.filter((h) => langFamily(h.lang) === srcFam) : nameHits;
+              const compatName = filterByFam(nameHits, srcFam);
               const picked = pickScopedCandidate(fromFid, srcLang, compatName, importScope, dirByFileId, 'unique_name');
               if (picked) {
                 toFileId = picked.hit.fileId;
@@ -1419,6 +1451,11 @@ export class BesraStore {
         }
       }
     });
+    } finally {
+      if (dropEdgeToIdx) {
+        this.db.exec('CREATE INDEX IF NOT EXISTS idx_edges_to_kind ON edges(to_file_id, kind);');
+      }
+    }
     applyBarrelReexports();
   }
 
