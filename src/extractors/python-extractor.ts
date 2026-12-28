@@ -32,39 +32,26 @@ const PY_ROUTE_DECORATOR_RE = /\.(?:get|post|put|delete|patch|route|api_view)\s*
 const PY_MCP_TOOL_DECORATOR_RE = /\b(?:mcp|server)\.tool\b/;
 const PY_IDENT_TYPES = new Set(['identifier']);
 
-interface PyProjectRoots {
-  mtimeMs: number;
-  roots: string[];
-}
-
-const pyRootCache = new Map<string, PyProjectRoots>();
+const dirRootsCache = new Map<string, string[]>();
+const absModuleCache = new Map<string, string | null>();
+const MAX_PY_CACHE = 8192;
 
 function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
-  const roots = new Set<string>();
   const resolvedRoot = path.resolve(repoRoot);
-  let dir = path.dirname(absFile);
+  const fileDir = path.dirname(absFile);
+  const cacheKey = `${resolvedRoot}\u0000${fileDir}`;
+  const hit = dirRootsCache.get(cacheKey);
+  if (hit) return hit;
+
+  const roots = new Set<string>();
+  let dir = fileDir;
   while (true) {
     for (const marker of ['pyproject.toml', 'setup.cfg', 'setup.py']) {
-      const candidate = path.join(dir, marker);
-      if (isExistingFileCached(candidate)) {
-        try {
-          const stat = fs.statSync(candidate);
-          const cached = pyRootCache.get(candidate);
-          if (cached && cached.mtimeMs === stat.mtimeMs) {
-            for (const r of cached.roots) roots.add(r);
-          } else {
-            const found = [dir];
-            for (const sub of ['src', 'lib', 'python']) {
-              const subDir = path.join(dir, sub);
-              if (isExistingDirCached(subDir)) {
-                found.push(subDir);
-              }
-            }
-            pyRootCache.set(candidate, { mtimeMs: stat.mtimeMs, roots: found });
-            for (const r of found) roots.add(r);
-          }
-        } catch {
-          roots.add(dir);
+      if (isExistingFileCached(path.join(dir, marker))) {
+        roots.add(dir);
+        for (const sub of ['src', 'lib', 'python']) {
+          const subDir = path.join(dir, sub);
+          if (isExistingDirCached(subDir)) roots.add(subDir);
         }
       }
     }
@@ -82,11 +69,13 @@ function getPythonSearchRoots(repoRoot: string, absFile: string): string[] {
     const rootSub = path.join(resolvedRoot, sub);
     if (isExistingDirCached(rootSub)) roots.add(rootSub);
   }
-  const fileDir = path.dirname(absFile);
   if (!isExistingFileCached(path.join(fileDir, '__init__.py'))) {
     roots.add(fileDir);
   }
-  return [...roots];
+  const list = [...roots];
+  if (dirRootsCache.size >= MAX_PY_CACHE) dirRootsCache.clear();
+  dirRootsCache.set(cacheKey, list);
+  return list;
 }
 
 function tryResolveModuleFile(baseDir: string, modulePath: string): string | null {
@@ -144,18 +133,26 @@ export function resolvePythonImport(
   }
 
   if (!moduleSpec) return null;
+  const resolvedRoot = path.resolve(repoRoot);
+  const fileDir = path.dirname(absFile);
+  const modCacheKey = `${resolvedRoot}\u0000${fileDir}\u0000${moduleSpec}`;
+  if (absModuleCache.has(modCacheKey)) return absModuleCache.get(modCacheKey)!;
   const roots = getPythonSearchRoots(repoRoot, absFile);
+  let found: string | null = null;
   for (const root of roots) {
     const direct = tryResolveModuleFile(root, moduleSpec);
     if (direct) {
       try {
-        return toPosixRelPath(repoRoot, direct);
+        found = toPosixRelPath(repoRoot, direct);
       } catch {
-        return null;
+        found = null;
       }
+      break;
     }
   }
-  return null;
+  if (absModuleCache.size >= MAX_PY_CACHE) absModuleCache.clear();
+  absModuleCache.set(modCacheKey, found);
+  return found;
 }
 
 function isTypeCheckingIf(node: SyntaxNode): boolean {

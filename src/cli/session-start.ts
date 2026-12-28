@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { readGitHeadShaFast } from '../core/cochange.js';
 import { getRepoDbPath, normalizeRepoRoot } from '../core/paths.js';
 import { isBesraMcpDisabledForClient } from './client-state.js';
-import { extractRuntimeManifest, formatSessionManifestLine } from '../extractors/manifest-extractor.js';
+import { detectSubprojects, extractRuntimeManifest, formatSessionManifestLine, type SubprojectInfo } from '../extractors/manifest-extractor.js';
 
 export interface SessionStartPayload {
   cwd?: unknown;
@@ -26,7 +26,8 @@ export interface SessionStartPayload {
 export type SessionStartFormat = 'antigravity' | 'claude';
 
 const MAX_STDIN_BYTES = 256 * 1024;
-const MAX_SNAPSHOT_BYTES = 1380;
+const MAX_SNAPSHOT_BYTES = 1100;
+const LARGE_REPO_SNAPSHOT_BYTES = 880;
 const TREE_SKIP_DIRS = new Set([
   '.git',
   '.besra',
@@ -219,10 +220,10 @@ function readHandoffCompactLine(repoRoot: string): string | null {
 async function readExistingIndexSummary(
   repoRoot: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ summary: string; docFiles: string[]; hubs: string[]; savedHead: string | null }> {
+): Promise<{ summary: string; fileCount: number; docFiles: string[]; hubs: string[]; subprojects: SubprojectInfo[]; savedHead: string | null }> {
   const dbPath = getRepoDbPath(repoRoot, env);
   if (!fs.existsSync(dbPath)) {
-    return { summary: 'not indexed (run besra init or arch_map)', docFiles: [], hubs: [], savedHead: null };
+    return { summary: 'not indexed (run besra init or arch_map)', fileCount: 0, docFiles: [], hubs: [], subprojects: [], savedHead: null };
   }
   try {
     const { DatabaseSync } = await import('node:sqlite');
@@ -232,8 +233,13 @@ async function readExistingIndexSummary(
       const entities = (db.prepare('SELECT COUNT(DISTINCT norm_name) AS n FROM entities').get() as { n?: number } | undefined)?.n ?? 0;
       const headRow = db.prepare("SELECT value FROM meta WHERE key = 'git_head'").get() as { value?: string } | undefined;
       const savedHead = headRow?.value?.trim() || null;
+      const subRow = db.prepare("SELECT value FROM meta WHERE key = 'subprojects_json'").get() as { value?: string } | undefined;
+      let subprojects: SubprojectInfo[] = [];
+      if (subRow?.value) {
+        try { subprojects = JSON.parse(subRow.value) as SubprojectInfo[]; } catch { /* ignore */ }
+      }
       const docRows = db
-        .prepare("SELECT DISTINCT rel_path FROM files WHERE lang = 'markdown' ORDER BY (rel_path LIKE 'docs/%') DESC, rel_path ASC LIMIT 12")
+        .prepare("SELECT DISTINCT rel_path FROM files WHERE lang = 'markdown' ORDER BY (rel_path LIKE 'docs/%') DESC, rel_path ASC LIMIT 10")
         .all() as Array<{ rel_path: string }>;
       let hubRows = db
         .prepare(
@@ -244,7 +250,7 @@ async function readExistingIndexSummary(
            GROUP BY e.to_file_id
            HAVING fan_in >= 2
            ORDER BY fan_in DESC, f.rel_path ASC
-           LIMIT 5`,
+           LIMIT 4`,
         )
         .all() as Array<{ rel_path: string; fan_in: number }>;
       if (hubRows.length === 0) {
@@ -257,7 +263,7 @@ async function readExistingIndexSummary(
              GROUP BY e.to_file_id
              HAVING fan_in >= 2
              ORDER BY fan_in DESC, f.rel_path ASC
-             LIMIT 5`,
+             LIMIT 4`,
           )
           .all() as Array<{ rel_path: string; fan_in: number }>;
       }
@@ -266,12 +272,12 @@ async function readExistingIndexSummary(
       const docFiles = (nonReadme.length > 0 ? nonReadme : allDocs).slice(0, 6);
       const hubs = hubRows.map((h) => `${path.posix.basename(h.rel_path)} (${h.fan_in})`);
       const summary = entities > 0 ? `${files} files, ${entities} entities indexed` : `${files} files indexed`;
-      return { summary, docFiles, hubs, savedHead };
+      return { summary, fileCount: files, docFiles, hubs, subprojects, savedHead };
     } finally {
       db.close();
     }
   } catch {
-    return { summary: 'index ready', docFiles: [], hubs: [], savedHead: null };
+    return { summary: 'index ready', fileCount: 0, docFiles: [], hubs: [], subprojects: [], savedHead: null };
   }
 }
 
@@ -330,24 +336,29 @@ export async function buildTurnZeroSnapshot(
 ): Promise<string> {
   const env = opts?.env ?? process.env;
   const root = normalizeRepoRoot(workspaceRoot);
-  const { summary: indexSummary, docFiles, hubs, savedHead } = await readExistingIndexSummary(root, env);
+  const { summary: indexSummary, fileCount, docFiles, hubs, subprojects, savedHead } = await readExistingIndexSummary(root, env);
   if (!opts?.disableShadowSync) {
     maybeSpawnShadowSync(root, savedHead, env);
   }
-  const treeLine = readTopLevelTree(root);
+  const isLargeRepo = fileCount > 1000;
+  const treeLine = readTopLevelTree(root, isLargeRepo ? 16 : 22);
   const manifestLine = formatSessionManifestLine(extractRuntimeManifest(root));
   const handoffLine = readHandoffCompactLine(root);
+  const effectiveSubs = subprojects.length > 0 ? subprojects : detectSubprojects(root);
+  const nonRootSubs = effectiveSubs.filter((s) => s.rootRel !== '.');
   const cwdHint = root.replaceAll('\\', '/');
   const lines = [`[besra] ${cwdHint} | ${indexSummary}`];
   if (treeLine) lines.push(treeLine);
-  if (hubs.length > 0) lines.push(`hubs: ${hubs.join(', ')}`);
-  if (docFiles.length > 0) lines.push(`docs: ${docFiles.join(', ')}`);
+  if (nonRootSubs.length > 0) {
+    lines.push(`subprojects: ${nonRootSubs.slice(0, 5).map((s) => `${s.rootRel}(${s.kind})`).join(', ')}`);
+  }
+  if (hubs.length > 0) lines.push(`hubs: ${hubs.slice(0, isLargeRepo ? 3 : 4).join(', ')}`);
+  if (docFiles.length > 0) lines.push(`docs: ${docFiles.slice(0, isLargeRepo ? 4 : 6).join(', ')}`);
   if (manifestLine) lines.push(manifestLine);
   if (handoffLine) lines.push(handoffLine);
-  lines.push(
-    `MCP (eager): pass cwd="${cwdHint}"; start with 1 arch_map({ target, cwd }) or arch_map({ mode:"file", paths:[...], cwd }) before read_file.`,
-  );
-  return clampUtf8(lines.join('\n'), opts?.maxBytes ?? MAX_SNAPSHOT_BYTES);
+  lines.push(`MCP: pass cwd="${cwdHint}"; start with arch_map({target,cwd}) before read_file.`);
+  const budget = opts?.maxBytes ?? (isLargeRepo ? LARGE_REPO_SNAPSHOT_BYTES : MAX_SNAPSHOT_BYTES);
+  return clampUtf8(lines.join('\n'), budget);
 }
 
 export function formatSessionStartEnvelope(snapshot: string, format: SessionStartFormat): string {

@@ -18,6 +18,9 @@ export interface BesraEditHunk {
   lastLine?: string;
   replaceAll?: boolean;
   wholeWord?: boolean;
+  includePattern?: string;
+  excludePattern?: string;
+  skipUnmatched?: boolean;
 }
 
 export interface BesraFileEdit {
@@ -82,6 +85,9 @@ function normalizeHunkObject(item: Record<string, unknown>, defaultReplaceAll = 
         ? { replaceAll: true }
         : {}),
     ...(typeof item.wholeWord === 'boolean' ? { wholeWord: item.wholeWord } : {}),
+    ...(typeof item.includePattern === 'string' && item.includePattern.length > 0 ? { includePattern: item.includePattern } : {}),
+    ...(typeof item.excludePattern === 'string' && item.excludePattern.length > 0 ? { excludePattern: item.excludePattern } : {}),
+    ...(typeof item.skipUnmatched === 'boolean' ? { skipUnmatched: item.skipUnmatched } : {}),
     replacement: typeof item.replacement === 'string' ? item.replacement : '',
   };
 }
@@ -299,13 +305,25 @@ function resolveAnchoredHunks(
 
     for (const h of entry.hunks) {
       if (typeof h.target === 'string' && h.target.length > 0) {
-        if (h.wholeWord && content !== undefined) {
+        if ((h.wholeWord || h.includePattern || h.excludePattern) && content !== undefined) {
+          let incRe: RegExp | null = null;
+          let excRe: RegExp | null = null;
+          try {
+            if (h.includePattern) incRe = new RegExp(h.includePattern);
+            if (h.excludePattern) excRe = new RegExp(h.excludePattern);
+          } catch (reErr) {
+            return { error: `Invalid includePattern/excludePattern regex in "${relPath}": ${reErr instanceof Error ? reErr.message : String(reErr)}` };
+          }
           const escaped = h.target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const wordRe = new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`, h.replaceAll ? 'g' : '');
+          const matchRe = h.wholeWord
+            ? new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`, h.replaceAll ? 'g' : '')
+            : new RegExp(escaped, h.replaceAll ? 'g' : '');
           let matchedAny = false;
           for (let li = 0; li < fileLines.length; li++) {
             const origLine = fileLines[li]!;
-            const nextLine = origLine.replace(wordRe, () => h.replacement);
+            if (incRe && !incRe.test(origLine)) continue;
+            if (excRe && excRe.test(origLine)) continue;
+            const nextLine = origLine.replace(matchRe, () => h.replacement);
             if (nextLine !== origLine) {
               matchedAny = true;
               outHunks.push({
@@ -317,8 +335,9 @@ function resolveAnchoredHunks(
               if (!h.replaceAll) break;
             }
           }
-          if (!matchedAny) {
-            return { error: `Whole-word target "${h.target}" not found in "${relPath}".` };
+          const allowSkip = h.skipUnmatched ?? Boolean(h.includePattern || h.excludePattern);
+          if (!matchedAny && !allowSkip) {
+            return { error: `Target "${h.target}" not found in "${relPath}" (wholeWord=${Boolean(h.wholeWord)}).` };
           }
           continue;
         }
@@ -375,6 +394,9 @@ function resolveAnchoredHunks(
       });
     }
 
+    if (outHunks.length === 0 && entry.create === undefined) {
+      continue;
+    }
     resolved.push({
       path: entry.path,
       hunks: outHunks,

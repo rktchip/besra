@@ -691,8 +691,9 @@ function applyPythonPostPass(
             line: lineNum,
           });
         }
+        const canHaveSubmodules = dots > 0 || target.endsWith('/__init__.py');
         for (const p of pairs) {
-          const subTarget = resolvePythonImport(repoRoot, absFile, modSpec, dots, [p.orig]);
+          const subTarget = canHaveSubmodules ? resolvePythonImport(repoRoot, absFile, modSpec, dots, [p.orig]) : null;
           if (subTarget && subTarget.endsWith(`/${p.orig}.py`)) importedMods.set(p.local, subTarget);
           else importedFns.set(p.local, { file: target, name: p.orig });
           if (isInitFile && !isTypeCheckLine) {
@@ -708,7 +709,6 @@ function applyPythonPostPass(
 
   // Extract Python ORM + dataclass DTO entities in pure JS.
   const ormResult = extractPythonOrmEntities(relPath, source);
-  const dtoEntities = extractBraceDtoEntities(source, /^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:/, /^$/);
   const entities: ExtractedEntity[] = [...ormResult.entities];
   const ormNames = new Set(entities.map((e) => e.name));
   for (const sym of symbols) {
@@ -724,23 +724,35 @@ function applyPythonPostPass(
       entities.push({ name: sym.name, normName: normalizeEntityName(sym.name), sourceKind: 'api_dto', startLine: sym.startLine, endLine: sym.endLine, fields });
     }
   }
-  void dtoEntities;
 
   // Bind callSites to resolved files (`importedFns` / `importedMods` / self-file).
   const localFnNames = new Set(symbols.filter((s) => s.kind === 'function' || s.kind === 'method').map((s) => s.name));
   const callSites: ExtractedCallSite[] = [];
   for (const cs of callSitesIn) {
     const lineText = lines[cs.line - 1] ?? '';
-    const dotM = new RegExp(`([A-Za-z_][A-Za-z0-9_]*)\\.${cs.calleeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`).exec(lineText);
+    const dotNeedle = `.${cs.calleeName}`;
+    const dotPos = lineText.indexOf(dotNeedle);
+    let dotMod: string | null = null;
+    if (dotPos > 0) {
+      const afterPos = dotPos + dotNeedle.length;
+      let p = afterPos;
+      while (p < lineText.length && (lineText[p] === ' ' || lineText[p] === '\t')) p++;
+      if (lineText[p] === '(') {
+        let s = dotPos - 1;
+        while (s >= 0 && /[A-Za-z0-9_]/.test(lineText[s]!)) s--;
+        const mod = lineText.slice(s + 1, dotPos);
+        if (mod && /^[A-Za-z_]/.test(mod)) dotMod = mod;
+      }
+    }
     let calleeFile = relPath;
     let calleeName = cs.calleeName;
-    if (dotM?.[1] && importedMods.has(dotM[1])) {
-      calleeFile = importedMods.get(dotM[1])!;
-    } else if (!dotM && importedFns.has(cs.calleeName)) {
+    if (dotMod && importedMods.has(dotMod)) {
+      calleeFile = importedMods.get(dotMod)!;
+    } else if (!dotMod && importedFns.has(cs.calleeName)) {
       const hit = importedFns.get(cs.calleeName)!;
       calleeFile = hit.file;
       calleeName = hit.name;
-    } else if (dotM || !localFnNames.has(cs.calleeName)) {
+    } else if (dotMod || !localFnNames.has(cs.calleeName)) {
       continue;
     }
     callSites.push({

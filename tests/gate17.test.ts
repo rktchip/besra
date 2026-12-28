@@ -759,4 +759,70 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.equal(linked.some((l) => l.includes('tests/storage/test_base.py')), false, linked.join('\n'));
     store.close();
   });
+
+  it('v0.5.0: refactor_plan separates code calls from field/local noise, apply_edits honors excludePattern, and subprojects surface in compact & SessionStart', async () => {
+    const repo = mkTmp('besra-g17-v050-');
+    const dataDir = mkTmp('besra-g17-v050-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'crates/core/src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'frontend/src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'Cargo.toml'), '[workspace]\nmembers = ["crates/core"]\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'crates/core/Cargo.toml'), '[package]\nname = "core"\nversion = "0.1.0"\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'frontend/package.json'), '{"name":"fe","devDependencies":{"vitest":"^3.0.0"}}\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'frontend/tsconfig.json'), '{}\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'crates/core/src/timer.rs'),
+      'pub fn elapsed_ms(t: u64) -> u64 { t }\npub fn caller() -> u64 { elapsed_ms(5) }\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'crates/core/src/metrics.rs'),
+      'pub struct Stat { pub elapsed_ms: u64 }\npub fn show(s: &Stat) -> u64 { let elapsed_ms = s.elapsed_ms; elapsed_ms }\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(repo, 'frontend/src/app.ts'), 'export const app = 1;\n', 'utf8');
+
+    await ensureRepoSynced(repo, { fastKernel: false, env });
+
+    // 1. refactor_plan separates timer.rs (edit target) from metrics.rs (field/local-only noise)
+    const { runBatchSearchTool } = await import('../src/tools/batch-search.js');
+    const plan = await runBatchSearchTool(
+      { cwd: repo, queries: [{ type: 'refactor_plan', pattern: 'elapsed_ms' }] },
+      { env },
+    );
+    assert.equal(plan.isError, false, plan.text);
+    assert.ok(plan.text.includes('crates/core/src/timer.rs'), plan.text);
+    assert.ok(plan.text.includes('Field / Local-Only Noise') && plan.text.includes('crates/core/src/metrics.rs'), plan.text);
+
+    // 2. apply_edits excludePattern skips struct fields/locals while renaming fn def & calls cleanly
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+    const ed = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: [
+          {
+            paths: ['crates/core/src/timer.rs', 'crates/core/src/metrics.rs'],
+            target: 'elapsed_ms',
+            replacement: 'duration_since_ms',
+            replaceAll: true,
+            wholeWord: true,
+            excludePattern: '(?:let|pub)\\s+elapsed_ms\\b|\\.elapsed_ms\\b',
+          } as unknown as never,
+        ],
+      },
+      { env },
+    );
+    assert.equal(ed.isError, false, ed.text);
+    const timerAfter = fs.readFileSync(path.join(repo, 'crates/core/src/timer.rs'), 'utf8');
+    const metricsAfter = fs.readFileSync(path.join(repo, 'crates/core/src/metrics.rs'), 'utf8');
+    assert.ok(timerAfter.includes('pub fn duration_since_ms') && timerAfter.includes('duration_since_ms(5)'), timerAfter);
+    assert.ok(metricsAfter.includes('pub elapsed_ms: u64') && metricsAfter.includes('s.elapsed_ms'), metricsAfter);
+
+    // 3. Subprojects detected in compact map & SessionStart snapshot
+    const compact = await runArchMapTool({ mode: 'compact', cwd: repo }, { env });
+    assert.ok(compact.text.includes('frontend(ts/vitest)'), compact.text);
+    const { buildTurnZeroSnapshot } = await import('../src/cli/session-start.js');
+    const snap = await buildTurnZeroSnapshot(repo, { env, disableShadowSync: true });
+    assert.ok(snap.includes('subprojects:') && snap.includes('frontend(ts)'), snap);
+  });
 });

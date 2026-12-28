@@ -8,7 +8,7 @@ import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
 import { resolveAllowNativeBinary, type BesraProfile } from '../core/config.js';
 import { normalizeRepoRoot } from '../core/paths.js';
 import { ensureRepoSynced } from '../core/sync.js';
-import { extractRuntimeManifest } from '../extractors/manifest-extractor.js';
+import { detectSubprojects, extractRuntimeManifest } from '../extractors/manifest-extractor.js';
 import { queryLinkedTests } from '../store/queries.js';
 import { condenseCheckOutput } from './check-condenser.js';
 
@@ -214,9 +214,34 @@ function buildAffectedTestCommands(
   const cmds: CheckCommandSpec[] = [];
 
   if (includeCompile) {
+    const subprojects = detectSubprojects(repoRoot);
+    const touchedSubRoots = new Set<string>();
+    for (const d of dirty) {
+      const clean = d.replaceAll('\\', '/');
+      let best: string | null = null;
+      for (const sp of subprojects) {
+        if (sp.rootRel === '.') continue;
+        if (clean.startsWith(`${sp.rootRel}/`) && (!best || sp.rootRel.length > best.length)) {
+          best = sp.rootRel;
+        }
+      }
+      if (best) touchedSubRoots.add(best);
+    }
+    const addedCmds = new Set<string>();
+    // Prefer compile commands of touched sub-projects in monorepos (e.g., frontend/, src-tauri/).
+    for (const sp of subprojects) {
+      if (sp.rootRel !== '.' && touchedSubRoots.has(sp.rootRel) && sp.compileCmd && !addedCmds.has(sp.compileCmd)) {
+        addedCmds.add(sp.compileCmd);
+        cmds.push({ name: `compile-${sp.rootRel.replaceAll('/', '-')}-${sp.kind}`, command: sp.compileCmd });
+        providerIds.push(`${sp.rootRel}:${sp.kind}`);
+      }
+    }
     for (const p of projectProviders.filter((x) => x.kind === 'compile').slice(0, 2)) {
-      cmds.push({ name: `compile-${p.id}`, command: p.command });
-      providerIds.push(p.id);
+      if (!addedCmds.has(p.command)) {
+        addedCmds.add(p.command);
+        cmds.push({ name: `compile-${p.id}`, command: p.command });
+        providerIds.push(p.id);
+      }
     }
   }
 

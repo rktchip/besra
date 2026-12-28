@@ -14,7 +14,7 @@ import { runBatchSearchTool } from '../tools/batch-search.js';
 import { runReadSlicesTool } from '../tools/read-slices.js';
 import { runChecksTool, type BesraRunChecksInput } from '../tools/run-checks.js';
 
-export const BESRA_VERSION = '0.4.3';
+export const BESRA_VERSION = '0.5.0';
 
 export interface BesraServerOptions {
   readOnly?: boolean;
@@ -97,7 +97,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   const defs: McpToolDefinition[] = [
     {
       name: 'arch_map',
-      description: '() compact / (target) auto / file+paths[] / impact / docs (file|topic). Ex: {"queries":[{"mode":"file","target":"a.ts"}]}. <=12KB',
+      description: '() compact | (target) auto | file+paths[] | impact | docs. Batch queries[]<=4. <=12KB.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -111,7 +111,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'batch_search',
-      description: '1-20 {type,pattern}: text|regex|glob|git|packet|intent|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of (<=20KB). kind,contextLines,maxMatches,maxBytes.',
+      description: '1-20 {type,pattern}: text|regex|glob|git|packet|intent|refactor_plan|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of. kind,contextLines,maxMatches,maxBytes.',
       inputSchema: {
         type: 'object',
         required: ['queries'],
@@ -124,7 +124,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'read_slices',
-      description: 'Read lineRanges ("a.ts:1-40"), symbols (["Cls::fn"]), outlines, slices ([{path,ranges}]). <=20KB.',
+      description: 'lineRanges ("a.ts:1-40"), symbols (["Cls::fn"]), outlines, slices ([{path,ranges}]). <=20KB.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -142,7 +142,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   if (!opts?.readOnly) {
     defs.push({
       name: 'apply_edits',
-      description: 'Atomic edit+undo: {paths[],target,replacement,replaceAll,wholeWord} | {path,hunks|create}. dryRun, verify.',
+      description: 'Atomic edit+undo: {paths[],target,replacement,replaceAll,wholeWord,excludePattern?} | {path,hunks|create}. dryRun,verify.',
       inputSchema: {
         type: 'object',
         required: ['edits'],
@@ -158,7 +158,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
 
   defs.push({
     name: 'run_checks',
-    description: '1-12 cmds + compile + affectedTests + archCheck:{scope,basis,baseRef} (working-tree|staged|vs-ref|vs-merge-base; 45-90s, raw).',
+    description: '1-12 cmds + compile + affectedTests + archCheck:{scope,basis,baseRef} (working-tree|staged|vs-ref|vs-merge-base). raw.',
     inputSchema: {
       type: 'object',
       properties: {

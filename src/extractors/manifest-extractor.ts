@@ -12,6 +12,131 @@ import {
   type ExtractedSymbol,
 } from './protocol.js';
 
+export interface SubprojectInfo {
+  rootRel: string; // '.' for repo root, or posix rel dir e.g. 'frontend', 'crates/weaver-core', 'src-tauri'
+  kind: 'ts' | 'node' | 'python' | 'rust' | 'go';
+  compileCmd?: string;
+  testRunner?: 'vitest' | 'jest' | 'node' | 'pytest' | 'cargo' | 'go';
+  testCmd?: string;
+  hasNodeModules?: boolean;
+}
+
+const SUBPROJECT_SKIP_DIRS = new Set([
+  '.git', '.besra', '.tectum', '.next', '.nuxt', '.venv', 'venv', 'node_modules',
+  'target', 'dist', 'build', 'out', 'vendor', '_vendor', 'third_party',
+  'tests', 'test', '__pycache__', 'fixtures', 'examples', 'docs', 'backups',
+  'evaluation', 'benchmarks', 'test-results', 'playwright-report', 'screenshots',
+]);
+
+export function detectSubprojects(repoRoot: string): SubprojectInfo[] {
+  const out: SubprojectInfo[] = [];
+  const seen = new Set<string>();
+
+  const inspectDir = (absDir: string, rootRel: string): void => {
+    const key = rootRel.toLowerCase();
+    if (seen.has(key)) return;
+    const has = (f: string): boolean => fs.existsSync(path.join(absDir, f));
+    const prefixPrefix = rootRel === '.' ? '' : `--prefix "${rootRel}" `;
+
+    if (has('package.json') || has('tsconfig.json')) {
+      const hasTs = has('tsconfig.json');
+      const hasNm = has('node_modules') || (rootRel !== '.' && fs.existsSync(path.join(repoRoot, 'node_modules')));
+      let testRunner: SubprojectInfo['testRunner'];
+      let testCmd: string | undefined;
+      if (has('package.json')) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(path.join(absDir, 'package.json'), 'utf8')) as {
+            dependencies?: Record<string, string>;
+            devDependencies?: Record<string, string>;
+            scripts?: Record<string, string>;
+          };
+          const all = { ...pkg.dependencies, ...pkg.devDependencies };
+          const ts = (pkg.scripts?.test ?? '').toLowerCase();
+          if (all.vitest || ts.includes('vitest')) {
+            testRunner = 'vitest';
+            testCmd = rootRel === '.' ? 'npx vitest run' : `npx ${prefixPrefix}vitest run`;
+          } else if (all.jest || ts.includes('jest')) {
+            testRunner = 'jest';
+            testCmd = rootRel === '.' ? 'npx jest' : `npx ${prefixPrefix}jest`;
+          } else if (pkg.scripts?.test) {
+            testRunner = 'node';
+            testCmd = rootRel === '.' ? pkg.scripts.test : `npm --prefix "${rootRel}" test`;
+          }
+        } catch {
+          // ignore malformed package.json
+        }
+      }
+      seen.add(key);
+      out.push({
+        rootRel,
+        kind: hasTs ? 'ts' : 'node',
+        compileCmd: hasTs && hasNm ? (rootRel === '.' ? 'npx --no-install tsc --noEmit' : `npx ${prefixPrefix}tsc --noEmit`) : undefined,
+        testRunner,
+        testCmd,
+        hasNodeModules: hasNm,
+      });
+      return;
+    }
+
+    if (has('Cargo.toml')) {
+      seen.add(key);
+      const manifestFlag = rootRel === '.' ? '' : ` --manifest-path "${rootRel}/Cargo.toml"`;
+      out.push({
+        rootRel,
+        kind: 'rust',
+        compileCmd: `cargo check${manifestFlag}`,
+        testRunner: 'cargo',
+        testCmd: `cargo test${manifestFlag}`,
+      });
+      return;
+    }
+
+    if (has('pyproject.toml') || has('pytest.ini')) {
+      seen.add(key);
+      out.push({
+        rootRel,
+        kind: 'python',
+        testRunner: 'pytest',
+      });
+      return;
+    }
+
+    if (has('go.mod')) {
+      seen.add(key);
+      out.push({
+        rootRel,
+        kind: 'go',
+        compileCmd: rootRel === '.' ? 'go build ./...' : `go -C "${rootRel}" build ./...`,
+        testRunner: 'go',
+        testCmd: rootRel === '.' ? 'go test ./...' : `go -C "${rootRel}" test ./...`,
+      });
+    }
+  };
+
+  inspectDir(repoRoot, '.');
+  const walk = (dir: string, relPrefix: string, depth: number): void => {
+    if (depth > 2 || out.length >= 16) return;
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of ents) {
+      if (!ent.isDirectory() || ent.name.startsWith('.') || SUBPROJECT_SKIP_DIRS.has(ent.name)) continue;
+      const subAbs = path.join(dir, ent.name);
+      const subRel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      const before = out.length;
+      inspectDir(subAbs, subRel);
+      if (out.length === before && depth < 2) {
+        walk(subAbs, subRel, depth + 1);
+      }
+    }
+  };
+  walk(repoRoot, '', 1);
+  return out;
+}
+
 export interface RuntimeManifest {
   frameworks: string[];
   scripts: Record<string, string>;

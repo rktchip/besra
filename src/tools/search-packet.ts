@@ -17,7 +17,9 @@ export type PacketQueryType =
   | 'writers_of'
   | 'readers_of'
   | 'fills_of'
-  | 'intent';
+  | 'intent'
+  | 'refactor_plan'
+  | 'refs';
 
 export const PACKET_QUERY_TYPES = new Set<string>([
   'packet',
@@ -28,6 +30,8 @@ export const PACKET_QUERY_TYPES = new Set<string>([
   'readers_of',
   'fills_of',
   'intent',
+  'refactor_plan',
+  'refs',
 ]);
 
 export interface PacketHelperDeps {
@@ -613,6 +617,178 @@ export async function runPacketStyleQuery(opts: {
 
   const scopeSuffix = queryPath ? ` (in ${queryPath})` : '';
   const baseGlob = glob ?? (includeGenerated ? '!{.env,.env.local}' : deps.DEFAULT_RG_EXCLUDE_GLOB);
+
+  if (type === 'refactor_plan' || type === 'refs') {
+    const sym = pattern.trim();
+    if (!sym) {
+      return `## Query ${queryIndex} [refactor_plan] (empty pattern)`;
+    }
+    const bareSym = sym.includes('::') ? sym.split('::').pop()! : sym.includes('.') ? sym.split('.').pop()! : sym;
+    const escaped = bareSym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+    // 1. AST definitions from SQLite
+    const defRows = store.db
+      .prepare(
+        `SELECT s.name, s.fqn, s.kind, s.start_line, s.end_line, f.rel_path, f.layer
+         FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE s.name = ? OR s.fqn = ? OR s.fqn LIKE ?
+         ORDER BY (f.layer != 'test') DESC, f.rel_path ASC, s.start_line ASC
+         LIMIT 12`,
+      )
+      .all(bareSym, sym, `%::${bareSym}`) as Array<{
+      name: string;
+      fqn: string;
+      kind: string;
+      start_line: number;
+      end_line: number;
+      rel_path: string;
+      layer: string;
+    }>;
+    const defLineSet = new Set<string>(defRows.map((d) => `${d.rel_path}:${d.start_line}`));
+
+    // 2. Exhaustive whole-word ripgrep sweep across code, tests, and docs
+    const rgRes = await runBatchSearch(
+      {
+        cwd,
+        queries: [
+          {
+            type: 'regex',
+            pattern: `\\b${escaped}\\b`,
+            path: queryPath,
+            glob: baseGlob,
+            caseSensitive: true,
+            maxResults: Math.max(120, Math.min(400, maxMatches * 25)),
+          } as SearchQuery,
+        ],
+        maxChars: 24_000,
+      },
+      allowNativeBinary ? undefined : { forceNodeFallback: true },
+    );
+
+    const defDeclRe = new RegExp(
+      `^\\s*(?:export\\s+)?(?:default\\s+)?(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?(?:def|function|fn|class|interface|type|enum|struct|trait|const|let|var)\\s+${escaped}\\b`,
+    );
+    const importRe = /^\s*(?:from\s+\S+\s+import\b|import\b|use\b|export\s+(?:type\s+)?\{|.*require\s*\()/;
+    const callRe = new RegExp(`(?:::|\\b)${escaped}\\s*\\(|::${escaped}\\b`);
+    const dotPropRe = new RegExp(`\\.${escaped}\\b(?!\\s*\\()`);
+    const localBindRe = new RegExp(`\\b(?:let\\s+(?:mut\\s+)?|var\\s+)${escaped}\\b\\s*(?::|=)`);
+    const fieldOrKeyRe = new RegExp(`(?:^\\s*pub\\s+${escaped}\\s*:|["']${escaped}["']\\s*:|\\b${escaped}\\s*:\\s*(?:u8|u16|u32|u64|usize|i32|i64|f32|f64|bool|str|String|number|string|boolean|int|float)\\b)`);
+
+    type RefKind = 'def' | 'import' | 'call' | 'type' | 'doc' | 'field_or_local';
+    const byFile = new Map<string, { kinds: Map<RefKind, number[]>; total: number }>();
+    let curFile: string | null = null;
+    for (const rawLine of rgRes.text.split('\n')) {
+      if (!rawLine || rawLine.startsWith('## Query ') || rawLine.startsWith('... [')) continue;
+      if (!rawLine.startsWith(' ') && !rawLine.startsWith('\t')) {
+        const candidate = rawLine.trim().replaceAll('\\', '/');
+        if (candidate && !candidate.includes(' ') && !isSecretEnvFile(candidate)) {
+          if (!includeGenerated && (deps.BINARY_MEDIA_RE.test(candidate) || isGeneratedOrMinifiedFile(path.join(cwd, candidate), candidate).skip)) {
+            curFile = null;
+          } else {
+            curFile = candidate;
+          }
+        }
+        continue;
+      }
+      if (!curFile) continue;
+      const lm = /^\s+(\d+):\s*(.*)$/.exec(rawLine);
+      if (!lm?.[1]) continue;
+      const lineNum = Number.parseInt(lm[1], 10);
+      const code = lm[2] ?? '';
+
+      let rk: RefKind;
+      if (isDocPath(curFile)) {
+        rk = 'doc';
+      } else if (defLineSet.has(`${curFile}:${lineNum}`) || (defDeclRe.test(code) && !localBindRe.test(code))) {
+        rk = 'def';
+      } else if (importRe.test(code)) {
+        rk = 'import';
+      } else if (!callRe.test(code) && (dotPropRe.test(code) || localBindRe.test(code) || fieldOrKeyRe.test(code))) {
+        rk = 'field_or_local';
+      } else if (callRe.test(code)) {
+        rk = 'call';
+      } else {
+        rk = 'type';
+      }
+
+      let entry = byFile.get(curFile);
+      if (!entry) {
+        entry = { kinds: new Map(), total: 0 };
+        byFile.set(curFile, entry);
+      }
+      entry.total++;
+      const arr = entry.kinds.get(rk) ?? [];
+      arr.push(lineNum);
+      entry.kinds.set(rk, arr);
+    }
+
+    const editTargets: Array<{ rel: string; summary: string; hasMixedNoise: boolean; isDoc: boolean }> = [];
+    const noiseOnly: Array<{ rel: string; summary: string }> = [];
+    const fmtKinds = (m: Map<RefKind, number[]>): string => {
+      const order: RefKind[] = ['def', 'import', 'call', 'type', 'doc', 'field_or_local'];
+      return order
+        .filter((k) => m.has(k))
+        .map((k) => {
+          const ls = m.get(k)!;
+          const shown = ls.slice(0, 6).map((n) => `L${n}`).join(',');
+          return `${k}:${shown}${ls.length > 6 ? `(+${ls.length - 6})` : ''}`;
+        })
+        .join(' ');
+    };
+
+    const sortedFiles = [...byFile.entries()].sort(
+      ([a], [b]) => deps.classifyPathRank(a) - deps.classifyPathRank(b) || a.localeCompare(b),
+    );
+    for (const [rel, info] of sortedFiles) {
+      const hasPrimary =
+        info.kinds.has('def') ||
+        info.kinds.has('import') ||
+        info.kinds.has('call') ||
+        info.kinds.has('type') ||
+        info.kinds.has('doc');
+      const summary = fmtKinds(info.kinds);
+      if (hasPrimary) {
+        editTargets.push({ rel, summary, hasMixedNoise: info.kinds.has('field_or_local'), isDoc: isDocPath(rel) });
+      } else {
+        noiseOnly.push({ rel, summary });
+      }
+    }
+
+    const lines: string[] = [`## Query ${queryIndex} [refactor_plan] ${sym}${scopeSuffix}`];
+    if (defRows.length > 0) {
+      lines.push(
+        `### Definitions (${defRows.length})`,
+        ...defRows.slice(0, 6).map((d) => `- ${d.rel_path}:${d.start_line}-${d.end_line} [${d.kind}] ${d.fqn}`),
+      );
+    }
+    const codeCnt = editTargets.filter((t) => !t.isDoc).length;
+    const docCnt = editTargets.filter((t) => t.isDoc).length;
+    lines.push(`### Edit Targets (${codeCnt} code, ${docCnt} doc)`);
+    for (const t of editTargets.slice(0, 60)) {
+      lines.push(`- ${t.rel} [${t.summary}]${t.hasMixedNoise ? ' *mixed*' : ''}`);
+    }
+    if (editTargets.length > 60) {
+      lines.push(`- ... +${editTargets.length - 60} more edit target files`);
+    }
+    if (noiseOnly.length > 0) {
+      lines.push(`### Field / Local-Only Noise (${noiseOnly.length} files — skip unless renaming fields)`);
+      for (const n of noiseOnly.slice(0, 16)) {
+        lines.push(`- ${n.rel} [${n.summary}]`);
+      }
+      if (noiseOnly.length > 16) lines.push(`- ... +${noiseOnly.length - 16} more`);
+    }
+    if (editTargets.length > 0) {
+      const pathsJson = JSON.stringify(editTargets.map((t) => t.rel));
+      lines.push(`### apply_edits Ready`);
+      lines.push(`paths: ${pathsJson}`);
+      if (editTargets.some((t) => t.hasMixedNoise)) {
+        lines.push(`tip: some target files contain *mixed* field_or_local lines; pass excludePattern to skip field/local lines.`);
+      }
+    } else if (defRows.length === 0) {
+      lines.push('(no matches)');
+    }
+    return enforceByteBudget(lines.join('\n'), Math.min(budgetBytes, 8800));
+  }
 
   if (type === 'intent') {
     const groups = buildIntentGroups(pattern);

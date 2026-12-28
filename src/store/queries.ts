@@ -8,7 +8,7 @@ import { queryCoChangedFiles } from '../core/cochange.js';
 import { detectRepoStacks } from '../core/config.js';
 import { isSecretEnvFile, resolveSafeRepoPath } from '../core/paths.js';
 import { getCachedActiveProviders } from '../extractors/entities/registry.js';
-import { extractRuntimeManifest, formatRuntimeManifestLines } from '../extractors/manifest-extractor.js';
+import { detectSubprojects, extractRuntimeManifest, formatRuntimeManifestLines, type SubprojectInfo } from '../extractors/manifest-extractor.js';
 import { normalizeEntityName, type ExtractedEntityField } from '../extractors/protocol.js';
 import { queryCommunitiesAndGodNodes } from './communities.js';
 
@@ -149,6 +149,19 @@ export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: numb
     .filter((g) => g.bridgeScore > 0 || g.degree >= 3)
     .map((g) => `- ${g.relPath} [deg=${g.degree}, bridge=${g.bridgeScore}] (${g.clusterLabel})`);
 
+  let subprojects: SubprojectInfo[] = [];
+  try {
+    const rawSub = store.getMeta('subprojects_json');
+    subprojects = rawSub ? (JSON.parse(rawSub) as SubprojectInfo[]) : detectSubprojects(repoRoot);
+  } catch {
+    subprojects = detectSubprojects(repoRoot);
+  }
+  const nonRootSubs = subprojects.filter((s) => s.rootRel !== '.');
+  const subprojectLine =
+    nonRootSubs.length > 0
+      ? `- Subprojects: ${nonRootSubs.slice(0, 6).map((s) => `${s.rootRel}(${s.kind}${s.testRunner ? `/${s.testRunner}` : ''})`).join(', ')}`
+      : null;
+
   const sections: CardSection[] = [
     {
       heading: 'Stacks & Signals',
@@ -157,6 +170,7 @@ export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: numb
       lines: [
         `- Stacks: ${stacks.join(', ') || 'none'}`,
         `- Langs: ${[...langMap.entries()].map(([k, v]) => `${k}=${v}`).join(', ') || 'none'}`,
+        ...(subprojectLine ? [subprojectLine] : []),
         `- ${signalParts.join(' | ')}`,
       ],
     },

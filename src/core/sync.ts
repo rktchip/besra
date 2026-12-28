@@ -33,6 +33,7 @@ import { getCachedActiveProviders } from '../extractors/entities/registry.js';
 import { extractSqlFile } from '../extractors/entities/sql-ddl.js';
 import { extractGoFile } from '../extractors/go-extractor.js';
 import { extractDockerComposeFile, extractTerraformFile } from '../extractors/infra-seams.js';
+import { detectSubprojects } from '../extractors/manifest-extractor.js';
 import { extractGraphQlFile, extractOpenApiFile } from '../extractors/manifest-extractor.js';
 import { extractMarkdownFile } from '../extractors/markdown-extractor.js';
 import { extractPhpFile } from '../extractors/php-extractor.js';
@@ -939,6 +940,13 @@ async function ensureRepoSyncedImpl(
   }
   store.setMeta('index_schema_version', INDEX_SCHEMA_VERSION);
   store.setMeta('kernel_signature', curKernelSig);
+  if (strategy === 'cold' || !store.getMeta('subprojects_json')) {
+    try {
+      store.setMeta('subprojects_json', JSON.stringify(detectSubprojects(repoRoot)));
+    } catch {
+      // ignore subproject scan errors
+    }
+  }
   if (forceFullRebuild) {
     // Flush + truncate the WAL after the big rebuild write so a completed rebuild
     // never strands a large WAL for the next run to choke on.
