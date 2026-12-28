@@ -657,11 +657,105 @@ function formatCalleeLine(c: SymbolCalleeRow, includeSrcFile: boolean): string {
   return `- ${c.kind} -> ${c.to_fqn} (${srcLoc})`;
 }
 
-function formatSymbolCallerLine(c: SymbolCallerRow, symName: string): string {
+const TARGET_IO_RE =
+  /(?:\b(?:cursor|conn|connection|session|db|engine|tx|pool|store|prisma|knex|sequelize|supabase)\.(?:execute|executemany|query|raw|scalar|scalars|fetch|fetchone|fetchall|prepare|select|insert|update|delete|findMany|findUnique|findFirst|create|upsert|all|get|run)\s*\(|\b\.objects\.(?:get|filter|create|all|first|update|delete|exists|count)\s*\(|\b(?:fetch|axios|requests|httpx|aiohttp|urllib\.request|reqwest|got)\s*(?:\.\s*(?:get|post|put|delete|patch|request|urlopen|send)\s*)?\(|\b(?:openai|anthropic|client\.chat|client\.messages|generateContent)\b|\b(?:readFileSync|writeFileSync|execSync|spawnSync|execFileSync|subprocess\.(?:run|Popen|check_output)|os\.system)\s*\()/;
+
+function symbolSpanContainsIo(
+  repoRoot: string,
+  sym: { rel_path: string; start_line: number; end_line: number },
+  hasDirectLoopIo: boolean,
+  hasEntityOps: boolean,
+): boolean {
+  if (hasDirectLoopIo || hasEntityOps) return true;
+  if (isSecretEnvFile(sym.rel_path)) return false;
+  try {
+    const abs = resolveSafeRepoPath(repoRoot, sym.rel_path);
+    if (!fs.existsSync(abs)) return false;
+    const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+    const startIdx = Math.max(0, Number(sym.start_line) - 1);
+    const endIdx = Math.min(lines.length, startIdx + 180, Math.max(startIdx + 1, Number(sym.end_line)));
+    for (let i = startIdx; i < endIdx; i++) {
+      if (TARGET_IO_RE.test(lines[i] ?? '')) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function isCallLineInsideLoop(
+  repoRoot: string,
+  relPath: string,
+  callLine: number,
+  fileCache: Map<string, string[]>,
+): boolean {
+  if (isSecretEnvFile(relPath)) return false;
+  let lines = fileCache.get(relPath);
+  if (!lines) {
+    try {
+      const abs = resolveSafeRepoPath(repoRoot, relPath);
+      if (!fs.existsSync(abs)) return false;
+      lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+      fileCache.set(relPath, lines);
+    } catch {
+      return false;
+    }
+  }
+  const idx = Math.max(0, Math.min(lines.length - 1, Number(callLine) - 1));
+  const callText = lines[idx] ?? '';
+  // Inline comprehensions / iterator lambdas on the call line itself
+  if (/\bfor\s+\w+\s+in\b|\.(?:forEach|map|flatMap)\s*\(/.test(callText)) return true;
+
+  const isPython = relPath.endsWith('.py') || relPath.endsWith('.pyi');
+  const minScan = Math.max(0, idx - 45);
+  if (isPython) {
+    const callIndent = (callText.match(/^(\s*)/)?.[1] ?? '').length;
+    let curIndent = callIndent;
+    for (let i = idx - 1; i >= minScan; i--) {
+      const ln = lines[i] ?? '';
+      const trimmed = ln.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const indent = (ln.match(/^(\s*)/)?.[1] ?? '').length;
+      if (indent < curIndent) {
+        if (/^(?:async\s+)?(?:for|while)\b.*:\s*(?:#.*)?$/.test(trimmed)) return true;
+        if (/^(?:async\s+)?def\b|^class\b/.test(trimmed)) return false;
+        curIndent = indent;
+      }
+    }
+    return false;
+  }
+
+  // Brace-delimited languages (TS/JS/Rust/Go/PHP/Java/Kotlin/C#/C/C++)
+  let braceDepth = 0;
+  for (let i = idx - 1; i >= minScan; i--) {
+    const ln = lines[i] ?? '';
+    const trimmed = ln.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+    for (let k = ln.length - 1; k >= 0; k--) {
+      const ch = ln[k];
+      if (ch === '}') braceDepth++;
+      else if (ch === '{') braceDepth--;
+    }
+    if (braceDepth < 0) {
+      const header = `${lines[i - 1] ?? ''} ${trimmed}`;
+      if (/\b(?:for|while|loop)\b(?:\s*\(|\s+[A-Za-z_0-9(])|\.(?:forEach|map|flatMap|filter|reduce)\s*\(/.test(header)) {
+        return true;
+      }
+      if (/^(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:function|fn|func|class|impl)\b/.test(trimmed)) {
+        return false;
+      }
+      braceDepth = 0;
+    }
+  }
+  return false;
+}
+
+function formatSymbolCallerLine(c: SymbolCallerRow, symName: string, isLoopIo = false): string {
   const caller = c.caller_name ? ` ${c.caller_name}` : '';
   const target = c.target_sym && c.target_sym !== symName ? `${symName}.${c.target_sym}` : (c.target_sym ?? c.to_fqn);
   const tag = c.layer === 'test' ? ' [test]' : '';
-  return `- ${c.rel_path}:${c.line}${caller} -> ${target} [${c.kind}/${c.confidence}]${tag}`;
+  const loopTag = isLoopIo && c.layer !== 'test' ? ' [LOOP->IO]' : '';
+  return `- ${c.rel_path}:${c.line}${caller} -> ${target} [${c.kind}/${c.confidence}]${tag}${loopTag}`;
 }
 
 function readSymbolCallerSnippets(
@@ -793,7 +887,17 @@ export function queryFlow(store: BesraStore, target: string, maxBytes: number, r
 
   const entityOps = calleeAll.filter((c) => c.kind === 'queries_entity' || c.kind === 'mutates_entity');
   const callOps = calleeAll.filter((c) => c.kind !== 'queries_entity' && c.kind !== 'mutates_entity');
-  const callerLines = callerRowsAll.slice(0, 14).map((c) => formatSymbolCallerLine(c, primaryDefs[0]!.name));
+  const targetHasIo = primaryDefs.some((d) =>
+    symbolSpanContainsIo(root, d, loopIos.length > 0, entityOps.length > 0),
+  );
+  const loopScanCache = new Map<string, string[]>();
+  const callerLines = callerRowsAll.slice(0, 14).map((c) =>
+    formatSymbolCallerLine(
+      c,
+      primaryDefs[0]!.name,
+      targetHasIo && isCallLineInsideLoop(root, c.rel_path, c.line, loopScanCache),
+    ),
+  );
   if (totalCallers > callerLines.length) {
     callerLines.push(`... +${totalCallers - callerLines.length} more incoming callers`);
   }
@@ -2921,16 +3025,6 @@ export function queryAuto(
       symImporters.length > 0
         ? [`- ${symHit.rel_path}::${symHit.name} <- ${symImporters.map((i) => `${i.rel_path}:${i.line}`).join(', ')}`]
         : [];
-    const directCallerLines =
-      symCallers.length > 0
-        ? [
-            ...symCallers.slice(0, 12).map((c) => formatSymbolCallerLine(c, symHit.name)),
-            ...(totalSymCallers > 12 ? [`... +${totalSymCallers - 12} more callers`] : []),
-          ]
-        : symImporters.length > 0
-          ? symImporters.map((i) => `- ${i.rel_path}:${i.line} [imports ${symHit.name}]`)
-          : queryDirectCallers(store, fileId).map((c) => `- ${c.rel_path} [${c.kind}]`);
-
     const flowOps = querySymbolCallees(store, symHit, expandedSymIds, 12);
     const entityOps = flowOps.filter((o) => o.kind === 'queries_entity' || o.kind === 'mutates_entity');
     const callOps = flowOps.filter((o) => o.kind !== 'queries_entity' && o.kind !== 'mutates_entity');
@@ -2946,6 +3040,25 @@ export function queryAuto(
       io_kind: string;
       snippet: string;
     }>;
+    const targetHasIo = symbolSpanContainsIo(repoRoot, symHit, loopIos.length > 0, entityOps.length > 0);
+    const autoLoopCache = new Map<string, string[]>();
+    const directCallerLines =
+      symCallers.length > 0
+        ? [
+            ...symCallers
+              .slice(0, 12)
+              .map((c) =>
+                formatSymbolCallerLine(
+                  c,
+                  symHit.name,
+                  targetHasIo && isCallLineInsideLoop(repoRoot, c.rel_path, c.line, autoLoopCache),
+                ),
+              ),
+            ...(totalSymCallers > 12 ? [`... +${totalSymCallers - 12} more callers`] : []),
+          ]
+        : symImporters.length > 0
+          ? symImporters.map((i) => `- ${i.rel_path}:${i.line} [imports ${symHit.name}]`)
+          : queryDirectCallers(store, fileId).map((c) => `- ${c.rel_path} [${c.kind}]`);
     const whyDocs = queryWhyDocs(store, [fileId], [symHit.name], [], 5, 110);
     const linkedTests = queryLinkedTests(store, [fileId], [symHit.rel_path], [symHit.name], [], 3);
     const isFrontier = maxBytes >= 6000;

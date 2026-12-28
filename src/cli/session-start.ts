@@ -347,18 +347,41 @@ export async function buildTurnZeroSnapshot(
   const effectiveSubs = subprojects.length > 0 ? subprojects : detectSubprojects(root);
   const nonRootSubs = effectiveSubs.filter((s) => s.rootRel !== '.');
   const cwdHint = root.replaceAll('\\', '/');
-  const lines = [`[besra] ${cwdHint} | ${indexSummary}`];
-  if (treeLine) lines.push(treeLine);
+  const headerLine = `[besra] ${cwdHint} | ${indexSummary}`;
+  const mcpLine = `MCP: pass cwd="${cwdHint}"; start with arch_map({target,cwd}) before read_file.`;
+  const pinnedTail = [handoffLine, mcpLine].filter((x): x is string => Boolean(x));
+  const middleLines: string[] = [];
+  if (treeLine) middleLines.push(treeLine);
   if (nonRootSubs.length > 0) {
-    lines.push(`subprojects: ${nonRootSubs.slice(0, 5).map((s) => `${s.rootRel}(${s.kind})`).join(', ')}`);
+    middleLines.push(`subprojects: ${nonRootSubs.slice(0, 5).map((s) => `${s.rootRel}(${s.kind})`).join(', ')}`);
   }
-  if (hubs.length > 0) lines.push(`hubs: ${hubs.slice(0, isLargeRepo ? 3 : 4).join(', ')}`);
-  if (docFiles.length > 0) lines.push(`docs: ${docFiles.slice(0, isLargeRepo ? 4 : 6).join(', ')}`);
-  if (manifestLine) lines.push(manifestLine);
-  if (handoffLine) lines.push(handoffLine);
-  lines.push(`MCP: pass cwd="${cwdHint}"; start with arch_map({target,cwd}) before read_file.`);
+  if (hubs.length > 0) middleLines.push(`hubs: ${hubs.slice(0, isLargeRepo ? 3 : 4).join(', ')}`);
+  if (docFiles.length > 0) middleLines.push(`docs: ${docFiles.slice(0, isLargeRepo ? 4 : 6).join(', ')}`);
+  if (manifestLine) middleLines.push(manifestLine);
+
+  // Pin header + handoff + MCP footer so adaptive clamping NEVER truncates critical instructions.
   const budget = opts?.maxBytes ?? (isLargeRepo ? LARGE_REPO_SNAPSHOT_BYTES : MAX_SNAPSHOT_BYTES);
-  return clampUtf8(lines.join('\n'), budget);
+  const full = [headerLine, ...middleLines, ...pinnedTail].join('\n');
+  if (Buffer.byteLength(full, 'utf8') <= budget) return full;
+
+  const pinnedBytes =
+    Buffer.byteLength(headerLine, 'utf8') +
+    pinnedTail.reduce((sum, l) => sum + 1 + Buffer.byteLength(l, 'utf8'), 0);
+  const middleBudget = Math.max(0, budget - pinnedBytes - 1);
+  const keptMiddle: string[] = [];
+  let used = 0;
+  for (const ml of middleLines) {
+    const need = (keptMiddle.length > 0 ? 1 : 0) + Buffer.byteLength(ml, 'utf8');
+    if (used + need <= middleBudget) {
+      keptMiddle.push(ml);
+      used += need;
+    } else if (middleBudget - used >= 48) {
+      const prefixSep = keptMiddle.length > 0 ? 1 : 0;
+      keptMiddle.push(clampUtf8(ml, middleBudget - used - prefixSep));
+      break;
+    }
+  }
+  return clampUtf8([headerLine, ...keptMiddle, ...pinnedTail].join('\n'), budget);
 }
 
 export function formatSessionStartEnvelope(snapshot: string, format: SessionStartFormat): string {

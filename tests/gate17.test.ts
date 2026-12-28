@@ -825,4 +825,88 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     const snap = await buildTurnZeroSnapshot(repo, { env, disableShadowSync: true });
     assert.ok(snap.includes('subprojects:') && snap.includes('frontend(ts)'), snap);
   });
+
+  it('v0.5.1: tags transitive [LOOP->IO] callers in flow/auto with zero noise on pure helpers and preserves MCP/handoff under tight SessionStart budgets', async () => {
+    const repo = mkTmp('besra-g17-v051-');
+    const dataDir = mkTmp('besra-g17-v051-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.besra'), { recursive: true });
+
+    // 1. I/O helper vs pure helper in Python + callers inside and outside a loop
+    fs.writeFileSync(
+      path.join(repo, 'src/repo.py'),
+      [
+        'def fetch_user(db, uid):',
+        '    return db.execute("SELECT * FROM users WHERE id = ?", (uid,))',
+        '',
+        'def format_name(name):',
+        '    return name.strip().title()',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src/service.py'),
+      [
+        'from src.repo import fetch_user, format_name',
+        'def load_all(db, ids):',
+        '    out = []',
+        '    for uid in ids:',
+        '        u = fetch_user(db, uid)',
+        '        out.append(format_name(u))',
+        '    return out',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src/single.py'),
+      [
+        'from src.repo import fetch_user',
+        'def load_one(db, uid):',
+        '    return fetch_user(db, uid)',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 2. TypeScript I/O helper called inside .forEach / for loop
+    fs.writeFileSync(
+      path.join(repo, 'src/api.ts'),
+      'export async function syncContact(id: string) { return fetch(`/api/contacts/${id}`); }\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src/batch.ts'),
+      [
+        'import { syncContact } from "./api";',
+        'export async function syncMany(ids: string[]) {',
+        '  for (const id of ids) {',
+        '    await syncContact(id);',
+        '  }',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 3. Long tree + handoff to test tight SessionStart priority clamping
+    for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(repo, `extra_file_${i}_with_long_name.txt`), 'x\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.besra/handoff.md'), '- Goal: Verify safe clamping\n- Next: Run tests\n', 'utf8');
+
+    await ensureRepoSynced(repo, { fastKernel: false, env });
+
+    const pyIoFlow = await runArchMapTool({ mode: 'flow', target: 'fetch_user', cwd: repo }, { env });
+    assert.ok(pyIoFlow.text.includes('src/service.py:5') && pyIoFlow.text.includes('[LOOP->IO]'), pyIoFlow.text);
+    const loadOneLine = pyIoFlow.text.split('\n').find((l) => l.includes('src/single.py:3'));
+    assert.ok(loadOneLine && !loadOneLine.includes('[LOOP->IO]'), `outside-loop call falsely tagged: ${loadOneLine}`);
+
+    const pureFlow = await runArchMapTool({ mode: 'flow', target: 'format_name', cwd: repo }, { env });
+    assert.equal(pureFlow.text.includes('[LOOP->IO]'), false, `pure helper must never get [LOOP->IO]: ${pureFlow.text}`);
+
+    const tsIoAuto = await runArchMapTool({ mode: 'auto', target: 'syncContact', cwd: repo }, { env });
+    assert.ok(tsIoAuto.text.includes('src/batch.ts:4') && tsIoAuto.text.includes('[LOOP->IO]'), tsIoAuto.text);
+
+    const { buildTurnZeroSnapshot } = await import('../src/cli/session-start.js');
+    const tightSnap = await buildTurnZeroSnapshot(repo, { env, disableShadowSync: true, maxBytes: 380 });
+    assert.ok(tightSnap.includes('handoff:'), `handoff was truncated: ${tightSnap}`);
+    assert.ok(tightSnap.includes('MCP: pass cwd='), `MCP instruction was truncated: ${tightSnap}`);
+  });
 });
