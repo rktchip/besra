@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import ts from 'typescript';
+import type tsType from 'typescript';
+import { getTs } from '../../core/lazy-ts.js';
 import {
   normalizeEntityName,
   type ExtractedEntity,
@@ -10,11 +11,12 @@ import {
 import type { TsExtraExtraction } from '../ts-extractor.js';
 import type { EntityProvider } from './protocol.js';
 
-export function extractDrizzleTablesFromTs(sf: ts.SourceFile): TsExtraExtraction {
+export function extractDrizzleTablesFromTs(sf: tsType.SourceFile): TsExtraExtraction {
+  const ts = getTs();
   const entities: ExtractedEntity[] = [];
   const entityRelations: ExtractedEntityRelation[] = [];
 
-  const visit = (node: ts.Node): void => {
+  const visit = (node: tsType.Node): void => {
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&

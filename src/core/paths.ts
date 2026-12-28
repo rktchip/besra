@@ -377,6 +377,13 @@ export function inferLayer(relPath: string): string {
   return 'core';
 }
 
+const DOCS_I18N_LOCALE_DIRS: ReadonlySet<string> = new Set([
+  'ar', 'az', 'bg', 'bn', 'ca', 'cs', 'da', 'de', 'el', 'em', 'es', 'es-mx', 'et', 'eu', 'fa', 'fi', 'fr',
+  'gl', 'he', 'hi', 'hr', 'hu', 'hy', 'id', 'it', 'ja', 'ka', 'km', 'kn', 'ko', 'lt', 'lv', 'ml', 'mr',
+  'ms', 'nb', 'ne', 'nl', 'no', 'pl', 'pt', 'pt-br', 'ro', 'ru', 'si', 'sk', 'sl', 'sr', 'sv', 'sw',
+  'ta', 'te', 'th', 'tr', 'uk', 'ur', 'uz', 'vi', 'yo', 'zh', 'zh-cn', 'zh-hans', 'zh-hant', 'zh-tw',
+]);
+
 export function walkRepoSourceFiles(
   repoRoot: string,
   extraIgnores: readonly string[] = [],
@@ -395,11 +402,15 @@ export function walkRepoSourceFiles(
       return;
     }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const lowerPrefix = relPrefix.toLowerCase();
+    const isDocsDir = lowerPrefix === 'docs' || lowerPrefix === 'doc' || lowerPrefix.endsWith('/docs') || lowerPrefix.endsWith('/doc');
+    const skipTranslatedDocs = isDocsDir && entries.some((e) => e.isDirectory() && e.name.toLowerCase() === 'en');
     for (const entry of entries) {
       if (out.length >= maxFiles) return;
       const name = entry.name;
       const rel = relPrefix ? `${relPrefix}/${name}` : name;
       if (entry.isDirectory()) {
+        if (skipTranslatedDocs && DOCS_I18N_LOCALE_DIRS.has(name.toLowerCase())) continue;
         if (
           DEFAULT_IGNORE_DIRS.has(name) ||
           IGNORED_DIR_SUFFIX_RE.test(name) ||

@@ -28,7 +28,7 @@ export type EdgeKind =
   | 'injects_di'
   | 'documents';
 
-export type EdgeConfidence = 'extracted' | 'inferred';
+export type EdgeConfidence = 'extracted' | 'inferred' | 'type_only';
 
 export type EntitySourceKind =
   | 'sql_table'

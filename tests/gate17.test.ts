@@ -6,6 +6,7 @@ import { after, describe, it } from 'node:test';
 import { closeAllStores, openRepoStore } from '../src/adapters/sqlite-store.js';
 import { tryExtractWithRustKernel } from '../src/adapters/rust-kernel.js';
 import { runArchCheck } from '../src/checks/engine.js';
+import { runDefaultChecks } from '../src/checks/rules-default.js';
 import { buildTurnZeroSnapshot } from '../src/cli/session-start.js';
 import { isAllowedDocPath, walkRepoSourceFiles } from '../src/core/paths.js';
 import { ensureRepoSynced } from '../src/core/sync.js';
@@ -378,6 +379,117 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
       .prepare("SELECT dst.rel_path FROM edges e JOIN files src ON src.id = e.from_file_id JOIN files dst ON dst.id = e.to_file_id WHERE src.rel_path LIKE '%Screen.kt' AND e.kind = 'imports'")
       .get() as { rel_path: string } | undefined;
     assert.equal(ktImp?.rel_path, 'app/src/main/java/com/demo/core/TagProbe.kt');
+    store.close();
+  });
+
+  it('v0.3.4: scopes auto/flow to symbol span, aggregates class method callers, filters TYPE_CHECKING cycles, balances cross-stack area, and skips i18n sibling docs', async () => {
+    const repo = mkTmp('besra-g17-v034-');
+    const dataDir = mkTmp('besra-g17-v034-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'frontend/src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'docs/en'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'docs/de'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'docs/zh'), { recursive: true });
+
+    // 1. Two unrelated functions in pkg/helpers.py to ensure auto(send_file) never leaks url_for callers/callees
+    fs.writeFileSync(
+      path.join(repo, 'pkg/helpers.py'),
+      [
+        'def _helper_a():',
+        '    return 1',
+        '',
+        'def url_for(name):',
+        '    return _helper_a()',
+        '',
+        'def _prepare_kwargs():',
+        '    return {}',
+        '',
+        'def send_file(path):',
+        '    return _prepare_kwargs()',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'pkg/auth.py'),
+      'from pkg.helpers import url_for\ndef login():\n    return url_for("login")\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'pkg/views.py'),
+      'from pkg.helpers import send_file\ndef download():\n    return send_file("a.txt")\n',
+      'utf8',
+    );
+
+    // 2. Class with methods + receiver-stem call (`inventory.add_child` vs Group.add_child)
+    fs.writeFileSync(
+      path.join(repo, 'pkg/inventory.py'),
+      [
+        'class InventoryData:',
+        '    def add_child(self, g, c):',
+        '        return (g, c)',
+        'class Group:',
+        '    def add_child(self, c):',
+        '        return c',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'pkg/loader.py'),
+      'class Plugin:\n    def parse(self):\n        self.inventory.add_child("all", "web")\n',
+      'utf8',
+    );
+
+    // 3. Python if TYPE_CHECKING cycle must NOT be flagged as a runtime cycle
+    fs.writeFileSync(
+      path.join(repo, 'pkg/mod_a.py'),
+      'from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from pkg.mod_b import ModB\nclass ModA:\n    pass\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'pkg/mod_b.py'),
+      'from pkg.mod_a import ModA\nclass ModB(ModA):\n    pass\n',
+      'utf8',
+    );
+
+    // 4. Cross-stack files matching "session" (Python backend + TS frontend)
+    for (let i = 0; i < 15; i++) {
+      fs.writeFileSync(path.join(repo, `pkg/session_py_${i}.py`), `def handle_${i}():\n    return ${i}\n`, 'utf8');
+    }
+    fs.writeFileSync(
+      path.join(repo, 'frontend/src/session_panel.tsx'),
+      'export function SessionPanel() { return null; }\n',
+      'utf8',
+    );
+
+    // 5. Localized docs alongside docs/en
+    fs.writeFileSync(path.join(repo, 'docs/en/guide.md'), '# Guide\nCanonical docs.\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'docs/de/guide.md'), '# Anleitung\nTranslated.\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'docs/zh/guide.md'), '# 指南\nTranslated.\n', 'utf8');
+
+    const walked = walkRepoSourceFiles(repo);
+    assert.ok(walked.includes('docs/en/guide.md'), walked.join(','));
+    assert.ok(!walked.includes('docs/de/guide.md'), walked.join(','));
+    assert.ok(!walked.includes('docs/zh/guide.md'), walked.join(','));
+
+    await ensureRepoSynced(repo, { fastKernel: true, env });
+    const store = openRepoStore(repo, { env });
+
+    const autoSend = await runArchMapTool({ mode: 'auto', target: 'send_file', cwd: repo }, { env });
+    assert.ok(autoSend.text.includes('pkg/views.py'), autoSend.text);
+    assert.ok(autoSend.text.includes('_prepare_kwargs'), autoSend.text);
+    assert.ok(!autoSend.text.includes('pkg/auth.py'), `leaked file-level caller: ${autoSend.text}`);
+    assert.ok(!autoSend.text.includes('_helper_a'), `leaked file-level callee: ${autoSend.text}`);
+
+    const autoInv = await runArchMapTool({ mode: 'auto', target: 'InventoryData', cwd: repo }, { env });
+    assert.ok(autoInv.text.includes('pkg/loader.py'), `missing class-method receiver caller: ${autoInv.text}`);
+
+    const areaSess = await runArchMapTool({ mode: 'area', target: 'session', cwd: repo }, { env });
+    assert.ok(areaSess.text.includes('frontend/src/session_panel.tsx'), `missing TS frontend in cross-stack area: ${areaSess.text}`);
+
+    const findings = runDefaultChecks(store, null);
+    const tcCycles = findings.filter((f) => f.rule === 'cycle' && (f.message.includes('mod_a.py') || f.message.includes('mod_b.py')));
+    assert.equal(tcCycles.length, 0, `TYPE_CHECKING import flagged as cycle: ${JSON.stringify(tcCycles)}`);
     store.close();
   });
 });

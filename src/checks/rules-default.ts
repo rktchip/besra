@@ -398,7 +398,8 @@ export function runDefaultChecks(
     const outStmt = store.db.prepare(
       `SELECT DISTINCT dst.id, dst.rel_path
        FROM edges e JOIN files dst ON dst.id = e.to_file_id
-       WHERE e.from_file_id = ? AND e.kind = 'imports' AND e.to_file_id IS NOT NULL AND e.from_file_id != e.to_file_id`,
+       WHERE e.from_file_id = ? AND e.kind = 'imports' AND e.confidence != 'type_only'
+         AND e.to_file_id IS NOT NULL AND e.from_file_id != e.to_file_id`,
     );
     const outCache = new Map<number, Array<{ id: number; rel_path: string }>>();
     const getOut = (fid: number) => {
@@ -452,7 +453,7 @@ export function runDefaultChecks(
          FROM edges e
          JOIN files src ON src.id = e.from_file_id
          JOIN files dst ON dst.id = e.to_file_id
-         WHERE e.kind = 'imports' AND e.from_file_id != e.to_file_id
+         WHERE e.kind = 'imports' AND e.confidence != 'type_only' AND e.from_file_id != e.to_file_id
          ORDER BY src.rel_path, dst.rel_path`,
       )
       .all() as Array<{ from_path: string; to_path: string }>;

@@ -1,4 +1,5 @@
-import ts from 'typescript';
+import type ts from 'typescript';
+import { getTs } from '../core/lazy-ts.js';
 import {
   normalizeEntityName,
   type ExtractedEdge,
@@ -13,6 +14,7 @@ function getLine(sf: ts.SourceFile, pos: number): number {
 }
 
 function unwrapExpr(node: ts.Expression): ts.Expression {
+  const ts = getTs();
   let cur = node;
   while (
     ts.isAsExpression(cur) ||
@@ -26,6 +28,7 @@ function unwrapExpr(node: ts.Expression): ts.Expression {
 }
 
 function getObjProp(obj: ts.ObjectLiteralExpression, key: string, sf: ts.SourceFile): ts.Expression | undefined {
+  const ts = getTs();
   for (const prop of obj.properties) {
     if (!ts.isPropertyAssignment(prop)) continue;
     const name = prop.name.getText(sf).replace(/['"`]/g, '');
@@ -35,6 +38,7 @@ function getObjProp(obj: ts.ObjectLiteralExpression, key: string, sf: ts.SourceF
 }
 
 function extractStringArray(expr: ts.Expression | undefined): string[] {
+  const ts = getTs();
   if (!expr || !ts.isArrayLiteralExpression(expr)) return [];
   const out: string[] = [];
   for (const el of expr.elements) {
@@ -44,6 +48,7 @@ function extractStringArray(expr: ts.Expression | undefined): string[] {
 }
 
 function extractJsonSchemaFields(obj: ts.ObjectLiteralExpression, sf: ts.SourceFile): ExtractedEntityField[] {
+  const ts = getTs();
   const requiredSet = new Set(extractStringArray(getObjProp(obj, 'required', sf)));
   const propsExpr = getObjProp(obj, 'properties', sf);
   const fields: ExtractedEntityField[] = [];
@@ -68,6 +73,7 @@ function extractJsonSchemaFields(obj: ts.ObjectLiteralExpression, sf: ts.SourceF
 }
 
 function extractZodFields(call: ts.CallExpression, sf: ts.SourceFile): ExtractedEntityField[] {
+  const ts = getTs();
   if (call.arguments.length === 0) return [];
   const arg0 = unwrapExpr(call.arguments[0]!);
   if (!ts.isObjectLiteralExpression(arg0)) return [];
@@ -92,6 +98,7 @@ export function extractAiContractsFromTs(
   relPath: string,
   importedEntities: ReadonlySet<string>,
 ): TsExtraExtraction {
+  const ts = getTs();
   const symbols: ExtractedSymbol[] = [];
   const edges: ExtractedEdge[] = [];
   const entities: ExtractedEntity[] = [];

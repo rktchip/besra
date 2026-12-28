@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import ts from 'typescript';
+import type ts from 'typescript';
+import { getTs } from '../core/lazy-ts.js';
 import { isExistingFileCached } from '../core/file-probe-cache.js';
 import { inferLayer, toPosixRelPath } from '../core/paths.js';
 import {
@@ -67,7 +68,7 @@ function loadNearestTsAliases(repoRoot: string, absFile: string): TsPathAlias[] 
           return cached.aliases;
         }
         const raw = fs.readFileSync(candidate, 'utf8');
-        const parsed = ts.parseConfigFileTextToJson(candidate, raw);
+        const parsed = getTs().parseConfigFileTextToJson(candidate, raw);
         const co = (parsed.config as { compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> } } | undefined)
           ?.compilerOptions;
         const baseDir = path.resolve(dir, co?.baseUrl ?? '.');
@@ -170,6 +171,7 @@ function classifyLoopIoCall(
   expr: ts.LeftHandSideExpression,
   sf: ts.SourceFile,
 ): { ioKind: 'http' | 'llm' | 'db_query'; method: string } | null {
+  const ts = getTs();
   if (ts.isIdentifier(expr)) {
     if (expr.text === 'fetch') return { ioKind: 'http', method: 'fetch' };
     if (expr.text === 'knex') return { ioKind: 'db_query', method: 'knex' };
@@ -205,6 +207,7 @@ const STORE_NAME_RE = /(?:store|state|cache|registry)$/i;
 const STORE_MUT_METHODS = new Set(['set', 'delete', 'clear', 'push', 'pop', 'splice', 'dispatch', 'setState', 'update', 'add']);
 
 function isLikelyStoreDecl(name: string, init: ts.Expression | undefined, sf: ts.SourceFile): boolean {
+  const ts = getTs();
   if (!init) return false;
   if (STORE_FACTORY_RE.test(init.getText(sf).slice(0, 80))) return true;
   return STORE_NAME_RE.test(name) && (ts.isObjectLiteralExpression(init) || ts.isArrayLiteralExpression(init));
@@ -223,12 +226,14 @@ function getLine(sf: ts.SourceFile, pos: number): number {
 }
 
 function hasExportModifier(node: ts.Node): boolean {
+  const ts = getTs();
   if (!ts.canHaveModifiers(node)) return false;
   const mods = ts.getModifiers(node);
   return Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
 }
 
 function isNullableTypeNode(typeNode: ts.TypeNode | undefined, typeText: string): boolean {
+  const ts = getTs();
   if (!typeNode) return false;
   if (
     typeNode.kind === ts.SyntaxKind.NullKeyword ||
@@ -247,6 +252,7 @@ function extractTsInterfaceFields(
   node: ts.InterfaceDeclaration | ts.ClassDeclaration | ts.TypeLiteralNode,
   sf: ts.SourceFile,
 ): ExtractedEntityField[] {
+  const ts = getTs();
   const fields: ExtractedEntityField[] = [];
   for (const member of node.members) {
     if (ts.isPropertySignature(member) || ts.isPropertyDeclaration(member)) {
@@ -261,6 +267,7 @@ function extractTsInterfaceFields(
 }
 
 function normalizedTsAstTokens(node: ts.Node, maxTokens = 256): string[] {
+  const ts = getTs();
   const tokens: string[] = [];
   const visit = (n: ts.Node): void => {
     if (tokens.length >= maxTokens) return;
@@ -284,6 +291,7 @@ function normalizedTsAstTokens(node: ts.Node, maxTokens = 256): string[] {
 }
 
 function extractLiteralConstValue(expr: ts.Expression | undefined, sf: ts.SourceFile): string | undefined {
+  const ts = getTs();
   if (!expr) return undefined;
   if (ts.isStringLiteralLike(expr)) return JSON.stringify(expr.text);
   if (ts.isNumericLiteral(expr)) return expr.text;
@@ -308,6 +316,7 @@ export function extractTsFile(
   lang: 'ts' | 'js' | 'vue' | 'svelte',
   prePass?: BesraTsPrePass,
 ): ExtractedFileRecord {
+  const ts = getTs();
   const absFile = path.resolve(repoRoot, relPath);
   const scriptKind =
     relPath.endsWith('.tsx')
@@ -440,7 +449,7 @@ export function extractTsFile(
             clause.namedBindings.elements.length > 0 &&
             clause.namedBindings.elements.every((el) => el.isTypeOnly),
         );
-      edges.push({ toFqn: resolved ?? mod, kind: 'imports', line });
+      edges.push({ toFqn: resolved ?? mod, kind: 'imports', line, confidence: isTypeOnlyImport ? 'type_only' : 'extracted' });
       if (isClientFile && !isTypeOnlyImport) {
         if (SERVER_ONLY_MODS.has(mod) || mod.startsWith('drizzle-orm/')) {
           hygieneIssues.push({ kind: 'client_server_leak', line, snippet: `'use client' imports server-only "${mod}"` });
@@ -487,7 +496,7 @@ export function extractTsFile(
       const mod = st.moduleSpecifier.text;
       const line = getLine(sf, st.getStart(sf));
       const resolved = resolveTsImport(repoRoot, absFile, mod);
-      edges.push({ toFqn: resolved ?? mod, kind: 'imports', line });
+      edges.push({ toFqn: resolved ?? mod, kind: 'imports', line, confidence: st.isTypeOnly ? 'type_only' : 'extracted' });
       if (resolved) {
         if (!st.exportClause) {
           reexports.push({ exportName: '*', targetFilePath: resolved, origName: '*', isStar: true, line });

@@ -52,12 +52,59 @@ function printHelp(version: string): void {
 }
 
 async function main(): Promise<void> {
-  // Ultra-fast path for SessionStart hooks: skip loading TypeScript/WASM/extractors (~35ms).
-  if (process.argv[2] === 'session-start') {
+  // Ultra-fast paths for latency-sensitive CLI commands: import ONLY the modules needed.
+  const fastCmd = process.argv[2];
+  if (fastCmd === 'session-start') {
     const rawFmt = getFlagValue(process.argv.slice(3), '--format');
     const format = rawFmt === 'claude' ? 'claude' : rawFmt === 'antigravity' ? 'antigravity' : undefined;
     const { runSessionStartHook } = await import('../src/cli/session-start.js');
     await runSessionStartHook({ format });
+    return;
+  }
+  if (fastCmd === 'map') {
+    const args = process.argv.slice(2);
+    const mode = (args[1] && !args[1].startsWith('-') ? args[1] : 'compact') as ArchMapMode;
+    const target = args[2] && !args[2].startsWith('-') ? args[2] : undefined;
+    const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+    const noNativeBinary = args.includes('--no-native-binary');
+    const fastKernel = noNativeBinary ? false : args.includes('--fast-kernel') ? true : undefined;
+    const [{ resolveEffectiveFastKernel }, { runArchMapTool }, { closeAllStores }] = await Promise.all([
+      import('../src/core/config.js'),
+      import('../src/tools/arch-map.js'),
+      import('../src/adapters/sqlite-store.js'),
+    ]);
+    try {
+      const resolvedFast = resolveEffectiveFastKernel(fastKernel, cwd, process.env);
+      const res = await runArchMapTool({ mode, target, cwd }, { fastKernel: resolvedFast });
+      process.stdout.write(`${res.text}\n`);
+      if (res.isError) process.exitCode = 1;
+    } finally {
+      closeAllStores();
+    }
+    return;
+  }
+  if (fastCmd === 'check') {
+    const args = process.argv.slice(2);
+    const rawScope = getFlagValue(args, '--scope');
+    const scope = rawScope === 'all' ? 'all' : 'changed';
+    const rawProfile = getFlagValue(args, '--profile');
+    const profile: BesraProfile | undefined = rawProfile === 'strict' ? 'strict' : rawProfile === 'solo' ? 'solo' : undefined;
+    const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
+    const noNativeBinary = args.includes('--no-native-binary');
+    const fastKernel = noNativeBinary ? false : args.includes('--fast-kernel') ? true : undefined;
+    const [{ resolveEffectiveFastKernel }, { runBasicArchCheck }, { closeAllStores }] = await Promise.all([
+      import('../src/core/config.js'),
+      import('../src/tools/run-checks.js'),
+      import('../src/adapters/sqlite-store.js'),
+    ]);
+    try {
+      const resolvedFast = resolveEffectiveFastKernel(fastKernel, cwd, process.env);
+      const res = await runBasicArchCheck(cwd, scope, undefined, resolvedFast, profile);
+      process.stdout.write(`${res.text}\n`);
+      if (!res.ok) process.exitCode = 1;
+    } finally {
+      closeAllStores();
+    }
     return;
   }
 

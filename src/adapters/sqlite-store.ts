@@ -634,6 +634,46 @@ export class BesraStore {
       const m = /([A-Za-z_][A-Za-z0-9_]*)(?:::|\.)([A-Za-z_][A-Za-z0-9_]*)$/.exec(tail);
       return m?.[1] && m[2] ? `${m[1]}::${m[2]}` : null;
     };
+    const NOISE_RECEIVERS = new Set(['self', 'this', 'super', 'cls', 'obj', 'item', 'node', 'res', 'ret', 'val', 'tmp', 'ctx', 'req', 'app']);
+    const extractNormClass = (fqn: string): string => {
+      const hash = fqn.lastIndexOf('#');
+      const tail = hash >= 0 ? fqn.slice(hash + 1) : fqn;
+      const clsSep = tail.indexOf('::');
+      return clsSep > 0 ? tail.slice(0, clsSep).toLowerCase().replace(/_/g, '') : '';
+    };
+    const pickReceiverStemCandidate = <T extends { id: number; fileId: number; normCls?: string }>(
+      fromFileId: number,
+      srcLang: string,
+      qual: string,
+      methodCandidates: ReadonlyArray<T>,
+      importScope: ReadonlyMap<number, ReadonlySet<number>>,
+      dirByFileId: ReadonlyMap<number, string>,
+      normBaseByFileId: ReadonlyMap<number, string>,
+    ): { hit: T; conf: string } | null => {
+      if (methodCandidates.length === 0 || methodCandidates.length > 64) return null;
+      const sep = qual.indexOf('::');
+      if (sep < 1) return null;
+      const rawRecv = qual.slice(0, sep).replace(/^_+/, '').toLowerCase();
+      const normRecv = rawRecv.replace(/_/g, '');
+      if (normRecv.length < 3 || NOISE_RECEIVERS.has(rawRecv)) return null;
+      const classStemHits: T[] = [];
+      for (const c of methodCandidates) {
+        const clsLower = c.normCls;
+        if (clsLower && (clsLower === normRecv || clsLower.startsWith(normRecv) || (normRecv.length >= 5 && clsLower.includes(normRecv)))) {
+          classStemHits.push(c);
+        }
+      }
+      if (classStemHits.length > 0) {
+        const picked = pickScopedCandidate(fromFileId, srcLang, classStemHits, importScope, dirByFileId, 'receiver_type');
+        if (picked) return picked;
+      }
+      const fileStemHits: T[] = [];
+      for (const c of methodCandidates) {
+        if (normBaseByFileId.get(c.fileId) === normRecv) fileStemHits.push(c);
+      }
+      if (fileStemHits.length === 0) return null;
+      return pickScopedCandidate(fromFileId, srcLang, fileStemHits, importScope, dirByFileId, 'receiver_type');
+    };
     const buildImportScope = (): Map<number, Set<number>> => {
       const map = new Map<number, Set<number>>();
       const rows = this.db
@@ -799,10 +839,12 @@ export class BesraStore {
     if (dirtyFileIds && dirtyFileIds.length > 0) {
       const fileLangById = new Map<number, string>();
       const dirByFileId = new Map<number, string>();
+      const normBaseByFileId = new Map<number, string>();
       for (const r of this.db.prepare('SELECT id, rel_path, lang FROM files').all() as Array<{ id: number; rel_path: string; lang: string }>) {
         const fid = Number(r.id);
         fileLangById.set(fid, r.lang);
         dirByFileId.set(fid, path.posix.dirname(r.rel_path));
+        normBaseByFileId.set(fid, path.posix.basename(r.rel_path, path.posix.extname(r.rel_path)).toLowerCase().replace(/_/g, ''));
       }
       const importScope = buildImportScope();
       const ph = dirtyFileIds.map(() => '?').join(',');
@@ -832,7 +874,7 @@ export class BesraStore {
         'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.fqn LIKE ? OR s.fqn LIKE ? LIMIT 12',
       );
       const symNameStmt = this.db.prepare(
-        'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? LIMIT 16',
+        'SELECT s.id, s.file_id, s.fqn, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? LIMIT 16',
       );
       const symNameInFileStmt = this.db.prepare('SELECT id FROM symbols WHERE file_id = ? AND name = ? LIMIT 1');
 
@@ -863,11 +905,11 @@ export class BesraStore {
         suffixCache.set(qual, hits);
         return hits;
       };
-      const nameHitsCache = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
-      const getNameHits = (name: string): Array<{ id: number; fileId: number; lang: string }> => {
+      const nameHitsCache = new Map<string, Array<{ id: number; fileId: number; lang: string; normCls: string }>>();
+      const getNameHits = (name: string): Array<{ id: number; fileId: number; lang: string; normCls: string }> => {
         if (nameHitsCache.has(name)) return nameHitsCache.get(name)!;
-        const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number; lang: string }>;
-        const hits = rows.map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), lang: r.lang }));
+        const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number; fqn: string; lang: string }>;
+        const hits = rows.map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), lang: r.lang, normCls: extractNormClass(r.fqn) }));
         nameHitsCache.set(name, hits);
         return hits;
       };
@@ -942,6 +984,17 @@ export class BesraStore {
                   toSymId = compatSuffix[0]!.id;
                   nextConf = 'receiver_type';
                   resolvedQual = true;
+                } else {
+                  const methodPart = qual.slice(qual.indexOf('::') + 2);
+                  const mHits = getNameHits(methodPart);
+                  const compatM = restrictLang && srcFam ? mHits.filter((h) => langFamily(h.lang) === srcFam) : mHits;
+                  const stemPicked = pickReceiverStemCandidate(fromFid, srcLang, qual, compatM, importScope, dirByFileId, normBaseByFileId);
+                  if (stemPicked) {
+                    toFileId = stemPicked.hit.fileId;
+                    toSymId = stemPicked.hit.id;
+                    nextConf = 'receiver_type';
+                    resolvedQual = true;
+                  }
                 }
               }
               if (!resolvedQual) {
@@ -975,11 +1028,13 @@ export class BesraStore {
     const fileIdByPath = new Map<string, number>();
     const fileLangById = new Map<number, string>();
     const dirByFileId = new Map<number, string>();
+    const normBaseByFileId = new Map<number, string>();
     for (const r of fileRows) {
       const id = Number(r.id);
       fileIdByPath.set(r.rel_path, id);
       fileLangById.set(id, r.lang);
       dirByFileId.set(id, path.posix.dirname(r.rel_path));
+      normBaseByFileId.set(id, path.posix.basename(r.rel_path, path.posix.extname(r.rel_path)).toLowerCase().replace(/_/g, ''));
     }
 
     const symRows = this.db
@@ -991,11 +1046,11 @@ export class BesraStore {
       name: string;
       lang: string;
     }>;
-    const symByFqn = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
-    const symByName = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
-    const symBySuffix = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
+    const symByFqn = new Map<string, Array<{ id: number; fileId: number; lang: string; normCls: string }>>();
+    const symByName = new Map<string, Array<{ id: number; fileId: number; lang: string; normCls: string }>>();
+    const symBySuffix = new Map<string, Array<{ id: number; fileId: number; lang: string; normCls: string }>>();
     for (const r of symRows) {
-      const entry = { id: Number(r.id), fileId: Number(r.file_id), lang: r.lang };
+      const entry = { id: Number(r.id), fileId: Number(r.file_id), lang: r.lang, normCls: extractNormClass(r.fqn) };
       const fqnList = symByFqn.get(r.fqn) ?? [];
       fqnList.push(entry);
       symByFqn.set(r.fqn, fqnList);
@@ -1096,6 +1151,17 @@ export class BesraStore {
                 toSymId = compatSuffix[0]!.id;
                 nextConf = 'receiver_type';
                 resolvedQual = true;
+              } else {
+                const methodPart = qual.slice(qual.indexOf('::') + 2);
+                const mHits = symByName.get(methodPart) ?? [];
+                const compatM = restrictLang && srcFam ? mHits.filter((h) => langFamily(h.lang) === srcFam) : mHits;
+                const stemPicked = pickReceiverStemCandidate(fromFid, srcLang, qual, compatM, importScope, dirByFileId, normBaseByFileId);
+                if (stemPicked) {
+                  toFileId = stemPicked.hit.fileId;
+                  toSymId = stemPicked.hit.id;
+                  nextConf = 'receiver_type';
+                  resolvedQual = true;
+                }
               }
             }
             if (!resolvedQual) {

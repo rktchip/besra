@@ -225,25 +225,30 @@ export function queryArea(store: BesraStore, target: string, maxBytes: number): 
       ? new RegExp(`(?:^|[^A-Za-z])${escapedNorm.toUpperCase()}(?:$|[^a-z])|(?<=[a-z])${escapedNorm.toUpperCase()}(?:$|[^a-z])`)
       : null;
 
-  const scored: Array<(typeof files)[number] & { matchRank: number }> = [];
+  const scored: Array<(typeof files)[number] & { matchRank: number; exactStem: number }> = [];
   for (const f of files) {
     if (!norm) {
-      scored.push({ ...f, matchRank: 0 });
+      scored.push({ ...f, matchRank: 0, exactStem: 0 });
       continue;
     }
     const p = f.rel_path.toLowerCase();
+    const base = path.posix.basename(p);
+    const dot = base.indexOf('.');
+    const stem = dot >= 0 ? base.slice(0, dot) : base;
+    const isExactStem = stem === norm || stem.replace(/[-_]/g, '') === normSlug ? 0 : 1;
     const isExactLayer = f.layer.toLowerCase() === norm;
     const isBoundary = Boolean(boundaryRe?.test(p) || camelShortRe?.test(f.rel_path));
     if (isExactLayer || isBoundary) {
-      scored.push({ ...f, matchRank: 0 });
+      scored.push({ ...f, matchRank: 0, exactStem: isExactStem });
     } else if (norm.length >= 4 && (p.includes(norm) || (normSlug.length >= 4 && p.replace(/[-_]/g, '').includes(normSlug)))) {
-      scored.push({ ...f, matchRank: 1 });
+      scored.push({ ...f, matchRank: 1, exactStem: isExactStem });
     }
   }
   const matched = scored.sort(
     (a, b) =>
       a.matchRank - b.matchRank ||
       (a.layer === 'test' ? 1 : 0) - (b.layer === 'test' ? 1 : 0) ||
+      a.exactStem - b.exactStem ||
       Number(b.fan_in) - Number(a.fan_in) ||
       a.rel_path.localeCompare(b.rel_path),
   );
@@ -352,7 +357,61 @@ export function queryArea(store: BesraStore, target: string, maxBytes: number): 
      ORDER BY src.rel_path, e.line LIMIT 4`,
   );
 
-  for (const f of matched.slice(0, 14)) {
+  const areaLangFamily = (lang: string): string => {
+    const l = lang.toLowerCase();
+    if (l === 'ts' || l === 'tsx' || l === 'js' || l === 'jsx' || l === 'vue' || l === 'svelte') return 'web_js';
+    if (l === 'c' || l === 'cpp') return 'cpp';
+    if (l === 'java' || l === 'kotlin') return 'jvm';
+    return l;
+  };
+  const selectDiverseTopFiles = <T extends { lang: string; layer: string; matchRank: number }>(
+    rows: readonly T[],
+    limit = 14,
+  ): T[] => {
+    if (rows.length <= limit) return [...rows];
+    const prod = rows.filter((r) => r.layer !== 'test' && r.layer !== 'doc');
+    const families: string[] = [];
+    for (const r of prod) {
+      const fam = areaLangFamily(r.lang);
+      if (!families.includes(fam)) families.push(fam);
+    }
+    if (families.length <= 1) return rows.slice(0, limit);
+    // Reserve up to 4 top-ranked slots for each secondary language family (e.g. TS frontend alongside Python backend)
+    // so cross-stack features always surface both halves in a single area() call.
+    const chosen = new Set<T>();
+    const perSecondary = Math.max(2, Math.min(4, Math.floor(limit / (families.length + 1))));
+    const buckets = new Map<string, T[]>();
+    for (const fam of families) buckets.set(fam, []);
+    for (const r of prod) {
+      const fam = areaLangFamily(r.lang);
+      const b = buckets.get(fam);
+      if (b && b.length < (fam === families[0] ? limit : perSecondary)) b.push(r);
+    }
+    const ordered: T[] = [];
+    // Interleave primary + secondary top hits so both stacks appear near the top of the card.
+    const primary = buckets.get(families[0]!) ?? [];
+    const secondaries = families.slice(1).flatMap((f) => buckets.get(f) ?? []);
+    let pi = 0;
+    let si = 0;
+    while (ordered.length < limit && (pi < primary.length || si < secondaries.length)) {
+      for (let k = 0; k < 2 && pi < primary.length && ordered.length < limit; k++) {
+        const item = primary[pi++]!;
+        if (!chosen.has(item)) { chosen.add(item); ordered.push(item); }
+      }
+      if (si < secondaries.length && ordered.length < limit) {
+        const item = secondaries[si++]!;
+        if (!chosen.has(item)) { chosen.add(item); ordered.push(item); }
+      }
+    }
+    for (const r of rows) {
+      if (ordered.length >= limit) break;
+      if (!chosen.has(r)) { chosen.add(r); ordered.push(r); }
+    }
+    return ordered;
+  };
+  const topMatched = selectDiverseTopFiles(matched, 14);
+
+  for (const f of topMatched) {
     const syms = symStmt.all(Number(f.id)) as Array<{
       name: string;
       kind: string;
@@ -373,8 +432,8 @@ export function queryArea(store: BesraStore, target: string, maxBytes: number): 
     }
   }
 
-  const matchedIds = matched.slice(0, 14).map((f) => Number(f.id));
-  const matchedPaths = matched.slice(0, 14).map((f) => f.rel_path);
+  const matchedIds = topMatched.map((f) => Number(f.id));
+  const matchedPaths = topMatched.map((f) => f.rel_path);
   const whyDocs = queryWhyDocs(store, matchedIds, [], []);
   const linkedTests = queryLinkedTests(store, matchedIds, matchedPaths, [], []);
 
@@ -390,21 +449,255 @@ export function queryArea(store: BesraStore, target: string, maxBytes: number): 
   );
 }
 
-export function queryFlow(store: BesraStore, target: string, maxBytes: number): string {
+const CONTAINER_SYMBOL_KINDS = new Set(['class', 'struct', 'interface', 'trait', 'enum']);
+
+function expandSymbolIdsForQuery(
+  store: BesraStore,
+  sym: { id: number; file_id: number; kind: string; start_line: number; end_line: number },
+): number[] {
+  const baseId = Number(sym.id);
+  if (!CONTAINER_SYMBOL_KINDS.has(sym.kind)) return [baseId];
+  const children = store.db
+    .prepare(
+      `SELECT id FROM symbols
+       WHERE file_id = ? AND start_line >= ? AND end_line <= ?`,
+    )
+    .all(Number(sym.file_id), Number(sym.start_line), Number(sym.end_line)) as Array<{ id: number }>;
+  const ids = new Set<number>([baseId]);
+  for (const c of children) ids.add(Number(c.id));
+  return [...ids];
+}
+
+interface SymbolCallerRow {
+  rel_path: string;
+  layer: string;
+  line: number;
+  kind: string;
+  to_fqn: string;
+  confidence: string;
+  target_sym: string | null;
+  caller_name: string | null;
+}
+
+function querySymbolCallers(
+  store: BesraStore,
+  sym: { id: number; file_id: number; name: string; start_line: number; end_line: number },
+  expandedSymIds: readonly number[],
+  limit = 16,
+): { total: number; rows: SymbolCallerRow[] } {
+  if (expandedSymIds.length === 0) return { total: 0, rows: [] };
+  const ph = expandedSymIds.map(() => '?').join(',');
+  const raw = store.db
+    .prepare(
+      `SELECT sf.rel_path, sf.layer, e.line, e.kind, e.to_fqn, e.confidence,
+              ts.name AS target_sym, cs.name AS caller_name
+       FROM edges e
+       JOIN files sf ON sf.id = e.from_file_id
+       LEFT JOIN symbols ts ON ts.id = e.to_symbol_id
+       LEFT JOIN symbols cs ON cs.id = e.from_symbol_id
+       WHERE e.to_symbol_id IN (${ph})
+         AND e.kind IN ('calls','extends','implements','injects_di')
+         AND NOT (e.from_file_id = ? AND e.line BETWEEN ? AND ?)
+       ORDER BY (sf.layer = 'test') ASC,
+                (CASE e.confidence
+                  WHEN 'ipc_seam' THEN 0 WHEN 'api_route' THEN 1 WHEN 'receiver_type' THEN 2
+                  WHEN 'import_scope' THEN 3 WHEN 'same_file' THEN 4 WHEN 'unique_name' THEN 5
+                  WHEN 'fqn' THEN 6 ELSE 7 END),
+                sf.rel_path, e.line`,
+    )
+    .all(...expandedSymIds, Number(sym.file_id), Number(sym.start_line), Number(sym.end_line)) as unknown as SymbolCallerRow[];
+
+  const seen = new Set<string>();
+  const deduped: SymbolCallerRow[] = [];
+  for (const r of raw) {
+    const tgt = r.target_sym ?? r.to_fqn;
+    const key = `${r.rel_path}:${r.line}:${tgt}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(r);
+  }
+  return { total: deduped.length, rows: deduped.slice(0, limit) };
+}
+
+function querySymbolImporters(
+  store: BesraStore,
+  repoRoot: string,
+  sym: { file_id: number; name: string },
+  limit = 10,
+): Array<{ rel_path: string; line: number }> {
+  const escaped = sym.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const symRe = new RegExp(`\\b${escaped}\\b`);
+  const candidates = store.db
+    .prepare(
+      `SELECT DISTINCT sf.rel_path, sf.layer, e.line
+       FROM edges e JOIN files sf ON sf.id = e.from_file_id
+       WHERE e.to_file_id = ? AND e.from_file_id != ? AND e.kind = 'imports'
+       ORDER BY (sf.layer = 'test') ASC, sf.rel_path, e.line
+       LIMIT 48`,
+    )
+    .all(Number(sym.file_id), Number(sym.file_id)) as Array<{ rel_path: string; layer: string; line: number }>;
+
+  const verified: Array<{ rel_path: string; line: number }> = [];
+  const seenFiles = new Set<string>();
+  const fileLinesCache = new Map<string, string[]>();
+  for (const c of candidates) {
+    if (verified.length >= limit) break;
+    if (seenFiles.has(c.rel_path) || isSecretEnvFile(c.rel_path)) continue;
+    let lines = fileLinesCache.get(c.rel_path);
+    if (!lines) {
+      try {
+        const abs = resolveSafeRepoPath(repoRoot, c.rel_path);
+        if (!fs.existsSync(abs)) continue;
+        lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+        fileLinesCache.set(c.rel_path, lines);
+      } catch {
+        continue;
+      }
+    }
+    // Check the import statement around c.line (handling multiline `from x import (\n  ...\n)`).
+    const startIdx = Math.max(0, Number(c.line) - 1);
+    const endIdx = Math.min(lines.length, startIdx + 24);
+    let matchedLine: number | null = null;
+    for (let i = startIdx; i < endIdx; i++) {
+      const txt = lines[i] ?? '';
+      if (symRe.test(txt)) {
+        matchedLine = i + 1;
+        break;
+      }
+      if (i > startIdx && !txt.includes('(') && !txt.trim().startsWith('#') && /^[A-Za-z_@]/.test(txt) && !txt.startsWith('from ') && !txt.startsWith('import ')) {
+        break;
+      }
+    }
+    if (matchedLine !== null) {
+      seenFiles.add(c.rel_path);
+      verified.push({ rel_path: c.rel_path, line: matchedLine });
+    }
+  }
+  return verified;
+}
+
+interface SymbolCalleeRow {
+  rel_path: string;
+  line: number;
+  kind: string;
+  to_fqn: string;
+  target_file: string | null;
+  target_sym: string | null;
+  target_line: number | null;
+}
+
+function querySymbolCallees(
+  store: BesraStore,
+  sym: { id: number; file_id: number; start_line: number; end_line: number },
+  expandedSymIds: readonly number[],
+  limit = 14,
+): SymbolCalleeRow[] {
+  const ph = expandedSymIds.map(() => '?').join(',');
+  const raw = store.db
+    .prepare(
+      `SELECT f.rel_path, e.line, e.kind, e.to_fqn, tf.rel_path AS target_file,
+              ts.name AS target_sym, ts.start_line AS target_line
+       FROM edges e
+       JOIN files f ON f.id = e.from_file_id
+       LEFT JOIN files tf ON tf.id = e.to_file_id
+       LEFT JOIN symbols ts ON ts.id = e.to_symbol_id
+       WHERE (e.from_symbol_id IN (${ph}) OR (e.from_file_id = ? AND e.line BETWEEN ? AND ?))
+         AND e.kind IN ('queries_entity','mutates_entity','calls','extends','implements')
+         AND NOT (e.to_symbol_id = ? AND e.line = ?)
+       ORDER BY (e.kind IN ('queries_entity','mutates_entity')) DESC,
+                (e.to_symbol_id IS NOT NULL) DESC,
+                e.line ASC
+       LIMIT 64`,
+    )
+    .all(
+      ...expandedSymIds,
+      Number(sym.file_id),
+      Number(sym.start_line),
+      Number(sym.end_line),
+      Number(sym.id),
+      Number(sym.start_line),
+    ) as unknown as SymbolCalleeRow[];
+
+  const seen = new Set<string>();
+  const out: SymbolCalleeRow[] = [];
+  for (const r of raw) {
+    const shortName = (r.target_sym ?? r.to_fqn).split(/[:.#]/).pop() ?? r.to_fqn;
+    const key = `${r.rel_path}:${r.line}:${r.kind}:${shortName}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(r);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function formatCalleeLine(c: SymbolCalleeRow, includeSrcFile: boolean): string {
+  const srcLoc = includeSrcFile ? `${c.rel_path}:${c.line}` : `L${c.line}`;
+  if (c.target_sym && c.target_file) {
+    const dstLoc = c.target_line ? `${c.target_file}:${c.target_line}` : c.target_file;
+    return `- ${c.kind} -> ${c.target_sym} (${dstLoc} @ ${srcLoc})`;
+  }
+  if (c.target_file) {
+    return `- ${c.kind} -> ${c.to_fqn} (${c.target_file} @ ${srcLoc})`;
+  }
+  return `- ${c.kind} -> ${c.to_fqn} (${srcLoc})`;
+}
+
+function formatSymbolCallerLine(c: SymbolCallerRow, symName: string): string {
+  const caller = c.caller_name ? ` ${c.caller_name}` : '';
+  const target = c.target_sym && c.target_sym !== symName ? `${symName}.${c.target_sym}` : (c.target_sym ?? c.to_fqn);
+  const tag = c.layer === 'test' ? ' [test]' : '';
+  return `- ${c.rel_path}:${c.line}${caller} -> ${target} [${c.kind}/${c.confidence}]${tag}`;
+}
+
+function readSymbolCallerSnippets(
+  repoRoot: string,
+  callers: readonly SymbolCallerRow[],
+  limit = 4,
+): string[] {
+  const out: string[] = [];
+  const fileCache = new Map<string, string[]>();
+  for (const r of callers) {
+    if (out.length >= limit) break;
+    if (isSecretEnvFile(r.rel_path)) continue;
+    let lines = fileCache.get(r.rel_path);
+    if (!lines) {
+      try {
+        const abs = resolveSafeRepoPath(repoRoot, r.rel_path);
+        if (!fs.existsSync(abs)) continue;
+        lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+        fileCache.set(r.rel_path, lines);
+      } catch {
+        continue;
+      }
+    }
+    const ln = Math.max(1, Math.min(lines.length, Number(r.line)));
+    const tag = r.layer === 'test' ? ', test' : '';
+    out.push(`- ${r.rel_path}:${ln} [${r.kind}/${r.confidence}${tag}] :: ${(lines[ln - 1] ?? '').trim().slice(0, 120)}`);
+  }
+  return out;
+}
+
+export function queryFlow(store: BesraStore, target: string, maxBytes: number, repoRoot?: string): string {
   const q = target.trim();
+  const root = repoRoot ?? store.repoRoot;
   const defs = store.db
     .prepare(
-      `SELECT s.id, s.file_id, f.rel_path, s.fqn, s.name, s.kind, s.signature, s.start_line, s.end_line
+      `SELECT s.id, s.file_id, f.rel_path, f.layer, s.fqn, s.name, s.kind, s.signature, s.start_line, s.end_line
        FROM symbols s JOIN files f ON f.id = s.file_id
        WHERE lower(s.name) = lower(?) OR lower(s.fqn) = lower(?)
           OR lower(s.name) LIKE lower(?) OR lower(s.signature) LIKE lower(?)
-       ORDER BY (lower(s.name) = lower(?)) DESC, (lower(s.fqn) = lower(?)) DESC, f.rel_path, s.start_line
+       ORDER BY (lower(s.name) = lower(?)) DESC, (lower(s.fqn) = lower(?)) DESC,
+                (f.layer != 'test') DESC, (f.layer != 'doc') DESC,
+                (s.kind IN ('class','struct','interface','trait','enum')) DESC,
+                f.rel_path, s.start_line
        LIMIT 8`,
     )
     .all(q, q, `%${q}%`, `%${q}%`, q, q) as Array<{
     id: number;
     file_id: number;
     rel_path: string;
+    layer: string;
     fqn: string;
     name: string;
     kind: string;
@@ -418,55 +711,82 @@ export function queryFlow(store: BesraStore, target: string, maxBytes: number): 
   }
 
   const defLines = defs.map(
-    (d) => `- [${d.kind}] ${d.rel_path}:${d.start_line}-${d.end_line} ${d.fqn} :: ${d.signature}`,
+    (d) => `- [${d.kind}] ${d.rel_path}:${d.start_line}-${d.end_line} ${d.fqn} :: ${d.signature.replace(/\s+/g, ' ').slice(0, 110)}`,
   );
-  const symIds = defs.map((d) => Number(d.id));
-  const fileIds = [...new Set(defs.map((d) => Number(d.file_id)))];
-  const symPlaceholders = symIds.map(() => '?').join(',');
-  const filePlaceholders = fileIds.map(() => '?').join(',');
+  // Prefer exact non-test matches as primary flow anchors so test wrappers don't pollute callees.
+  const exactProd = defs.filter((d) => d.name.toLowerCase() === q.toLowerCase() && d.layer !== 'test');
+  const primaryDefs = exactProd.length > 0 ? exactProd : defs.slice(0, 2);
 
-  const callers = store.db
-    .prepare(
-      `SELECT DISTINCT f.rel_path, e.line, e.kind, e.to_fqn
-       FROM edges e JOIN files f ON f.id = e.from_file_id
-       WHERE e.to_symbol_id IN (${symPlaceholders})
-          OR e.to_file_id IN (${filePlaceholders}) AND e.kind = 'imports'
-       ORDER BY f.rel_path, e.line LIMIT 12`,
-    )
-    .all(...symIds, ...fileIds) as Array<{ rel_path: string; line: number; kind: string; to_fqn: string }>;
+  const callerRowsAll: SymbolCallerRow[] = [];
+  const callerSeen = new Set<string>();
+  let totalCallers = 0;
+  const importerLines: string[] = [];
+  const importerSeen = new Set<string>();
+  const calleeAll: SymbolCalleeRow[] = [];
+  const calleeSeen = new Set<string>();
+  const loopIos: Array<{ rel_path: string; line: number; io_kind: string; snippet: string }> = [];
+  const loopSeen = new Set<string>();
 
-  const callees = store.db
-    .prepare(
-      `SELECT DISTINCT f.rel_path, e.line, e.kind, e.to_fqn, tf.rel_path AS target_file
-       FROM edges e
-       JOIN files f ON f.id = e.from_file_id
-       LEFT JOIN files tf ON tf.id = e.to_file_id
-       WHERE e.from_symbol_id IN (${symPlaceholders})
-          OR (e.from_file_id IN (${filePlaceholders}) AND e.kind IN ('queries_entity','mutates_entity','calls'))
-       ORDER BY e.kind, e.line LIMIT 16`,
-    )
-    .all(...symIds, ...fileIds) as Array<{
-    rel_path: string;
-    line: number;
-    kind: string;
-    to_fqn: string;
-    target_file: string | null;
-  }>;
+  for (const d of primaryDefs) {
+    const expIds = expandSymbolIdsForQuery(store, d);
+    const { total, rows } = querySymbolCallers(store, d, expIds, 18);
+    totalCallers += total;
+    for (const r of rows) {
+      const key = `${r.rel_path}:${r.line}:${r.target_sym ?? r.to_fqn}`;
+      if (!callerSeen.has(key)) {
+        callerSeen.add(key);
+        callerRowsAll.push(r);
+      }
+    }
+    const imps = querySymbolImporters(store, root, d, 10);
+    if (imps.length > 0) {
+      const impLine = `- ${d.rel_path}::${d.name} <- ${imps.map((i) => `${i.rel_path}:${i.line}`).join(', ')}`;
+      if (!importerSeen.has(impLine)) {
+        importerSeen.add(impLine);
+        importerLines.push(impLine);
+      }
+    }
+    const cals = querySymbolCallees(store, d, expIds, 14);
+    for (const c of cals) {
+      const key = `${c.rel_path}:${c.line}:${c.target_sym ?? c.to_fqn}`;
+      if (!calleeSeen.has(key)) {
+        calleeSeen.add(key);
+        calleeAll.push(c);
+      }
+    }
+    const ph = expIds.map(() => '?').join(',');
+    const lRows = store.db
+      .prepare(
+        `SELECT f.rel_path, l.line, l.io_kind, l.snippet
+         FROM loop_io_sites l JOIN files f ON f.id = l.file_id
+         WHERE l.symbol_id IN (${ph}) OR (l.file_id = ? AND l.line BETWEEN ? AND ?)
+         ORDER BY f.rel_path, l.line LIMIT 6`,
+      )
+      .all(...expIds, Number(d.file_id), Number(d.start_line), Number(d.end_line)) as Array<{
+      rel_path: string;
+      line: number;
+      io_kind: string;
+      snippet: string;
+    }>;
+    for (const l of lRows) {
+      const key = `${l.rel_path}:${l.line}`;
+      if (!loopSeen.has(key)) {
+        loopSeen.add(key);
+        loopIos.push(l);
+      }
+    }
+  }
 
-  const loopIos = store.db
-    .prepare(
-      `SELECT f.rel_path, l.line, l.io_kind, l.snippet
-       FROM loop_io_sites l JOIN files f ON f.id = l.file_id
-       WHERE l.symbol_id IN (${symPlaceholders}) OR l.file_id IN (${filePlaceholders})
-       ORDER BY f.rel_path, l.line LIMIT 8`,
-    )
-    .all(...symIds, ...fileIds) as Array<{ rel_path: string; line: number; io_kind: string; snippet: string }>;
+  const entityOps = calleeAll.filter((c) => c.kind === 'queries_entity' || c.kind === 'mutates_entity');
+  const callOps = calleeAll.filter((c) => c.kind !== 'queries_entity' && c.kind !== 'mutates_entity');
+  const callerLines = callerRowsAll.slice(0, 14).map((c) => formatSymbolCallerLine(c, primaryDefs[0]!.name));
+  if (totalCallers > callerLines.length) {
+    callerLines.push(`... +${totalCallers - callerLines.length} more incoming callers`);
+  }
 
-  const entityOps = callees.filter((c) => c.kind === 'queries_entity' || c.kind === 'mutates_entity');
-  const callOps = callees.filter((c) => c.kind !== 'queries_entity' && c.kind !== 'mutates_entity');
-
-  const defNames = defs.map((d) => d.name);
-  const defPaths = [...new Set(defs.map((d) => d.rel_path))];
+  const fileIds = [...new Set(primaryDefs.map((d) => Number(d.file_id)))];
+  const defNames = primaryDefs.map((d) => d.name);
+  const defPaths = [...new Set(primaryDefs.map((d) => d.rel_path))];
   const whyDocs = queryWhyDocs(store, fileIds, defNames, []);
   const linkedTests = queryLinkedTests(store, fileIds, defPaths, defNames, []);
 
@@ -480,23 +800,26 @@ export function queryFlow(store: BesraStore, target: string, maxBytes: number): 
         minLines: loopIos.length,
         lines: loopIos.map((l) => `- [LOOP_IO:${l.io_kind}] ${l.rel_path}:${l.line} ${l.snippet}`),
       },
-      { heading: 'Why / Docs', priority: 2, minLines: whyDocs.length > 0 ? 1 : 0, lines: whyDocs },
-      { heading: 'Linked Tests', priority: 2, minLines: linkedTests.length > 0 ? 1 : 0, lines: linkedTests },
+      {
+        heading: totalCallers > 0 ? `Incoming Callers (${totalCallers})` : 'Incoming Callers',
+        priority: 1,
+        minLines: Math.min(callerLines.length, 4),
+        lines: callerLines,
+      },
+      { heading: 'Symbol Importers', priority: 2, minLines: importerLines.length > 0 ? 1 : 0, lines: importerLines },
+      {
+        heading: 'Callees',
+        priority: 2,
+        minLines: Math.min(callOps.length, 3),
+        lines: callOps.map((c) => formatCalleeLine(c, true)),
+      },
       {
         heading: 'Entity Reads/Writes',
         priority: 2,
         lines: entityOps.map((e) => `- ${e.kind} -> ${e.to_fqn} (${e.rel_path}:${e.line})`),
       },
-      {
-        heading: 'Callees',
-        priority: 3,
-        lines: callOps.map((c) => `- ${c.kind} -> ${c.target_file ?? c.to_fqn} (${c.rel_path}:${c.line})`),
-      },
-      {
-        heading: 'Callers / Importers',
-        priority: 4,
-        lines: callers.map((c) => `- ${c.rel_path}:${c.line} (${c.kind} -> ${c.to_fqn})`),
-      },
+      { heading: 'Linked Tests', priority: 3, minLines: linkedTests.length > 0 ? 1 : 0, lines: linkedTests },
+      { heading: 'Why / Docs', priority: 3, minLines: whyDocs.length > 0 ? 1 : 0, lines: whyDocs },
     ],
     maxBytes,
   );
@@ -2492,7 +2815,7 @@ export function queryAuto(
       `# Besra Auto: ${fRow.rel_path} (${fRow.lang}, ${fRow.loc}L, ${fRow.layer})`,
       [
         { heading: 'Warnings', priority: 1, minLines: warnings.length, lines: warnings },
-        { heading: 'Symbols', priority: 1, minLines: Math.min(syms.length, 6), lines: syms.map((s) => `- [${s.kind}] ${s.name} [${s.start_line}-${s.end_line}] :: ${s.signature.slice(0, 72)}`) },
+        { heading: 'Symbols', priority: 1, minLines: Math.min(syms.length, 6), lines: syms.map((s) => `- [${s.kind}] ${s.name} [${s.start_line}-${s.end_line}] :: ${s.signature.replace(/\s+/g, ' ').trim().slice(0, 88)}`) },
         { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
         { heading: 'Caller Snippets', priority: 2, minLines: 0, lines: callerSnippets },
         { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
@@ -2543,26 +2866,39 @@ export function queryAuto(
     | { id: number; file_id: number; rel_path: string; name: string; kind: string; signature: string; start_line: number; end_line: number }
     | undefined;
   if (symHit) {
-    const symId = Number(symHit.id);
     const fileId = Number(symHit.file_id);
-    const callers = queryDirectCallers(store, fileId);
-    const flowOps = store.db
-      .prepare(
-        `SELECT DISTINCT e.line, e.kind, e.to_fqn, tf.rel_path AS target_file
-         FROM edges e LEFT JOIN files tf ON tf.id = e.to_file_id
-         WHERE e.from_symbol_id = ?
-            OR (e.from_file_id = ? AND e.kind IN ('queries_entity','mutates_entity','calls'))
-         ORDER BY (e.kind IN ('queries_entity','mutates_entity')) DESC, e.line LIMIT 10`,
-      )
-      .all(symId, fileId) as Array<{ line: number; kind: string; to_fqn: string; target_file: string | null }>;
+    const expandedSymIds = expandSymbolIdsForQuery(store, symHit);
+    const { total: totalSymCallers, rows: symCallers } = querySymbolCallers(store, symHit, expandedSymIds, 14);
+    const symImporters = querySymbolImporters(store, repoRoot, symHit, 10);
+    const importerLines =
+      symImporters.length > 0
+        ? [`- ${symHit.rel_path}::${symHit.name} <- ${symImporters.map((i) => `${i.rel_path}:${i.line}`).join(', ')}`]
+        : [];
+    const directCallerLines =
+      symCallers.length > 0
+        ? [
+            ...symCallers.slice(0, 12).map((c) => formatSymbolCallerLine(c, symHit.name)),
+            ...(totalSymCallers > 12 ? [`... +${totalSymCallers - 12} more callers`] : []),
+          ]
+        : symImporters.length > 0
+          ? symImporters.map((i) => `- ${i.rel_path}:${i.line} [imports ${symHit.name}]`)
+          : queryDirectCallers(store, fileId).map((c) => `- ${c.rel_path} [${c.kind}]`);
+
+    const flowOps = querySymbolCallees(store, symHit, expandedSymIds, 12);
     const entityOps = flowOps.filter((o) => o.kind === 'queries_entity' || o.kind === 'mutates_entity');
     const callOps = flowOps.filter((o) => o.kind !== 'queries_entity' && o.kind !== 'mutates_entity');
+    const expPh = expandedSymIds.map(() => '?').join(',');
     const loopIos = store.db
       .prepare(
         `SELECT line, io_kind, snippet FROM loop_io_sites
-         WHERE symbol_id = ? OR file_id = ? ORDER BY line LIMIT 4`,
+         WHERE symbol_id IN (${expPh}) OR (file_id = ? AND line BETWEEN ? AND ?)
+         ORDER BY line LIMIT 4`,
       )
-      .all(symId, fileId) as Array<{ line: number; io_kind: string; snippet: string }>;
+      .all(...expandedSymIds, fileId, Number(symHit.start_line), Number(symHit.end_line)) as Array<{
+      line: number;
+      io_kind: string;
+      snippet: string;
+    }>;
     const whyDocs = queryWhyDocs(store, [fileId], [symHit.name], [], 5, 110);
     const linkedTests = queryLinkedTests(store, [fileId], [symHit.rel_path], [symHit.name], [], 3);
     const isFrontier = maxBytes >= 6000;
@@ -2582,20 +2918,46 @@ export function queryAuto(
         // omit source on read failure
       }
     }
-    const callerSnippets = isFrontier ? readCallerSnippets(store, repoRoot, fileId, 3) : [];
+    const callerSnippets = isFrontier
+      ? symCallers.length > 0
+        ? readSymbolCallerSnippets(repoRoot, symCallers, 4)
+        : symImporters.length > 0
+          ? readSymbolCallerSnippets(
+              repoRoot,
+              symImporters.map((i) => ({
+                rel_path: i.rel_path,
+                layer: 'core',
+                line: i.line,
+                kind: 'imports',
+                to_fqn: symHit.name,
+                confidence: 'import_scope',
+                target_sym: symHit.name,
+                caller_name: null,
+              })),
+              4,
+            )
+          : readCallerSnippets(store, repoRoot, fileId, 3)
+      : [];
     const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot, whyDocs, 2, 18) : [];
     const recentGit = isFrontier ? readRecentGitCommits(repoRoot, symHit.rel_path, 4) : [];
+    const compactSig = symHit.signature.replace(/\s+/g, ' ').trim();
     return packCardSections(
       `# Besra Auto: ${symHit.name} (${symHit.kind} @ ${symHit.rel_path}:${symHit.start_line}-${symHit.end_line})`,
       [
-        { heading: 'Definition', priority: 1, minLines: 1, lines: [`- \`${symHit.signature}\``] },
+        { heading: 'Definition', priority: 1, minLines: 1, lines: [`- \`${compactSig}\``] },
         {
           heading: 'Loop-I/O Warnings',
           priority: 1,
           minLines: loopIos.length,
           lines: loopIos.map((l) => `- [LOOP_IO:${l.io_kind}] L${l.line} ${l.snippet}`),
         },
-        { heading: 'Direct Callers', priority: 1, minLines: Math.min(callers.length, 3), lines: callers.map((c) => `- ${c.rel_path} [${c.kind}]`) },
+        {
+          heading: totalSymCallers > 0 ? `Direct Callers (${totalSymCallers})` : 'Direct Callers',
+          priority: 1,
+          minLines: Math.min(directCallerLines.length, 4),
+          lines: directCallerLines,
+        },
+        { heading: 'Symbol Importers', priority: 2, minLines: importerLines.length > 0 ? 1 : 0, lines: importerLines },
         { heading: 'Caller Snippets', priority: 2, minLines: 0, lines: callerSnippets },
         {
           heading: 'Entity Reads/Writes',
@@ -2606,8 +2968,8 @@ export function queryAuto(
         {
           heading: 'Callees',
           priority: 2,
-          minLines: 0,
-          lines: callOps.map((c) => `- ${c.kind} -> ${c.target_file ?? c.to_fqn} (L${c.line})`),
+          minLines: Math.min(callOps.length, 3),
+          lines: callOps.map((c) => formatCalleeLine(c, false)),
         },
         { heading: 'Why / Docs', priority: 2, minLines: Math.min(whyDocs.length, 3), lines: whyDocs },
         { heading: 'Doc Excerpts', priority: 2, minLines: 0, lines: docExcerpts },

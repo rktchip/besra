@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import ts from 'typescript';
+import type ts from 'typescript';
+import { getTs } from './lazy-ts.js';
 import { isIgnoredRelPath, normalizeRepoRoot } from './paths.js';
 
 export interface CompilerReferenceHit {
@@ -51,6 +52,7 @@ function evictExpiredServices(): void {
 }
 
 function getOrCreateTsService(repoRoot: string): CachedTsService | null {
+  const ts = getTs();
   evictExpiredServices();
   const tsconfigPath = path.join(repoRoot, 'tsconfig.json');
   if (!fs.existsSync(tsconfigPath)) return null;

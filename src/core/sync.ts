@@ -303,11 +303,95 @@ const BATCH_SKIP_LANGS = new Set<SupportedLang>([
   'powershell',
 ]);
 
+const PY_TYPE_CHECKING_IF_RE = /^([ \t]*)if\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?TYPE_CHECKING\b[^#]*:/;
+
+/**
+ * Returns 1-based line numbers inside Python `if TYPE_CHECKING:` / `if t.TYPE_CHECKING:` blocks
+ * so type-only imports are tagged `confidence = 'type_only'` and excluded from runtime cycles.
+ */
+function findPythonTypeCheckingLines(source: string): Set<number> {
+  const out = new Set<number>();
+  if (!source.includes('TYPE_CHECKING')) return out;
+  const lines = source.split(/\r?\n/);
+  let inBlock = false;
+  let blockIndent = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      if (inBlock) out.add(i + 1);
+      continue;
+    }
+    const indent = raw.length - raw.trimStart().length;
+    if (inBlock) {
+      if (indent > blockIndent) {
+        out.add(i + 1);
+        continue;
+      }
+      inBlock = false;
+      blockIndent = -1;
+    }
+    const m = PY_TYPE_CHECKING_IF_RE.exec(raw);
+    if (m) {
+      inBlock = true;
+      blockIndent = (m[1] ?? '').length;
+      out.add(i + 1);
+    }
+  }
+  return out;
+}
+
+const SELF_CHAIN_NOISE_ATTRS = new Set(['self', 'this', 'super', 'cls', 'obj', 'item', 'node', 'res', 'ret', 'val', 'tmp', 'ctx', 'req', 'app', 'data', 'list', 'dict', 'set', 'map', 'str', 'int']);
+
+/**
+ * For chained attribute calls like `self.inventory.add_child(...)` or `this.controller.step(...)`,
+ * enriches bare unqualified call edges (`add_child`) with the immediate receiver attribute (`inventory.add_child`)
+ * so cross-file receiver-stem resolution binds them to `InventoryData::add_child` / `AgentController::step`.
+ */
+function enrichSelfAttrCallReceivers(record: ExtractedFileRecord, source: string): void {
+  if (!source.includes('self.') && !source.includes('this.')) return;
+  let lines: string[] | null = null;
+  for (const edge of record.edges) {
+    if (edge.kind !== 'calls') continue;
+    const fn = edge.toFqn;
+    if (!fn || fn.includes('.') || fn.includes(':') || fn.includes('/') || edge.line < 1) continue;
+    if (!lines) lines = source.split(/\r?\n/);
+    const lineText = lines[edge.line - 1];
+    if (!lineText) continue;
+    const needle = `.${fn}(`;
+    const idx = lineText.indexOf(needle);
+    if (idx <= 5) continue;
+    // Scan backwards from `idx` for `(self|this).<attr>`
+    let start = idx - 1;
+    while (start >= 0 && /[A-Za-z0-9_]/.test(lineText[start]!)) start--;
+    const attr = lineText.slice(start + 1, idx);
+    if (attr.length < 3) continue;
+    const before = lineText.slice(Math.max(0, start - 5), start + 1);
+    if (!before.endsWith('self.') && !before.endsWith('this.')) continue;
+    const cleanAttr = attr.replace(/^_+/, '').toLowerCase();
+    if (cleanAttr.length < 3 || SELF_CHAIN_NOISE_ATTRS.has(cleanAttr)) continue;
+    edge.toFqn = `${attr}.${fn}`;
+  }
+}
+
 function applyCommonFilePostPass(
   record: ExtractedFileRecord,
   lang: SupportedLang,
   source: string,
 ): ExtractedFileRecord {
+  if (lang === 'python' && source.includes('TYPE_CHECKING')) {
+    const tcLines = findPythonTypeCheckingLines(source);
+    if (tcLines.size > 0) {
+      for (const edge of record.edges) {
+        if (edge.kind === 'imports' && tcLines.has(edge.line)) {
+          edge.confidence = 'type_only';
+        }
+      }
+    }
+  }
+  if (lang === 'python' || lang === 'ts' || lang === 'js') {
+    enrichSelfAttrCallReceivers(record, source);
+  }
   if (lang !== 'markdown' && lang !== 'openapi' && lang !== 'graphql' && lang !== 'manifest') {
     const tags = extractInlineDocTags(source);
     for (const tag of tags) {
