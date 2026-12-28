@@ -34,7 +34,7 @@ export function splitIdentifierTokens(raw: string, maxChars = 3072): string {
 const NOISE_CALL_PREFIXES: readonly string[] = [
   'std::', 'cuda', 'cublas', 'cudnn', 'nccl', 'nvtx', 'JSON.', 'Math.', 'Object.', 'Array.',
   'Number.', 'String.', 'Promise.', 'Date.', 'timezone.', 'datetime.', 're.', 'logging.',
-  'logger.', 'console.', 'Vec::', 'String::', 'Option::', 'Result::', 'Box::',
+  'logger.', 'pytest.', 'unittest.', 'console.', 'Vec::', 'String::', 'Option::', 'Result::', 'Box::',
   'Arc::', 'Rc::', 'HashMap::', 'HashSet::', 'BTreeMap::', 'BTreeSet::', 'Path::', 'PathBuf::',
   'fs::', 'std::fs::', 'Yii.', 'Yii::',
 ];
@@ -73,6 +73,7 @@ const NOISE_CALL_TARGETS = new Set<string>([
   'useState', 'useEffect', 'useMemo', 'useCallback', 'useRef', 'useContext',
   'strip', 'lstrip', 'rstrip', 'startswith', 'endswith', 'lower', 'upper',
   'sorted', 'super', 'sum', 'import',
+  'MagicMock', 'Mock', 'AsyncMock', 'patch', 'getLogger', 'open', 'read', 'items',
 ]);
 
 export interface StoredFileStat {
@@ -912,7 +913,12 @@ export class BesraStore {
             const srcLang = fileLangById.get(fromFid) ?? '';
             const restrictLang = isSameLangEdgeKind(e.kind) && !isCrossLangSeamTarget(rawTarget);
             const srcFam = restrictLang ? langFamily(srcLang) : '';
-            const fqnHits = getFqnHits(rawTarget);
+            let fqnHits = getFqnHits(rawTarget);
+            if (fqnHits.length === 0 && e.kind === 'imports' && rawTarget.includes('.')) {
+              const lastDot = rawTarget.lastIndexOf('.');
+              const jvmFqn = `${rawTarget.slice(0, lastDot)}::${rawTarget.slice(lastDot + 1)}`;
+              fqnHits = getFqnHits(jvmFqn);
+            }
             const compatFqn =
               restrictLang && srcFam ? fqnHits.filter((h) => langFamily(h.lang) === srcFam) : fqnHits;
             if (compatFqn.length > 0) {

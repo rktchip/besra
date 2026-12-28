@@ -36,8 +36,10 @@ const TREE_SKIP_DIRS = new Set([
   '.gemini',
   '.claude',
   '.codex',
+  '.tectum',
   '.windsurf',
   'node_modules',
+  'third_party',
   '.next',
   '.nuxt',
   '.vercel',
@@ -176,7 +178,11 @@ function readTopLevelTree(repoRoot: string, maxEntries = 24): string {
       continue;
     }
     if (e.isDirectory()) {
-      if (TREE_SKIP_DIRS.has(e.name) || /\.(?:archive|bak|backup|old)$/i.test(e.name)) continue;
+      if (
+        TREE_SKIP_DIRS.has(e.name) ||
+        /\.(?:archive|bak|backup|old)$/i.test(e.name) ||
+        /^(?:cmake-)?build-[a-z0-9._-]+$/i.test(e.name)
+      ) continue;
       dirs.push(`${e.name}/`);
     } else if (e.isFile()) {
       if (TREE_SKIP_FILES.has(e.name)) continue;

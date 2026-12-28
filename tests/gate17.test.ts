@@ -324,4 +324,60 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(mixed.text.includes('## Query 3 [glob]'), mixed.text);
     assert.ok(mixed.text.includes('bridge.ps1'), mixed.text);
   });
+
+  it('v0.3.3: ignores build-* / third_party / .tectum, suppresses C++20 [[nodiscard]] false parse_error, and resolves Kotlin dotted imports to :: FQNs', async () => {
+    const repo = mkTmp('besra-g17-v033-');
+    const dataDir = mkTmp('besra-g17-v033-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'build-ninja-120a'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'third_party/nlohmann'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.tectum'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'app/src/main/java/com/demo/core'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'app/src/main/java/com/demo/ui'), { recursive: true });
+
+    fs.writeFileSync(path.join(repo, 'build-ninja-120a/gen.cpp'), 'int gen() { return 0; }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'third_party/nlohmann/json.hpp'), 'struct Json {};\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.tectum/cache.ts'), 'export const c = 1;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'src/binder.h'),
+      [
+        '#pragma once',
+        'class Binder {',
+        'public:',
+        '  [[nodiscard]] int count() const noexcept { return 1; }',
+        '  [[nodiscard]] bool contains(int x = {}) const;',
+        '};',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'app/src/main/java/com/demo/core/TagProbe.kt'),
+      'package com.demo.core\ndata class TagReport(val uid: String)\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'app/src/main/java/com/demo/ui/Screen.kt'),
+      'package com.demo.ui\nimport com.demo.core.TagReport\nclass Screen { fun show(r: TagReport) = r.uid }\n',
+      'utf8',
+    );
+
+    const walked = walkRepoSourceFiles(repo);
+    assert.ok(!walked.some((f) => f.startsWith('build-ninja-120a/')), walked.join(','));
+    assert.ok(!walked.some((f) => f.startsWith('third_party/')), walked.join(','));
+    assert.ok(!walked.some((f) => f.startsWith('.tectum/')), walked.join(','));
+
+    await ensureRepoSynced(repo, { fastKernel: true, env });
+    const store = openRepoStore(repo, { env });
+    const binderRow = store.db
+      .prepare("SELECT parse_error FROM files WHERE rel_path = 'src/binder.h'")
+      .get() as { parse_error: string | null } | undefined;
+    assert.equal(binderRow?.parse_error, null, `unexpected C++20 parse_error: ${binderRow?.parse_error}`);
+
+    const ktImp = store.db
+      .prepare("SELECT dst.rel_path FROM edges e JOIN files src ON src.id = e.from_file_id JOIN files dst ON dst.id = e.to_file_id WHERE src.rel_path LIKE '%Screen.kt' AND e.kind = 'imports'")
+      .get() as { rel_path: string } | undefined;
+    assert.equal(ktImp?.rel_path, 'app/src/main/java/com/demo/core/TagProbe.kt');
+    store.close();
+  });
 });

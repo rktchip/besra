@@ -64,11 +64,13 @@ const GENERATED_GRAMMAR_RE = /grammars\/[^/]+\/(?:parser|scanner)\.c$/;
 const OVERSIZED_FILE_BYTES = 1024 * 1024;
 
 const IGNORED_DIR_SUFFIX_RE = /\.(?:archive|bak|backup|old)$/i;
+const IGNORED_DIR_PREFIX_RE = /^(?:cmake-)?build-[a-z0-9._-]+$/i;
 
 export const DEFAULT_IGNORE_DIRS: ReadonlySet<string> = new Set([
   '.git',
   'node_modules',
   'vendor',
+  'third_party',
   'dist',
   'build',
   '.gradle',
@@ -87,6 +89,8 @@ export const DEFAULT_IGNORE_DIRS: ReadonlySet<string> = new Set([
   '.agents',
   '.cursor',
   '.claude',
+  '.codex',
+  '.tectum',
   '.windsurf',
   '.gemini',
   '.cache',
@@ -299,7 +303,7 @@ export function isAllowedDocPath(relPath: string): boolean {
   const parts = posix.split('/');
   for (let i = 0; i < parts.length - 1; i++) {
     const seg = parts[i]!;
-    if (DEFAULT_IGNORE_DIRS.has(seg) || IGNORED_DIR_SUFFIX_RE.test(seg)) return false;
+    if (DEFAULT_IGNORE_DIRS.has(seg) || IGNORED_DIR_SUFFIX_RE.test(seg) || IGNORED_DIR_PREFIX_RE.test(seg)) return false;
   }
   const base = parts[parts.length - 1]!.toLowerCase();
   if (SKIPPED_DOC_BASENAMES.has(base) || base.startsWith('license')) return false;
@@ -315,7 +319,7 @@ export function isIgnoredRelPath(relPath: string, extraIgnores: readonly string[
   const parts = posix.split('/');
   for (let i = 0; i < parts.length; i++) {
     const seg = parts[i]!;
-    if (DEFAULT_IGNORE_DIRS.has(seg) || IGNORED_DIR_SUFFIX_RE.test(seg)) return true;
+    if (DEFAULT_IGNORE_DIRS.has(seg) || IGNORED_DIR_SUFFIX_RE.test(seg) || IGNORED_DIR_PREFIX_RE.test(seg)) return true;
   }
   for (const raw of extraIgnores) {
     const pat = raw.trim().replaceAll('\\', '/').replace(/^\.\//, '');
@@ -396,7 +400,12 @@ export function walkRepoSourceFiles(
       const name = entry.name;
       const rel = relPrefix ? `${relPrefix}/${name}` : name;
       if (entry.isDirectory()) {
-        if (DEFAULT_IGNORE_DIRS.has(name) || IGNORED_DIR_SUFFIX_RE.test(name) || isIgnoredRelPath(rel, extraIgnores)) continue;
+        if (
+          DEFAULT_IGNORE_DIRS.has(name) ||
+          IGNORED_DIR_SUFFIX_RE.test(name) ||
+          IGNORED_DIR_PREFIX_RE.test(name) ||
+          isIgnoredRelPath(rel, extraIgnores)
+        ) continue;
         visit(path.join(dir, name), rel);
       } else if (entry.isFile()) {
         if (isIgnoredRelPath(rel, extraIgnores)) continue;

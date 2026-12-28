@@ -207,6 +207,34 @@ function collectCppBodySignals(
   }
 }
 
+function isOnlyCppModernOrCudaErrors(root: SyntaxNode, source: string): boolean {
+  const lines = source.split(/\r?\n/);
+  const modernRe =
+    /\[\[\s*(?:nodiscard|maybe_unused|deprecated|likely|unlikely|no_unique_address|fallthrough|noreturn|gnu::|clang::|msvc::)[^\]]*\]\]|\b(?:requires|concept|consteval|constinit|co_await|co_return|co_yield|__global__|__device__|__host__|__shared__|__launch_bounds__|__forceinline__|__restrict__)\b|<<<|=\s*\{\s*\}/;
+  let sawError = false;
+  let allModern = true;
+  const stack: SyntaxNode[] = [root];
+  while (stack.length > 0 && allModern) {
+    const node = stack.pop()!;
+    if (node.type === 'ERROR' || node.isMissing) {
+      sawError = true;
+      const row = node.startPosition.row;
+      const windowText = lines.slice(Math.max(0, row - 2), Math.min(lines.length, row + 3)).join('\n');
+      if (!modernRe.test(windowText) && !modernRe.test(node.parent?.text ?? '')) {
+        allModern = false;
+      }
+      continue;
+    }
+    if (node.hasError) {
+      for (let i = node.childCount - 1; i >= 0; i--) {
+        const c = node.child(i);
+        if (c) stack.push(c);
+      }
+    }
+  }
+  return sawError && allModern;
+}
+
 export async function extractCppFile(
   repoRoot: string,
   relPath: string,
@@ -228,9 +256,11 @@ export async function extractCppFile(
     const root = parsed.tree.rootNode;
     if (root.hasError) {
       const isCudaSyntax = /\.(?:cu|cuh)$/i.test(relPath) || /<<<|__global__|__device__|__host__/.test(source);
-      parseError = isCudaSyntax
-        ? `partial: ${grammarId.toUpperCase()} parser hit CUDA syntax in ${relPath}.`
-        : `${grammarId.toUpperCase()} syntax error detected by tree-sitter WASM parser.`;
+      if (isCudaSyntax) {
+        parseError = `partial: ${grammarId.toUpperCase()} parser hit CUDA syntax in ${relPath}.`;
+      } else if (!isOnlyCppModernOrCudaErrors(root, source)) {
+        parseError = `${grammarId.toUpperCase()} syntax error detected by tree-sitter WASM parser.`;
+      }
     }
 
     const stack: Array<{ node: SyntaxNode; nsPrefix: string; ownerType?: string }> = [

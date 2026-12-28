@@ -105,7 +105,7 @@ export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: numb
     l.loc += Number(f.loc);
     layerMap.set(f.layer, l);
     langMap.set(f.lang, (langMap.get(f.lang) ?? 0) + 1);
-    if (f.parse_error) {
+    if (f.parse_error && !f.parse_error.startsWith('partial:')) {
       parseErrors++;
       parseErrByLang.set(f.lang, (parseErrByLang.get(f.lang) ?? 0) + 1);
     }

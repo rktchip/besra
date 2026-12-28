@@ -937,6 +937,19 @@ function buildRecordFromNativeResult(
     snippet: h.snippet,
   }));
 
+  let effectiveParseError: string | null = rich.parseError ?? null;
+  if (
+    effectiveParseError &&
+    !effectiveParseError.startsWith('partial:') &&
+    (lang === 'c' || lang === 'cpp') &&
+    symbols.length > 0 &&
+    /\[\[\s*(?:nodiscard|maybe_unused|deprecated|likely|unlikely|no_unique_address|fallthrough|noreturn|gnu::|clang::|msvc::)[^\]]*\]\]|\b(?:requires|concept|consteval|constinit|co_await|co_return|co_yield)\b/.test(
+      source,
+    )
+  ) {
+    effectiveParseError = null;
+  }
+
   return {
     relPath,
     lang,
@@ -945,7 +958,7 @@ function buildRecordFromNativeResult(
     contentHash: rich.contentHash ?? sha1Hex(source),
     loc: rich.loc ?? countLines(source),
     layer: inferLayer(relPath),
-    parseError: rich.parseError ?? null,
+    parseError: effectiveParseError,
     symbols,
     edges,
     entities,
