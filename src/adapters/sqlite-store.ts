@@ -883,14 +883,7 @@ export class BesraStore {
       }
       const importScope = buildImportScope();
       const ph = dirtyFileIds.map(() => '?').join(',');
-      const edges = this.db
-        .prepare(
-          `SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id, confidence
-           FROM edges
-           WHERE kind NOT IN ('queries_entity', 'mutates_entity')
-             AND (from_file_id IN (${ph}) OR to_file_id IN (${ph}) OR to_file_id IS NULL)`,
-        )
-        .all(...dirtyFileIds, ...dirtyFileIds) as Array<{
+      type EdgeRow = {
         id: number;
         from_file_id: number;
         to_fqn: string;
@@ -898,15 +891,56 @@ export class BesraStore {
         to_file_id: number | null;
         to_symbol_id: number | null;
         confidence: string;
-      }>;
+      };
+      const directEdges = this.db
+        .prepare(
+          `SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id, confidence
+           FROM edges
+           WHERE kind NOT IN ('queries_entity', 'mutates_entity')
+             AND (from_file_id IN (${ph}) OR to_file_id IN (${ph}))`,
+        )
+        .all(...dirtyFileIds, ...dirtyFileIds) as EdgeRow[];
+
+      // Only pull unresolved (`to_file_id IS NULL`) edges from untouched files if their
+      // `to_fqn` can actually match a dirty file path or dirty symbol (uses idx_edges_to_fqn).
+      const dirtyTargetSet = new Set<string>();
+      for (const r of this.db.prepare(`SELECT rel_path FROM files WHERE id IN (${ph})`).all(...dirtyFileIds) as Array<{ rel_path: string }>) {
+        dirtyTargetSet.add(r.rel_path);
+      }
+      for (const r of this.db.prepare(`SELECT name, fqn FROM symbols WHERE file_id IN (${ph})`).all(...dirtyFileIds) as Array<{ name: string; fqn: string }>) {
+        if (r.name) dirtyTargetSet.add(r.name);
+        if (r.fqn) dirtyTargetSet.add(r.fqn);
+      }
+      const seenEdgeIds = new Set<number>(directEdges.map((e) => Number(e.id)));
+      const edges: EdgeRow[] = [...directEdges];
+      const dirtyTargets = [...dirtyTargetSet];
+      if (dirtyTargets.length > 0 && dirtyTargets.length <= 1200) {
+        for (let i = 0; i < dirtyTargets.length; i += 400) {
+          const chunk = dirtyTargets.slice(i, i + 400);
+          const tph = chunk.map(() => '?').join(',');
+          const newlyLinkable = this.db
+            .prepare(
+              `SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id, confidence
+               FROM edges
+               WHERE to_file_id IS NULL
+                 AND kind NOT IN ('queries_entity', 'mutates_entity')
+                 AND to_fqn IN (${tph})`,
+            )
+            .all(...chunk) as EdgeRow[];
+          for (const e of newlyLinkable) {
+            const eid = Number(e.id);
+            if (!seenEdgeIds.has(eid)) {
+              seenEdgeIds.add(eid);
+              edges.push(e);
+            }
+          }
+        }
+      }
       if (edges.length === 0) return;
 
       const fileStmt = this.db.prepare('SELECT id FROM files WHERE rel_path = ?');
       const symFqnStmt = this.db.prepare(
         'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.fqn = ? LIMIT 8',
-      );
-      const symSuffixStmt = this.db.prepare(
-        'SELECT s.id, s.file_id, f.lang FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.fqn LIKE ? OR s.fqn LIKE ? LIMIT 12',
       );
       const symNameStmt = this.db.prepare(
         'SELECT s.id, s.file_id, s.fqn, f.lang, f.layer FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? LIMIT 64',
@@ -931,21 +965,26 @@ export class BesraStore {
         fqnCache.set(fqn, hits);
         return hits;
       };
+      const nameHitsCache = new Map<string, Array<{ id: number; fileId: number; fqn: string; lang: string; layer: string; normCls: string }>>();
+      const getNameHits = (name: string): Array<{ id: number; fileId: number; fqn: string; lang: string; layer: string; normCls: string }> => {
+        if (nameHitsCache.has(name)) return nameHitsCache.get(name)!;
+        const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number; fqn: string; lang: string; layer: string }>;
+        const hits = rows.map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), fqn: r.fqn, lang: r.lang, layer: r.layer, normCls: extractNormClass(r.fqn) }));
+        nameHitsCache.set(name, hits);
+        return hits;
+      };
       const suffixCache = new Map<string, Array<{ id: number; fileId: number; lang: string }>>();
       const getSuffixHits = (qual: string): Array<{ id: number; fileId: number; lang: string }> => {
         if (suffixCache.has(qual)) return suffixCache.get(qual)!;
+        const sep = qual.indexOf('::');
+        const methodPart = sep >= 0 ? qual.slice(sep + 2) : qual;
         const dotted = qual.replace('::', '.');
-        const rows = symSuffixStmt.all(`%${qual}`, `%${dotted}`) as Array<{ id: number; file_id: number; lang: string }>;
-        const hits = rows.map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), lang: r.lang }));
+        // Uses idx_symbols_name instead of unindexed `fqn LIKE '%...'` full-table scan.
+        const hits = getNameHits(methodPart)
+          .filter((r) => r.fqn.endsWith(qual) || r.fqn.endsWith(dotted))
+          .slice(0, 12)
+          .map((r) => ({ id: r.id, fileId: r.fileId, lang: r.lang }));
         suffixCache.set(qual, hits);
-        return hits;
-      };
-      const nameHitsCache = new Map<string, Array<{ id: number; fileId: number; lang: string; layer: string; normCls: string }>>();
-      const getNameHits = (name: string): Array<{ id: number; fileId: number; lang: string; layer: string; normCls: string }> => {
-        if (nameHitsCache.has(name)) return nameHitsCache.get(name)!;
-        const rows = symNameStmt.all(name) as Array<{ id: number; file_id: number; fqn: string; lang: string; layer: string }>;
-        const hits = rows.map((r) => ({ id: Number(r.id), fileId: Number(r.file_id), lang: r.lang, layer: r.layer, normCls: extractNormClass(r.fqn) }));
-        nameHitsCache.set(name, hits);
         return hits;
       };
       const nameInFileCache = new Map<string, number | null>();

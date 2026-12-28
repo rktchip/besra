@@ -54,12 +54,62 @@ function makeUndoId(): string {
   return `${stamp}-${rand}`;
 }
 
+function normalizeEditEntries(items: unknown[]): BesraFileEdit[] {
+  const out: BesraFileEdit[] = [];
+  const byPath = new Map<string, BesraFileEdit>();
+  for (const rawItem of items) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<string, unknown>;
+    const filePath = typeof item.path === 'string' ? item.path : '';
+    const isFlatHunk =
+      !Array.isArray(item.hunks) &&
+      item.create === undefined &&
+      (typeof item.replacement === 'string' || typeof item.target === 'string' || typeof item.startLine === 'number');
+    if (isFlatHunk && filePath) {
+      const hunk: BesraEditHunk = {
+        ...(typeof item.target === 'string' ? { target: item.target } : {}),
+        ...(typeof item.startLine === 'number' ? { startLine: item.startLine } : {}),
+        ...(typeof item.endLine === 'number' ? { endLine: item.endLine } : {}),
+        ...(typeof item.firstLine === 'string' ? { firstLine: item.firstLine } : {}),
+        ...(typeof item.lastLine === 'string' ? { lastLine: item.lastLine } : {}),
+        ...(typeof item.replaceAll === 'boolean' ? { replaceAll: item.replaceAll } : {}),
+        replacement: typeof item.replacement === 'string' ? item.replacement : '',
+      };
+      const existing = byPath.get(filePath);
+      if (existing && existing.hunks) {
+        existing.hunks.push(hunk);
+      } else {
+        const entry: BesraFileEdit = { path: filePath, hunks: [hunk] };
+        byPath.set(filePath, entry);
+        out.push(entry);
+      }
+    } else {
+      const entry = rawItem as BesraFileEdit;
+      if (entry.path && Array.isArray(entry.hunks) && byPath.has(entry.path)) {
+        const existing = byPath.get(entry.path)!;
+        if (existing.hunks) {
+          existing.hunks.push(...entry.hunks);
+          continue;
+        }
+      }
+      if (entry.path && Array.isArray(entry.hunks)) {
+        const cloned: BesraFileEdit = { ...entry, hunks: [...entry.hunks] };
+        byPath.set(entry.path, cloned);
+        out.push(cloned);
+      } else {
+        out.push(entry);
+      }
+    }
+  }
+  return out;
+}
+
 function parseEditEntries(raw: BesraApplyEditsInput['edits']): BesraFileEdit[] | null {
-  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw)) return normalizeEditEntries(raw);
   if (typeof raw === 'string') {
     try {
       const parsed = JSON.parse(raw) as unknown;
-      return Array.isArray(parsed) ? (parsed as BesraFileEdit[]) : null;
+      return Array.isArray(parsed) ? normalizeEditEntries(parsed) : null;
     } catch {
       return null;
     }

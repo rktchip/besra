@@ -669,4 +669,25 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(signCard.text.includes('web/handler.ts:2'), `missing TS signToken caller: ${signCard.text}`);
     store.close();
   });
+
+  it('v0.4.2: accepts flat hunk objects in apply_edits and merges repeated paths cleanly', async () => {
+    const repo = mkTmp('besra-g17-v042-');
+    const dataDir = mkTmp('besra-g17-v042-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.writeFileSync(path.join(repo, 'a.py'), 'def foo():\n    return 1\n\ndef bar():\n    return 2\n', 'utf8');
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+    const res = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: [
+          { path: 'a.py', target: 'return 1', replacement: 'return 10' } as unknown as never,
+          { path: 'a.py', target: 'return 2', replacement: 'return 20' } as unknown as never,
+        ],
+      },
+      { env },
+    );
+    assert.equal(res.isError, false, res.text);
+    const updated = fs.readFileSync(path.join(repo, 'a.py'), 'utf8');
+    assert.ok(updated.includes('return 10') && updated.includes('return 20'), updated);
+  });
 });
