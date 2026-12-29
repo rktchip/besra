@@ -421,6 +421,37 @@ export async function runBasicArchCheck(
   };
 }
 
+const PY_ENV_CACHE_KEY = 'py_env_unavail_v1';
+const PY_ENV_CACHE_TTL_MS = 86_400_000;
+
+function computePyEnvFingerprint(repoRoot: string, cmdStr: string): string {
+  const binMatch = /^("[^"]+"|\S+(?:\s+-m\s+pytest)?)/.exec(cmdStr.trim());
+  const bin = binMatch?.[1] ?? findPytestBin(repoRoot) ?? 'pytest';
+  const markers = ['.venv', 'venv', 'pyproject.toml', 'requirements.txt', 'setup.cfg', 'poetry.lock', 'uv.lock'];
+  const parts = [`bin=${bin}`];
+  for (const rel of markers) {
+    const abs = path.join(repoRoot, rel);
+    try {
+      const st = fs.statSync(abs);
+      parts.push(`${rel}:${Math.trunc(st.mtimeMs)}:${st.size}`);
+    } catch {
+      // missing marker
+    }
+  }
+  return parts.join('|');
+}
+
+function areAllModulesExternal(cwd: string, mods: readonly string[]): boolean {
+  return (
+    mods.length > 0 &&
+    mods.every((mod) =>
+      [mod, `${mod}.py`, `src/${mod}`, `src/${mod}.py`, `lib/${mod}`, `lib/${mod}.py`].every(
+        (rel) => !fs.existsSync(path.join(cwd, rel)),
+      ),
+    )
+  );
+}
+
 export async function runChecksTool(
   input: BesraRunChecksInput,
   opts?: {
@@ -488,55 +519,118 @@ export async function runChecksTool(
     const strippedCommands: CheckCommandSpec[] = effectiveCommands
       .filter((c): c is BesraCheckCommandSpec & { command: string } => typeof c.command === 'string' && c.command.length > 0)
       .map(({ raw: _raw, cmd: _cmd, run: _run, shell: _shell, command, ...rest }) => ({ ...rest, command }));
-    const res = await runChecks({
-      cwd,
-      commands: strippedCommands,
-      concurrency: input.concurrency,
-      timeoutSec: effectiveTimeout,
-      outputMode: input.outputMode ?? (anyRaw ? 'full' : 'compact'),
-      maxChars: input.maxChars,
-      failFast: input.failFast,
-    });
-    const cleanText = res.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, '');
-    const isTimeout = /\[TIMEOUT\b|timed out/i.test(cleanText);
-    let hasFailure = res.isError || isTimeout || /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(cleanText);
-    let envFallbackUsed = false;
-
-    // Graceful py_compile fallback when pytest/runtests hits only external/OS ModuleNotFoundError (no assertion failures).
-    const hasRealTestFailure = /(?:^FAILED\s+|===+\s*FAILURES\s*===+|\b[1-9]\d*\s+failed,\s|\b[1-9]\d*\s+failed\s+in\b)/im.test(cleanText);
-    if (
-      hasFailure &&
+    const isPyAffectedOnly =
       Boolean(input.affectedTests) &&
+      !anyRaw &&
       strippedCommands.length > 0 &&
       strippedCommands.every((c) => c.name === 'affected-pytest' || c.name === 'affected-django-tests') &&
-      !hasRealTestFailure &&
-      pyDirtyFiles.length > 0
-    ) {
-      const missingMods = [...new Set([...cleanText.matchAll(/ModuleNotFoundError:\s*No module named ['"]([^'"]+)['"]/g)].map((m) => (m[1] ?? '').split('.')[0]!).filter(Boolean))];
-      const allExternal =
-        missingMods.length > 0 &&
-        missingMods.every((mod) =>
-          [mod, `${mod}.py`, `src/${mod}`, `src/${mod}.py`, `lib/${mod}`, `lib/${mod}.py`].every(
-            (rel) => !fs.existsSync(path.join(cwd, rel)),
-          ),
-        );
-      if (allExternal) {
-        const pySlice = pyDirtyFiles.slice(0, 12);
-        const pcRes = await runChecks({
-          cwd,
-          commands: [{ name: 'fallback-py-compile', command: `python -m py_compile ${pySlice.map((f) => `"${f}"`).join(' ')}` }],
-          timeoutSec: 20,
-          outputMode: 'compact',
-        });
-        const pcFailed = pcRes.isError || /\[FAIL\b/i.test(pcRes.text);
-        if (!pcFailed) {
-          hasFailure = false;
-          envFallbackUsed = true;
-          parts.push(
-            `[affectedTests env-unavailable: pytest skipped (missing external/OS dep: ${missingMods.join(', ')}); fallback py_compile PASS (${pySlice.length} .py file(s))]`,
-          );
-        } else {
-          parts.push(pcRes.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, ''));
+      pyDirtyFiles.length > 0;
+    let pyEnvFp: string | null = null;
+    let hasFailure = false;
+    let envFallbackUsed = false;
+    let cleanText = '';
+    let isTimeout = false;
+
+    if (isPyAffectedOnly) {
+      pyEnvFp = computePyEnvFingerprint(cwd, strippedCommands[0]!.command);
+      try {
+        const store = openRepoStore(cwd, { env: opts?.env });
+        const rawCache = store.getMeta(PY_ENV_CACHE_KEY);
+        if (rawCache) {
+          const parsed = JSON.parse(rawCache) as { fp?: string; missingMods?: string[]; ts?: number };
+          if (
+            parsed.fp === pyEnvFp &&
+            typeof parsed.ts === 'number' &&
+            Date.now() - parsed.ts < PY_ENV_CACHE_TTL_MS &&
+            Array.isArray(parsed.missingMods) &&
+            areAllModulesExternal(cwd, parsed.missingMods)
+          ) {
+            const pySlice = pyDirtyFiles.slice(0, 12);
+            const pcRes = await runChecks({
+              cwd,
+              commands: [{ name: 'fallback-py-compile', command: `python -m py_compile ${pySlice.map((f) => `"${f}"`).join(' ')}` }],
+              timeoutSec: 20,
+              outputMode: 'compact',
+            });
+            const pcFailed = pcRes.isError || /\[FAIL\b/i.test(pcRes.text);
+            envFallbackUsed = true;
+            if (!pcFailed) {
+              hasFailure = false;
+              parts.push(
+                `[affectedTests env-unavailable: pytest skipped (cached missing external/OS dep: ${parsed.missingMods.join(', ')}); fallback py_compile PASS (${pySlice.length} .py file(s))]`,
+              );
+            } else {
+              hasFailure = true;
+              parts.push(pcRes.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, ''));
+            }
+          }
+        }
+      } catch {
+        // ignore cache read errors
+      }
+    }
+
+    if (!envFallbackUsed) {
+      const res = await runChecks({
+        cwd,
+        commands: strippedCommands,
+        concurrency: input.concurrency,
+        timeoutSec: effectiveTimeout,
+        outputMode: input.outputMode ?? (anyRaw ? 'full' : 'compact'),
+        maxChars: input.maxChars,
+        failFast: input.failFast,
+      });
+      cleanText = res.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, '');
+      isTimeout = /\[TIMEOUT\b|timed out/i.test(cleanText);
+      hasFailure = res.isError || isTimeout || /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(cleanText);
+
+      // Graceful py_compile fallback when pytest/runtests hits only external/OS ModuleNotFoundError (no assertion failures).
+      const hasRealTestFailure = /(?:^FAILED\s+|===+\s*FAILURES\s*===+|\b[1-9]\d*\s+failed,\s|\b[1-9]\d*\s+failed\s+in\b)/im.test(cleanText);
+      let sawExternalOnly = false;
+      if (
+        hasFailure &&
+        Boolean(input.affectedTests) &&
+        strippedCommands.length > 0 &&
+        strippedCommands.every((c) => c.name === 'affected-pytest' || c.name === 'affected-django-tests') &&
+        !hasRealTestFailure &&
+        pyDirtyFiles.length > 0
+      ) {
+        const missingMods = [...new Set([...cleanText.matchAll(/ModuleNotFoundError:\s*No module named ['"]([^'"]+)['"]/g)].map((m) => (m[1] ?? '').split('.')[0]!).filter(Boolean))];
+        if (areAllModulesExternal(cwd, missingMods)) {
+          sawExternalOnly = true;
+          const pySlice = pyDirtyFiles.slice(0, 12);
+          const pcRes = await runChecks({
+            cwd,
+            commands: [{ name: 'fallback-py-compile', command: `python -m py_compile ${pySlice.map((f) => `"${f}"`).join(' ')}` }],
+            timeoutSec: 20,
+            outputMode: 'compact',
+          });
+          const pcFailed = pcRes.isError || /\[FAIL\b/i.test(pcRes.text);
+          if (!pcFailed) {
+            hasFailure = false;
+            envFallbackUsed = true;
+            if (isPyAffectedOnly && pyEnvFp) {
+              try {
+                const store = openRepoStore(cwd, { env: opts?.env });
+                store.setMeta(PY_ENV_CACHE_KEY, JSON.stringify({ fp: pyEnvFp, missingMods, ts: Date.now() }));
+              } catch {
+                // ignore cache write errors
+              }
+            }
+            parts.push(
+              `[affectedTests env-unavailable: pytest skipped (missing external/OS dep: ${missingMods.join(', ')}); fallback py_compile PASS (${pySlice.length} .py file(s))]`,
+            );
+          } else {
+            parts.push(pcRes.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, ''));
+          }
+        }
+      }
+      if (isPyAffectedOnly && !sawExternalOnly) {
+        try {
+          const store = openRepoStore(cwd, { env: opts?.env });
+          if (store.getMeta(PY_ENV_CACHE_KEY)) store.setMeta(PY_ENV_CACHE_KEY, '');
+        } catch {
+          // ignore cache clear errors
         }
       }
     }

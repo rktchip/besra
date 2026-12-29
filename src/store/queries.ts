@@ -140,7 +140,48 @@ export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: numb
 
   const manifestLines = formatRuntimeManifestLines(extractRuntimeManifest(repoRoot));
 
-  const { communities, godNodes } = queryCommunitiesAndGodNodes(store, 4, 4);
+  const codeFiles = files.filter((f) => f.layer !== 'test' && f.layer !== 'doc' && f.lang !== 'markdown');
+  const isTinyRepo = codeFiles.length > 0 && codeFiles.length <= 60 && files.length <= 80;
+  let tinyFileLines: string[] = [];
+  if (isTinyRepo) {
+    const fileIds = codeFiles.map((f) => Number(f.id));
+    const symRows = store.db
+      .prepare(
+        `SELECT file_id, name, kind, start_line FROM symbols
+         WHERE file_id IN (${fileIds.map(() => '?').join(',')})
+         ORDER BY file_id,
+           CASE
+             WHEN kind IN ('class', 'struct', 'interface', 'component', 'route', 'trait') THEN 0
+             WHEN kind IN ('function', 'enum', 'type', 'module') THEN 1
+             ELSE 2
+           END,
+           start_line ASC`,
+      )
+      .all(...fileIds) as Array<{ file_id: number; name: string; kind: string; start_line: number }>;
+    const genericNames = new Set(['__init__', 'constructor', 'main']);
+    const grouped = new Map<number, { primary: string[]; generic: string[]; seen: Set<string> }>();
+    for (const r of symRows) {
+      const fid = Number(r.file_id);
+      let g = grouped.get(fid);
+      if (!g) {
+        g = { primary: [], generic: [], seen: new Set() };
+        grouped.set(fid, g);
+      }
+      if (g.seen.has(r.name)) continue;
+      g.seen.add(r.name);
+      if (genericNames.has(r.name)) g.generic.push(r.name);
+      else g.primary.push(r.name);
+    }
+    tinyFileLines = codeFiles.map((f) => {
+      const g = grouped.get(Number(f.id));
+      const syms = g ? [...g.primary, ...g.generic].slice(0, 4) : [];
+      return `- ${f.rel_path} (${f.loc}L)${syms.length > 0 ? `: ${syms.join(', ')}` : ''}`;
+    });
+  }
+
+  const { communities, godNodes } = isTinyRepo
+    ? { communities: [], godNodes: [] }
+    : queryCommunitiesAndGodNodes(store, 4, 4);
   const subsystemLines =
     communities.length >= 2
       ? communities.map((c) => `- ${c.label} (${c.fileCount}f; hub=${c.hub.split('/').pop() ?? c.hub})`)
@@ -180,6 +221,16 @@ export function queryCompact(store: BesraStore, repoRoot: string, maxBytes: numb
       minLines: manifestLines.length > 0 ? 1 : 0,
       lines: manifestLines,
     },
+    ...(isTinyRepo
+      ? [
+          {
+            heading: 'Files & Key Symbols',
+            priority: 2,
+            minLines: Math.min(8, tinyFileLines.length),
+            lines: tinyFileLines,
+          },
+        ]
+      : []),
     {
       heading: 'Subsystems',
       priority: 3,

@@ -90,17 +90,21 @@ const GENERIC_HUB_BASENAMES = new Set([
 ]);
 const DOC_SKIP_RE = /(?:^|\/)(?:readme|contributing|code_of_conduct|security|support|changelog|changes|history|license|third_party_notices|credits|maintainers)\.(?:md|rst|txt)$/i;
 
-function formatHubLabel(relPath: string, fanIn: number): string {
+function formatFileDisplayName(relPath: string): string {
   const clean = relPath.replaceAll('\\', '/');
   const base = path.posix.basename(clean);
   if (GENERIC_HUB_BASENAMES.has(base.toLowerCase())) {
     const dir = path.posix.dirname(clean);
     if (dir && dir !== '.') {
       const parent = path.posix.basename(dir);
-      return `${parent}/${base} (${fanIn})`;
+      return `${parent}/${base}`;
     }
   }
-  return `${base} (${fanIn})`;
+  return base;
+}
+
+function formatHubLabel(relPath: string, fanIn: number): string {
+  return `${formatFileDisplayName(relPath)} (${fanIn})`;
 }
 const TREE_SKIP_FILES = new Set([
   '.mcp.json',
@@ -245,10 +249,10 @@ function readHandoffCompactLine(repoRoot: string): string | null {
 async function readExistingIndexSummary(
   repoRoot: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ summary: string; fileCount: number; docFiles: string[]; hubs: string[]; subprojects: SubprojectInfo[]; savedHead: string | null }> {
+): Promise<{ summary: string; fileCount: number; docFiles: string[]; hubs: string[]; keyFiles: string[]; subprojects: SubprojectInfo[]; savedHead: string | null }> {
   const dbPath = getRepoDbPath(repoRoot, env);
   if (!fs.existsSync(dbPath)) {
-    return { summary: 'not indexed (run besra init or arch_map)', fileCount: 0, docFiles: [], hubs: [], subprojects: [], savedHead: null };
+    return { summary: 'not indexed (run besra init or arch_map)', fileCount: 0, docFiles: [], hubs: [], keyFiles: [], subprojects: [], savedHead: null };
   }
   try {
     const { DatabaseSync } = await import('node:sqlite');
@@ -297,13 +301,25 @@ async function readExistingIndexSummary(
       const nonReadme = allDocs.filter((p) => !/^readme\.md$/i.test(p));
       const docFiles = (substantiveDocs.length > 0 ? substantiveDocs : nonReadme.length > 0 ? nonReadme : allDocs).slice(0, 6);
       const hubs = hubRows.map((h) => formatHubLabel(h.rel_path, h.fan_in));
+      let keyFiles: string[] = [];
+      if (hubs.length === 0 && files > 0 && files <= 80) {
+        const keyRows = db
+          .prepare(
+            `SELECT rel_path, loc FROM files
+             WHERE layer NOT IN ('test', 'doc') AND lang != 'markdown'
+             ORDER BY loc DESC, rel_path ASC
+             LIMIT 6`,
+          )
+          .all() as Array<{ rel_path: string; loc: number }>;
+        keyFiles = keyRows.map((r) => `${formatFileDisplayName(r.rel_path)} (${Number(r.loc)}L)`);
+      }
       const summary = entities > 0 ? `${files} files, ${entities} entities indexed` : `${files} files indexed`;
-      return { summary, fileCount: files, docFiles, hubs, subprojects, savedHead };
+      return { summary, fileCount: files, docFiles, hubs, keyFiles, subprojects, savedHead };
     } finally {
       db.close();
     }
   } catch {
-    return { summary: 'index ready', fileCount: 0, docFiles: [], hubs: [], subprojects: [], savedHead: null };
+    return { summary: 'index ready', fileCount: 0, docFiles: [], hubs: [], keyFiles: [], subprojects: [], savedHead: null };
   }
 }
 
@@ -362,7 +378,7 @@ export async function buildTurnZeroSnapshot(
 ): Promise<string> {
   const env = opts?.env ?? process.env;
   const root = normalizeRepoRoot(workspaceRoot);
-  const { summary: indexSummary, docFiles, hubs, subprojects, savedHead } = await readExistingIndexSummary(root, env);
+  const { summary: indexSummary, docFiles, hubs, keyFiles, subprojects, savedHead } = await readExistingIndexSummary(root, env);
   if (!opts?.disableShadowSync) {
     maybeSpawnShadowSync(root, savedHead, env);
   }
@@ -381,6 +397,9 @@ export async function buildTurnZeroSnapshot(
     middleLines.push(`subprojects: ${nonRootSubs.slice(0, 5).map((s) => `${s.rootRel}(${s.kind})`).join(', ')}`);
   }
   if (hubs.length > 0) middleLines.push(`hubs: ${hubs.slice(0, 4).join(', ')}`);
+  else if (keyFiles.length > 0) {
+    middleLines.push(`key-files: ${keyFiles.slice(0, 6).join(', ')}`);
+  }
   if (docFiles.length > 0) middleLines.push(`docs: ${docFiles.slice(0, 6).join(', ')}`);
   if (manifestLine) middleLines.push(manifestLine);
 

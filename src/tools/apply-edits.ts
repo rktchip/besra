@@ -6,11 +6,11 @@ import { runApplyEdits, type ApplyEditsInput, type FileEdit } from '../adapters/
 import { openRepoStore } from '../adapters/sqlite-store.js';
 import { runArchCheck } from '../checks/engine.js';
 import { checkBesraConfigTamper, findUnreasonedSuppressions } from '../cli/guard.js';
-import { APPLY_EDITS_MAX_BYTES, enforceByteBudget, utf8Bytes } from '../core/budget.js';
+import { APPLY_EDITS_MAX_BYTES, TOOL_HARD_MAX_BYTES, enforceByteBudget, utf8Bytes } from '../core/budget.js';
 import { getUndoDir, isSecretEnvFile, normalizeRepoRoot, resolveSafeRepoPath, toPosixRelPath } from '../core/paths.js';
 import { syncTouchedFiles } from '../core/sync.js';
 import { computeAstRenameHunks } from './ast-rename.js';
-import { detectProjectCheckProviders } from './run-checks.js';
+import { detectProjectCheckProviders, runChecksTool } from './run-checks.js';
 
 export interface BesraEditHunk {
   target?: string;
@@ -35,8 +35,23 @@ export interface BesraFileEdit {
   overwrite?: boolean;
 }
 
-export interface BesraApplyEditsInput extends Omit<ApplyEditsInput, 'edits'> {
+export interface BesraApplyEditsInput extends Omit<ApplyEditsInput, 'edits' | 'verify'> {
   edits: string | BesraFileEdit[];
+  verify?: ApplyEditsInput['verify'] | boolean;
+}
+
+type BesraVerifyMode = 'auto' | 'affectedTests' | 'compile' | 'all' | 'arch';
+
+function parseBesraVerifyMode(rawVerify: unknown): BesraVerifyMode | null {
+  if (rawVerify === true) return 'auto';
+  if (typeof rawVerify !== 'string') return null;
+  const norm = rawVerify.trim().toLowerCase();
+  if (norm === 'auto') return 'auto';
+  if (norm === 'affected' || norm === 'affectedtests') return 'affectedTests';
+  if (norm === 'compile') return 'compile';
+  if (norm === 'compile+affectedtests' || norm === 'affectedtests+compile' || norm === 'all') return 'all';
+  if (norm === 'arch' || norm === 'archcheck') return 'arch';
+  return null;
 }
 
 interface FileSnapshot {
@@ -648,11 +663,13 @@ export async function runApplyEditsTool(
       isError: false,
     };
   }
+  const besraVerifyMode = parseBesraVerifyMode(input.verify);
   const res = await runApplyEdits({
     ...input,
     edits: resolvedEntries ?? (input.edits as ApplyEditsInput['edits']),
     cwd: repoRoot,
     bestEffort: Boolean(input.bestEffort),
+    verify: besraVerifyMode ? undefined : (input.verify as ApplyEditsInput['verify']),
   });
 
   if (res.isError) {
@@ -754,13 +771,36 @@ export async function runApplyEditsTool(
     .map((p) => p.id);
   const testIds = providers.filter((p) => p.kind === 'test').map((p) => p.id);
   const verifyHint =
-    runnableCompileIds.length > 0
+    !besraVerifyMode && runnableCompileIds.length > 0
       ? ` | verify: run_checks({compile:true,affectedTests:true}) [runs ${runnableCompileIds.join('+')}+tests; skip shell]`
-      : testIds.length > 0 || providers.length > 0
+      : !besraVerifyMode && (testIds.length > 0 || providers.length > 0)
         ? ` | verify: run_checks({affectedTests:true}) [runs ${testIds.join('+') || 'tests'}; skip shell]`
         : '';
 
   const footer = `\n[delta] +${totalAdded}/-${totalRemoved} LOC (${touchedRelPaths.length} files) | ${delta}${renameStr}${advisoryStr}${verifyHint} | synced ${syncMs} ms | undo: besra undo ${undoId}`;
+  if (besraVerifyMode) {
+    const runCompile =
+      besraVerifyMode === 'compile' ||
+      besraVerifyMode === 'all' ||
+      (besraVerifyMode === 'auto' && runnableCompileIds.length > 0);
+    const runAffected =
+      besraVerifyMode === 'affectedTests' ||
+      besraVerifyMode === 'all' ||
+      besraVerifyMode === 'auto';
+    const runArch = besraVerifyMode === 'arch' ? { scope: 'changed' as const } : false;
+    const verifyRes = await runChecksTool(
+      { cwd: repoRoot, compile: runCompile, affectedTests: runAffected, archCheck: runArch },
+      { defaultCwd: repoRoot, env: opts?.env },
+    );
+    const verifyBlock = verifyRes.isError
+      ? `\n[verify FAIL (edits kept on disk; undo: besra undo ${undoId})]\n${verifyRes.text}`
+      : `\n[verify PASS]\n${verifyRes.text}`;
+    return {
+      text: enforceByteBudget(`${res.text}${footer}${verifyBlock}`, TOOL_HARD_MAX_BYTES),
+      isError: verifyRes.isError,
+      undoId,
+    };
+  }
   return {
     text: enforceByteBudget(`${res.text}${footer}`, APPLY_EDITS_MAX_BYTES),
     isError: false,

@@ -930,15 +930,15 @@ export async function runPacketStyleQuery(opts: {
     ];
     if (codeHits.length > 0) {
       out.push('### Matched Code Files');
-      const symsByFileId = new Map<number, Array<{ name: string; start_line: number; end_line: number }>>();
+      const symsByFileId = new Map<number, Array<{ name: string; kind: string; signature: string; start_line: number; end_line: number }>>();
       const uniqueFileIds = [...new Set(codeHits.map((c) => Number(c.file_id)))];
       const CHUNK = 200;
       for (let i = 0; i < uniqueFileIds.length; i += CHUNK) {
         const chunk = uniqueFileIds.slice(i, i + CHUNK);
         const ph = chunk.map(() => '?').join(',');
         const rows = store.db
-          .prepare(`SELECT file_id, name, start_line, end_line FROM symbols WHERE file_id IN (${ph}) ORDER BY file_id, start_line`)
-          .all(...chunk) as Array<{ file_id: number; name: string; start_line: number; end_line: number }>;
+          .prepare(`SELECT file_id, name, kind, signature, start_line, end_line FROM symbols WHERE file_id IN (${ph}) ORDER BY file_id, start_line`)
+          .all(...chunk) as Array<{ file_id: number; name: string; kind: string; signature: string; start_line: number; end_line: number }>;
         for (const r of rows) {
           const fid = Number(r.file_id);
           let arr = symsByFileId.get(fid);
@@ -946,14 +946,28 @@ export async function runPacketStyleQuery(opts: {
             arr = [];
             symsByFileId.set(fid, arr);
           }
-          if (arr.length < 3) {
-            arr.push({ name: r.name, start_line: r.start_line, end_line: r.end_line });
-          }
+          arr.push({ name: r.name, kind: r.kind, signature: r.signature, start_line: r.start_line, end_line: r.end_line });
         }
       }
+      const primaryKinds = new Set(['function', 'method', 'class', 'struct', 'interface', 'component', 'route', 'trait']);
       for (const c of codeHits) {
-        const syms = symsByFileId.get(Number(c.file_id)) ?? [];
-        const symSummary = syms.length > 0 ? ` — syms: ${syms.map((s) => `${s.name} [${s.start_line}-${s.end_line}]`).join(', ')}` : '';
+        const candidates = symsByFileId.get(Number(c.file_id)) ?? [];
+        const topSyms = candidates
+          .map((r) => {
+            const hay = `${r.name} ${r.signature || ''}`.toLowerCase();
+            let hits = 0;
+            for (const g of groups) {
+              if (g.some((term) => hay.includes(term) || (term.length >= 4 && hay.includes(term.slice(0, 4))))) {
+                hits++;
+              }
+            }
+            const kindBonus = primaryKinds.has(r.kind) ? 1 : 0;
+            return { ...r, hits, kindBonus };
+          })
+          .sort((a, b) => b.hits - a.hits || b.kindBonus - a.kindBonus || a.start_line - b.start_line)
+          .slice(0, 3)
+          .sort((a, b) => a.start_line - b.start_line);
+        const symSummary = topSyms.length > 0 ? ` — syms: ${topSyms.map((s) => `${s.name} [${s.start_line}-${s.end_line}]`).join(', ')}` : '';
         out.push(`- ${c.actual_path} (${c.groupHits}/${groups.length} terms)${symSummary}`);
       }
     }

@@ -370,13 +370,118 @@ function computeSymbolImportDeps(
   return `deps: ${tagged.join(', ')}${suffix}`.slice(0, 300);
 }
 
+const LICENSE_NON_CODE_EXTS = new Set([
+  '.md', '.markdown', '.txt', '.rst', '.json', '.yaml', '.yml', '.toml', '.xml', '.html', '.css', '.sql', '.csv',
+]);
+const HASH_COMMENT_EXTS = new Set([
+  '.py', '.pyi', '.sh', '.bash', '.zsh', '.rb', '.pl', '.pm', '.ps1', '.psm1', '.r', '.cmake', '.mk', '.dockerfile',
+]);
+const SEMI_COMMENT_EXTS = new Set(['.lisp', '.cl', '.el', '.asm', '.s', '.ini', '.cfg']);
+const DASH_COMMENT_EXTS = new Set(['.lua', '.hs', '.vhdl', '.vhd', '.ada']);
+const LICENSE_MARKER_RE =
+  /\b(?:copyright|spdx-license-identifier|licensed under|permission is hereby granted|gnu general public|gnu lesser general public|apache license|mit license|bsd \d-clause|mozilla public license|all rights reserved|redistribution and use in source|without warranty of any kind)\b/i;
+
+function detectLeadingLicenseHeader(lines: readonly string[], relPath: string): { start: number; end: number } | null {
+  const cleanRel = relPath.replaceAll('\\', '/');
+  const base = path.posix.basename(cleanRel).toLowerCase();
+  const ext = path.extname(base).toLowerCase();
+  if (LICENSE_NON_CODE_EXTS.has(ext) || base.startsWith('.env') || /license|copying|notice/i.test(base)) {
+    return null;
+  }
+  const hashComment =
+    HASH_COMMENT_EXTS.has(ext) || base === 'makefile' || base === 'dockerfile' || base === 'cmakelists.txt';
+  const pyTripleQuote = ext === '.py' || ext === '.pyi';
+  const semiComment = SEMI_COMMENT_EXTS.has(ext);
+  const dashComment = DASH_COMMENT_EXTS.has(ext);
+
+  let idx = 0;
+  while (idx < Math.min(2, lines.length)) {
+    const t = lines[idx]!.trim();
+    if (t.startsWith('#!') || (hashComment && /^#\s*(?:-\*-\s*)?coding[:=]/i.test(t))) {
+      idx++;
+      continue;
+    }
+    break;
+  }
+
+  let startIdx = idx;
+  let endIdx = -1;
+  let inBlock = false;
+  let blockDelim: '/*' | '"""' | "'''" | null = null;
+  let blankRun = 0;
+
+  while (idx < lines.length) {
+    const t = lines[idx]!.trim();
+    if (inBlock) {
+      endIdx = idx;
+      if ((blockDelim === '/*' && t.includes('*/')) || (blockDelim !== '/*' && blockDelim && t.includes(blockDelim))) {
+        inBlock = false;
+        blockDelim = null;
+      }
+      idx++;
+      continue;
+    }
+    if (t === '') {
+      if (endIdx === -1) {
+        idx++;
+        startIdx = idx;
+        continue;
+      }
+      if (blankRun >= 1) break;
+      blankRun++;
+      idx++;
+      continue;
+    }
+    if (t.startsWith('/*')) {
+      endIdx = idx;
+      blankRun = 0;
+      if (!t.includes('*/', 2)) {
+        inBlock = true;
+        blockDelim = '/*';
+      }
+      idx++;
+      continue;
+    }
+    if (pyTripleQuote && idx === startIdx && (t.startsWith('"""') || t.startsWith("'''"))) {
+      const delim = t.slice(0, 3) as '"""' | "'''";
+      endIdx = idx;
+      blankRun = 0;
+      if (!t.slice(3).includes(delim)) {
+        inBlock = true;
+        blockDelim = delim;
+      }
+      idx++;
+      continue;
+    }
+    const isLineComment =
+      t.startsWith('//') ||
+      (hashComment && t.startsWith('#')) ||
+      (semiComment && t.startsWith(';')) ||
+      (dashComment && t.startsWith('--'));
+    if (isLineComment) {
+      endIdx = idx;
+      blankRun = 0;
+      idx++;
+      continue;
+    }
+    break;
+  }
+
+  if (endIdx < startIdx || endIdx - startIdx + 1 < 8) return null;
+  const headerText = lines.slice(startIdx, endIdx + 1).join('\n');
+  if (!LICENSE_MARKER_RE.test(headerText)) return null;
+  return { start: startIdx + 1, end: endIdx + 1 };
+}
+
 function formatFileRanges(
   absPath: string,
   relPath: string,
   ranges: readonly [number, number][],
   depsMode: 'symbol' | 'slice' | 'none' = 'none',
+  force = false,
 ): string {
   const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
+  const licenseHeader = !force ? detectLeadingLicenseHeader(lines, relPath) : null;
   const blocks: string[] = [];
   for (const [rawStart, rawEnd] of ranges) {
     const s = Math.max(1, Math.trunc(rawStart));
@@ -386,7 +491,14 @@ function formatFileRanges(
       continue;
     }
     const body: string[] = [];
-    for (let i = s; i <= e; i++) body.push(`${i}: ${lines[i - 1]!}`);
+    if (licenseHeader && s <= 5 && e - s + 1 >= 25 && licenseHeader.start >= s && licenseHeader.end < e) {
+      for (let i = s; i < licenseHeader.start; i++) body.push(`${i}: ${lines[i - 1]!}`);
+      const omittedLen = licenseHeader.end - licenseHeader.start + 1;
+      body.push(`${licenseHeader.start}-${licenseHeader.end}: /* [license header omitted: ${omittedLen}L; pass force:true to view] */`);
+      for (let i = licenseHeader.end + 1; i <= e; i++) body.push(`${i}: ${lines[i - 1]!}`);
+    } else {
+      for (let i = s; i <= e; i++) body.push(`${i}: ${lines[i - 1]!}`);
+    }
     const depsLine =
       depsMode === 'none'
         ? null
@@ -618,7 +730,7 @@ export async function runReadSlicesTool(
     const span = req.ranges.map(([a, b]) => `${a}-${b}`).join(',');
     if (isCacheHit(req.abs, req.rel, span)) continue;
     emitted.push({
-      text: formatFileRanges(req.abs, req.rel, req.ranges, req.fromSymbol ? 'symbol' : 'slice'),
+      text: formatFileRanges(req.abs, req.rel, req.ranges, req.fromSymbol ? 'symbol' : 'slice', force),
       cache: { abs: req.abs, rel: req.rel, span },
     });
   }

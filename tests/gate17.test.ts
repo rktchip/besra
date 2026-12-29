@@ -1579,4 +1579,212 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(agentsTpl.includes('Skip `mode:"file"`'), agentsTpl);
     assert.ok(agentsTpl.includes('batched `read_slices`'), agentsTpl);
   });
+
+  it('v0.7.0: inline verify:"auto", intent query-aware symbol ranking, license header collapse, tiny-repo map/snapshot, py env cache, and resident diet', async () => {
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+    const { runBatchSearchTool } = await import('../src/tools/batch-search.js');
+    const { runReadSlicesTool } = await import('../src/tools/read-slices.js');
+    const { runChecksTool } = await import('../src/tools/run-checks.js');
+    const { runArchMapTool } = await import('../src/tools/arch-map.js');
+    const { openRepoStore } = await import('../src/adapters/sqlite-store.js');
+    const { buildTurnZeroSnapshot } = await import('../src/cli/session-start.js');
+    const { estimateTokens } = await import('../src/core/budget.js');
+    const { buildSessionStartSnapshot, getBesraToolDefinitions, loadAgentsTemplate } = await import('../src/mcp/server.js');
+    const { execFileSync } = await import('node:child_process');
+
+    // 1. apply_edits({ edits, verify: "auto" }) runs inline verification in 1 call (PASS + FAIL keeps edits)
+    const editRepo = mkTmp('besra-g17-v070-edit-');
+    const editDb = mkTmp('besra-g17-v070-edit-db-');
+    const editEnv = { ...process.env, BESRA_DATA_DIR: editDb };
+    fs.writeFileSync(
+      path.join(editRepo, 'package.json'),
+      JSON.stringify({ name: 'v070-edit', version: '1.0.0', scripts: { test: 'node -e "const m=require(\'./calc.js\'); if(m.add(2,3)!==5) process.exit(1);"' } }),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(editRepo, 'calc.js'), 'module.exports = { add: (a, b) => a - b };\n', 'utf8');
+    execFileSync('git', ['init'], { cwd: editRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: editRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: editRepo, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: editRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: editRepo, stdio: 'ignore' });
+    const passEdit = await runApplyEditsTool(
+      {
+        cwd: editRepo,
+        edits: [{ path: 'calc.js', hunks: [{ target: 'a - b', replacement: 'a + b' }] }],
+        verify: 'auto',
+      },
+      { env: editEnv },
+    );
+    assert.equal(passEdit.isError, false, passEdit.text);
+    assert.ok(passEdit.text.includes('[verify PASS]'), `expected inline [verify PASS]:\n${passEdit.text}`);
+    assert.ok(!passEdit.text.includes('| verify: run_checks('), `should omit duplicate verify hint when verified inline:\n${passEdit.text}`);
+
+    const failEdit = await runApplyEditsTool(
+      {
+        cwd: editRepo,
+        edits: [{ path: 'calc.js', hunks: [{ target: 'a + b', replacement: 'a * b' }] }],
+        verify: 'affectedTests',
+      },
+      { env: editEnv },
+    );
+    assert.equal(failEdit.isError, true, failEdit.text);
+    assert.ok(failEdit.text.includes('[verify FAIL (edits kept on disk; undo: besra undo '), failEdit.text);
+    assert.ok(fs.readFileSync(path.join(editRepo, 'calc.js'), 'utf8').includes('a * b'), 'edits must stay on disk on verify FAIL');
+
+    // 2. intent query-aware symbol ranking surfaces late matching symbol over early boilerplate
+    const intentRepo = mkTmp('besra-g17-v070-intent-');
+    const intentDb = mkTmp('besra-g17-v070-intent-db-');
+    const intentEnv = { ...process.env, BESRA_DATA_DIR: intentDb };
+    fs.writeFileSync(
+      path.join(intentRepo, 'engine.ts'),
+      [
+        'export function initA() { return 1; }',
+        'export function initB() { return 2; }',
+        'export function initC() { return 3; }',
+        'export function helperD() { return 4; }',
+        'export function helperE() { return 5; }',
+        'export function helperF() { return 6; }',
+        'export function processPrefillDecode(tokens: number) { return tokens > 0 ? "prefill" : "decode"; }',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const intentRes = await runBatchSearchTool(
+      { cwd: intentRepo, queries: [{ type: 'intent', pattern: 'prefill decode' }] },
+      { env: intentEnv },
+    );
+    assert.equal(intentRes.isError, false, intentRes.text);
+    assert.ok(
+      intentRes.text.includes('processPrefillDecode'),
+      `expected late matching symbol in intent syms:\n${intentRes.text}`,
+    );
+
+    // 3. read_slices lossless top-of-file license header auto-collapse (and never collapses C++ #include)
+    const licRepo = mkTmp('besra-g17-v070-lic-');
+    const licDb = mkTmp('besra-g17-v070-lic-db-');
+    const licEnv = { ...process.env, BESRA_DATA_DIR: licDb };
+    const pyHeader = [
+      '#!/usr/bin/env python3',
+      '# SPDX-License-Identifier: MIT',
+      '# Copyright (c) 2026 Example Corp',
+      '# Permission is hereby granted, free of charge, to any person obtaining a copy',
+      '# of this software and associated documentation files (the "Software"), to deal',
+      '# in the Software without restriction, including without limitation the rights',
+      '# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell',
+      '# copies of the Software, and to permit persons to whom the Software is',
+      '# furnished to do so, subject to the following conditions:',
+      '# All rights reserved.',
+      '# WITHOUT WARRANTY OF ANY KIND, express or implied.',
+      '# End license block.',
+    ];
+    const pyBody = Array.from({ length: 24 }, (_, i) => `def fn_${i}(x): return x + ${i}`);
+    fs.writeFileSync(path.join(licRepo, 'mod.py'), [...pyHeader, ...pyBody].join('\n') + '\n', 'utf8');
+
+    const cppLines = [
+      '#include <iostream>',
+      '#include <vector>',
+      '#include <string>',
+      '#include <map>',
+      '#include <set>',
+      '#include <algorithm>',
+      '#include <memory>',
+      '#include <cmath>',
+      '#define FOO 1',
+      '#pragma once',
+      ...Array.from({ length: 20 }, (_, i) => `int val_${i}() { return ${i}; }`),
+    ];
+    fs.writeFileSync(path.join(licRepo, 'inc.cpp'), cppLines.join('\n') + '\n', 'utf8');
+
+    const licCollapsed = await runReadSlicesTool(
+      { cwd: licRepo, lineRanges: ['mod.py:1-36', 'inc.cpp:1-30'] },
+      { env: licEnv },
+    );
+    assert.ok(
+      licCollapsed.text.includes('2-12: /* [license header omitted: 11L; pass force:true to view] */'),
+      `expected collapsed Python license header:\n${licCollapsed.text}`,
+    );
+    assert.ok(licCollapsed.text.includes('1: #!/usr/bin/env python3'), 'shebang must remain visible');
+    assert.ok(licCollapsed.text.includes('13: def fn_0(x): return x + 0'), 'exact original line numbers must be preserved');
+    assert.ok(licCollapsed.text.includes('1: #include <iostream>'), 'C++ #include must NEVER collapse');
+
+    const licForce = await runReadSlicesTool({ cwd: licRepo, lineRanges: ['mod.py:1-36'], force: true }, { env: licEnv });
+    assert.ok(licForce.text.includes('3: # Copyright (c) 2026 Example Corp'), 'force:true must show full header');
+
+    const licNarrow = await runReadSlicesTool({ cwd: licRepo, lineRanges: ['mod.py:1-18'] }, { env: licEnv });
+    assert.ok(licNarrow.text.includes('3: # Copyright (c) 2026 Example Corp'), 'narrow slice <25L must show verbatim');
+
+    // 4. Adaptive tiny-repo complete map (arch_map compact + buildTurnZeroSnapshot key-files)
+    const tinyRepo = mkTmp('besra-g17-v070-tiny-');
+    const tinyDb = mkTmp('besra-g17-v070-tiny-db-');
+    const tinyEnv = { ...process.env, BESRA_DATA_DIR: tinyDb };
+    fs.writeFileSync(path.join(tinyRepo, 'alpha.ts'), 'export class AlphaEngine {\n  run() { return 1; }\n}\n', 'utf8');
+    fs.writeFileSync(path.join(tinyRepo, 'beta.ts'), 'export function computeBeta(n: number) {\n  return n * 2;\n}\n'.repeat(4), 'utf8');
+    fs.writeFileSync(path.join(tinyRepo, 'gamma.ts'), 'export interface GammaConfig { ok: boolean; }\n', 'utf8');
+    const tinyMap = await runArchMapTool({ cwd: tinyRepo }, { env: tinyEnv });
+    assert.ok(tinyMap.text.includes('## Files & Key Symbols'), `expected tiny-repo file map:\n${tinyMap.text}`);
+    assert.ok(tinyMap.text.includes('alpha.ts') && tinyMap.text.includes('AlphaEngine'), tinyMap.text);
+    assert.ok(tinyMap.text.includes('computeBeta'), tinyMap.text);
+    assert.ok(!tinyMap.text.includes('## Subsystems') && !tinyMap.text.includes('## God Nodes'), tinyMap.text);
+
+    const tinySnap = await buildTurnZeroSnapshot(tinyRepo, { env: tinyEnv, disableShadowSync: true });
+    assert.ok(tinySnap.includes('key-files:'), `expected key-files in tiny snapshot:\n${tinySnap}`);
+    assert.ok(tinySnap.includes('beta.ts'), tinySnap);
+    assert.ok(Buffer.byteLength(tinySnap, 'utf8') <= 1100, `snapshot exceeded 1100B: ${Buffer.byteLength(tinySnap, 'utf8')}`);
+
+    // 5. Deterministic Python env-capability cache in run_checks
+    const pyRepo = mkTmp('besra-g17-v070-pycache-');
+    const pyDb = mkTmp('besra-g17-v070-pycache-db-');
+    const pyEnv = { ...process.env, BESRA_DATA_DIR: pyDb };
+    fs.writeFileSync(path.join(pyRepo, 'pyproject.toml'), '[project]\nname = "pycache-demo"\n', 'utf8');
+    fs.mkdirSync(path.join(pyRepo, 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(pyRepo, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(pyRepo, 'pkg', 'core.py'), 'def calc(x):\n    return x + 1\n', 'utf8');
+    fs.writeFileSync(
+      path.join(pyRepo, 'tests', 'test_core.py'),
+      'import definitely_missing_os_dep_xyz\nfrom pkg.core import calc\ndef test_calc(): assert calc(1) == 2\n',
+      'utf8',
+    );
+    execFileSync('git', ['init'], { cwd: pyRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: pyRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: pyRepo, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: pyRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: pyRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(pyRepo, 'pkg', 'core.py'), 'def calc(x):\n    return x + 2\n', 'utf8');
+
+    const pyRun1 = await runChecksTool({ cwd: pyRepo, affectedTests: true }, { env: pyEnv });
+    assert.equal(pyRun1.isError, false, pyRun1.text);
+    const hasPytest = pyRun1.text.includes('env-unavailable:');
+    if (hasPytest) {
+      assert.ok(pyRun1.text.includes('definitely_missing_os_dep_xyz'), pyRun1.text);
+      const pyStore = openRepoStore(pyRepo, { env: pyEnv });
+      assert.ok((pyStore.getMeta('py_env_unavail_v1') ?? '').includes('definitely_missing_os_dep_xyz'), 'expected cache write');
+
+      const pyRun2 = await runChecksTool({ cwd: pyRepo, affectedTests: true }, { env: pyEnv });
+      assert.equal(pyRun2.isError, false, pyRun2.text);
+      assert.ok(
+        pyRun2.text.includes('cached missing external/OS dep: definitely_missing_os_dep_xyz'),
+        `expected cached skip on 2nd run:\n${pyRun2.text}`,
+      );
+
+      // Mutating pyproject.toml must invalidate the cached fingerprint
+      const future = new Date(Date.now() + 5000);
+      fs.writeFileSync(path.join(pyRepo, 'pyproject.toml'), '[project]\nname = "pycache-demo"\nversion = "0.2.0"\n', 'utf8');
+      fs.utimesSync(path.join(pyRepo, 'pyproject.toml'), future, future);
+      const pyRun3 = await runChecksTool({ cwd: pyRepo, affectedTests: true }, { env: pyEnv });
+      assert.equal(pyRun3.isError, false, pyRun3.text);
+      assert.ok(
+        !pyRun3.text.includes('cached missing external/OS dep'),
+        `expected cache invalidation after pyproject.toml change:\n${pyRun3.text}`,
+      );
+    }
+
+    // 6. Resident budget strict improvement over v0.6.8 (911 tokens)
+    const agentsTpl = loadAgentsTemplate();
+    assert.ok(agentsTpl.includes('verify:"auto"'), agentsTpl);
+    const schemaTokens = estimateTokens(JSON.stringify(getBesraToolDefinitions({ readOnly: false })));
+    const agentsTokens = estimateTokens(agentsTpl);
+    const snapTokens = estimateTokens(buildSessionStartSnapshot(tinyRepo));
+    const totalTokens = schemaTokens + agentsTokens + snapTokens;
+    assert.ok(schemaTokens <= 600, `schemaTokens=${schemaTokens} > 600`);
+    assert.ok(totalTokens < 911, `expected resident totalTokens < 911 (v0.6.8 baseline), got ${totalTokens} (schemas=${schemaTokens} agents=${agentsTokens} snap=${snapTokens})`);
+  });
 });
