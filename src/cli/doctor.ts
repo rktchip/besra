@@ -192,7 +192,7 @@ export async function runBesraDoctor(opts?: {
   }
 
   try {
-    const dbsDir = path.join(dataDir, 'dbs');
+    const dbsDir = path.join(dataDir, 'repos');
     if (fs.existsSync(dbsDir)) {
       const expectedKernelSig = kernel.available ? `r:besra-kernel@${kernel.kernelVersion ?? '0.2.0'}` : 'w:wasm@0.1.0';
       const entries = fs.readdirSync(dbsDir);
