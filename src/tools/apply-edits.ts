@@ -542,6 +542,29 @@ async function computeDeltaSummary(
   return report.deltaLine;
 }
 
+function isDocsOrCommentOnlyDiff(
+  touchedRelPaths: readonly string[],
+  beforeTexts: ReadonlyMap<string, string>,
+  afterTexts: ReadonlyMap<string, string>,
+): boolean {
+  if (touchedRelPaths.length === 0) return false;
+  const docRe = /\.(?:md|markdown|rst|txt|adoc)$/i;
+  const hashRe = /\.(?:py|pyi|sh|bash|zsh|rb|pl|ps1|psm1|r|ya?ml|toml|cmake|mk)$/i;
+  const strip = (text: string, hash: boolean): string[] =>
+    text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((t) => t && !t.startsWith('//') && !t.startsWith('/*') && !t.startsWith('*') && !t.startsWith('*/') && !t.startsWith('--') && (!hash || !t.startsWith('#')));
+  for (const rel of touchedRelPaths) {
+    if (docRe.test(rel)) continue;
+    const hash = hashRe.test(rel);
+    const a = strip(beforeTexts.get(rel) ?? '', hash);
+    const b = strip(afterTexts.get(rel) ?? '', hash);
+    if (a.length !== b.length || a.some((ln, i) => ln !== b[i])) return false;
+  }
+  return true;
+}
+
 export async function runApplyEditsTool(
   input: BesraApplyEditsInput,
   opts?: { defaultCwd?: string; env?: NodeJS.ProcessEnv },
@@ -779,6 +802,14 @@ export async function runApplyEditsTool(
 
   const footer = `\n[delta] +${totalAdded}/-${totalRemoved} LOC (${touchedRelPaths.length} files) | ${delta}${renameStr}${advisoryStr}${verifyHint} | synced ${syncMs} ms | undo: besra undo ${undoId}`;
   if (besraVerifyMode) {
+    if (besraVerifyMode === 'auto' && isDocsOrCommentOnlyDiff(touchedRelPaths, beforeTexts, afterTexts)) {
+      const verifyBlock = '\n[verify PASS]\nverify(auto): skipped (docs/comment-only diff)';
+      return {
+        text: enforceByteBudget(`${res.text}${footer}${verifyBlock}`, TOOL_HARD_MAX_BYTES),
+        isError: false,
+        undoId,
+      };
+    }
     const runCompile =
       besraVerifyMode === 'compile' ||
       besraVerifyMode === 'all' ||
@@ -789,12 +820,36 @@ export async function runApplyEditsTool(
       besraVerifyMode === 'auto';
     const runArch = besraVerifyMode === 'arch' ? { scope: 'changed' as const } : false;
     const verifyRes = await runChecksTool(
-      { cwd: repoRoot, compile: runCompile, affectedTests: runAffected, archCheck: runArch },
+      { cwd: repoRoot, compile: runCompile, affectedTests: runAffected, archCheck: runArch, touchedFiles: touchedRelPaths },
       { defaultCwd: repoRoot, env: opts?.env },
     );
-    const verifyBlock = verifyRes.isError
-      ? `\n[verify FAIL (edits kept on disk; undo: besra undo ${undoId})]\n${verifyRes.text}`
-      : `\n[verify PASS]\n${verifyRes.text}`;
+    let verifyBlock: string;
+    if (verifyRes.isError) {
+      verifyBlock = `\n[verify FAIL (edits kept on disk; undo: besra undo ${undoId})]\n${verifyRes.text}`;
+    } else {
+      const passLines = [...verifyRes.text.matchAll(/\[PASS[^\]]*\]\s+([^\s(`:]+)[^\n]*/g)];
+      const sumParts: string[] = [];
+      let sawTestPass = false;
+      for (const m of passLines) {
+        const lbl = m[1]!;
+        const full = m[0];
+        if (lbl.startsWith('affected-') || lbl === 'manifest-test') sawTestPass = true;
+        const cntM = /Tests\s+(\d+)\s+passed\b/i.exec(full) ?? /(\d+)\s+passed\b/i.exec(full);
+        const cleanLbl = lbl.replace(/^(?:compile|affected)-/, '');
+        sumParts.push(cntM ? `${cleanLbl} ${cntM[1]} passed` : `${cleanLbl} PASS`);
+      }
+      if (!sawTestPass && /fallback py_compile PASS/i.test(verifyRes.text)) {
+        sumParts.push('py_compile PASS (external pytest dep unavailable)');
+        sawTestPass = true;
+      }
+      const tail =
+        sumParts.length > 0
+          ? sawTestPass
+            ? ` verify(${besraVerifyMode}): ${sumParts.join(', ')} — no follow-up check needed`
+            : ` verify(${besraVerifyMode}): ${sumParts.join(', ')}`
+          : '';
+      verifyBlock = `\n[verify PASS]${tail}\n${verifyRes.text}`;
+    }
     return {
       text: enforceByteBudget(`${res.text}${footer}${verifyBlock}`, TOOL_HARD_MAX_BYTES),
       isError: verifyRes.isError,

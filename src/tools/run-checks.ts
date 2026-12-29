@@ -31,6 +31,7 @@ export interface BesraRunChecksInput extends Partial<Omit<RunChecksInput, 'comma
   raw?: boolean;
   archCheck?: boolean | { scope?: 'changed' | 'all'; basis?: DiffBasis; baseRef?: string };
   profile?: BesraProfile;
+  touchedFiles?: string[];
 }
 
 function normalizeCommandSpecs(raw: readonly unknown[]): BesraCheckCommandSpec[] {
@@ -660,7 +661,11 @@ export async function runChecksTool(
 
     if (!envFallbackUsed) {
       if (hasFailure && !anyRaw) {
-        const condensed = condenseCheckOutput(cleanText);
+        const touched =
+          input.touchedFiles && input.touchedFiles.length > 0
+            ? input.touchedFiles
+            : detectChangedFilesWithBasis(cwd, effBasis, effBaseRef).files;
+        const condensed = condenseCheckOutput(cleanText, { touchedFiles: touched });
         const timeoutNote = isTimeout
           ? `\n[soft timeout ${effectiveTimeout}s reached — partial condensed output; narrow command or pass timeoutSec]`
           : '';

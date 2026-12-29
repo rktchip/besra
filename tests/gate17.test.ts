@@ -1787,4 +1787,127 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(schemaTokens <= 600, `schemaTokens=${schemaTokens} > 600`);
     assert.ok(totalTokens < 911, `expected resident totalTokens < 911 (v0.6.8 baseline), got ${totalTokens} (schemas=${schemaTokens} agents=${agentsTokens} snap=${snapTokens})`);
   });
+
+  it('v0.7.1: T1 docs/comment-only verify skip, T2 touched-file-first cascade condenser, and T3 shadow-sync race regression', async () => {
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+    const { condenseCheckOutput } = await import('../src/tools/check-condenser.js');
+    const { runBatchSearchTool } = await import('../src/tools/batch-search.js');
+    const { ensureRepoSynced, invalidateSyncCache } = await import('../src/core/sync.js');
+    const { closeStore } = await import('../src/adapters/sqlite-store.js');
+    const { estimateTokens } = await import('../src/core/budget.js');
+    const { buildSessionStartSnapshot, getBesraToolDefinitions, loadAgentsTemplate } = await import('../src/mcp/server.js');
+    const { execFileSync, spawn } = await import('node:child_process');
+
+    // T1: docs/comment-only diffs skip code tests under verify:"auto", while code edits still run tests
+    const docRepo = mkTmp('besra-g17-v071-doc-');
+    const docDb = mkTmp('besra-g17-v071-doc-db-');
+    const docEnv = { ...process.env, BESRA_DATA_DIR: docDb };
+    fs.writeFileSync(path.join(docRepo, 'package.json'), JSON.stringify({ name: 't1-doc', version: '1.0.0', scripts: { test: 'node -e "process.exit(1)"' } }), 'utf8');
+    fs.writeFileSync(path.join(docRepo, 'README.md'), '# Hello\n', 'utf8');
+    fs.writeFileSync(path.join(docRepo, 'app.ts'), 'export const answer = 42;\n', 'utf8');
+    execFileSync('git', ['init'], { cwd: docRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: docRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: docRepo, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: docRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: docRepo, stdio: 'ignore' });
+
+    const mdRes = await runApplyEditsTool(
+      { cwd: docRepo, edits: [{ path: 'README.md', hunks: [{ target: '# Hello', replacement: '# Hello World' }] }], verify: 'auto' },
+      { env: docEnv },
+    );
+    assert.equal(mdRes.isError, false, mdRes.text);
+    assert.ok(mdRes.text.includes('verify(auto): skipped (docs/comment-only diff)'), mdRes.text);
+
+    const cmtRes = await runApplyEditsTool(
+      { cwd: docRepo, edits: [{ path: 'app.ts', hunks: [{ target: 'export const answer = 42;', replacement: '// updated comment\nexport const answer = 42;' }] }], verify: 'auto' },
+      { env: docEnv },
+    );
+    assert.equal(cmtRes.isError, false, cmtRes.text);
+    assert.ok(cmtRes.text.includes('verify(auto): skipped (docs/comment-only diff)'), cmtRes.text);
+
+    const codeRes = await runApplyEditsTool(
+      { cwd: docRepo, edits: [{ path: 'app.ts', hunks: [{ target: 'export const answer = 42;', replacement: 'export const answer = 43;' }] }], verify: 'auto' },
+      { env: docEnv },
+    );
+    assert.equal(codeRes.isError, true, codeRes.text);
+    assert.ok(codeRes.text.includes('[verify FAIL'), codeRes.text);
+
+    // T2: 50-error TypeScript, Rust, and Python cascades put touched file first and shrink >= 40%
+    const tsErrors = [
+      ...Array.from({ length: 49 }, (_, i) => `src/downstream/file_${i % 15}.ts(${i + 1},3): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.\n  Overload 1 of 2 gave the following error.`),
+      `src/types.ts(12,5): error TS2322: Type 'number' is not assignable to type 'string'.\n  Root cause in touched file.`,
+    ].join('\n');
+    const tsCond = condenseCheckOutput(tsErrors, { touchedFiles: ['src/types.ts'] });
+    assert.ok(tsCond.reductionPct >= 40, `TS reductionPct=${tsCond.reductionPct}% < 40%\n${tsCond.text}`);
+    assert.ok(tsCond.text.indexOf('src/types.ts(12,5)') < tsCond.text.indexOf('src/downstream/'), `touched TS file must come first:\n${tsCond.text}`);
+    assert.ok(tsCond.text.includes('downstream error') && tsCond.text.includes('untouched file'), tsCond.text);
+
+    const rsErrors = [
+      ...Array.from({ length: 49 }, (_, i) => `error[E0308]: mismatched types\n  --> crates/app/src/mod_${i % 12}.rs:${i + 1}:5\n   |\n${i + 1} |     expected_val\n   |     ^^^^^^^^^^^^ expected u32, found String`),
+      `error[E0308]: mismatched types\n  --> crates/core/src/lib.rs:42:9\n   |\n42 |     return bad_id;\n   |            ^^^^^^ root cause`,
+      'error: could not compile `app` (lib) due to 50 previous errors',
+    ].join('\n');
+    const rsCond = condenseCheckOutput(rsErrors, { touchedFiles: ['crates/core/src/lib.rs'] });
+    assert.ok(rsCond.reductionPct >= 40, `Rust reductionPct=${rsCond.reductionPct}% < 40%\n${rsCond.text}`);
+    assert.ok(rsCond.text.indexOf('crates/core/src/lib.rs:42:9') < rsCond.text.indexOf('crates/app/src/'), `touched Rust file must come first:\n${rsCond.text}`);
+
+    const pyErrors = [
+      ...Array.from({ length: 49 }, (_, i) => `  File "pkg/consumers/c_${i % 12}.py", line ${i + 1}, in call_fn\n    return core_fn(val)\nTypeError: missing arg ${i}`),
+      `  File "pkg/core.py", line 7, in core_fn\n    return x + y\nTypeError: root cause signature mismatch`,
+    ].join('\n');
+    const pyCond = condenseCheckOutput(pyErrors, { touchedFiles: ['pkg/core.py'] });
+    assert.ok(pyCond.reductionPct >= 40, `Python reductionPct=${pyCond.reductionPct}% < 40%\n${pyCond.text}`);
+    assert.ok(pyCond.text.indexOf('pkg/core.py') < pyCond.text.indexOf('pkg/consumers/'), `touched Python file must come first:\n${pyCond.text}`);
+
+    // Small (<5 error) failures preserve 100% of diagnostics
+    const smallTs = [
+      'src/a.ts(1,1): error TS2304: Cannot find name foo.',
+      'src/b.ts(2,1): error TS2304: Cannot find name bar.',
+      'src/c.ts(3,1): error TS2304: Cannot find name baz.',
+    ].join('\n');
+    const smallCond = condenseCheckOutput(smallTs, { touchedFiles: ['src/b.ts'] });
+    assert.ok(smallCond.text.includes('src/a.ts') && smallCond.text.includes('src/b.ts') && smallCond.text.includes('src/c.ts'));
+    assert.ok(!smallCond.text.includes('downstream error'));
+
+    // T3: 5-iteration shadow-sync race regression test (0 SQLITE_BUSY, 0 stale misses)
+    const besraCli = path.join(process.cwd(), 'dist', 'bin', 'besra.js');
+    for (let iter = 0; iter < 5; iter++) {
+      const rRepo = mkTmp(`besra-g17-t3-r${iter}-`);
+      const rData = mkTmp(`besra-g17-t3-d${iter}-`);
+      const rEnv = { ...process.env, BESRA_DATA_DIR: rData };
+      fs.writeFileSync(path.join(rRepo, 'app.ts'), 'export function baseFn() { return 1; }\n', 'utf8');
+      execFileSync('git', ['init'], { cwd: rRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: rRepo, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: rRepo, stdio: 'ignore' });
+      execFileSync('git', ['add', '.'], { cwd: rRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'A'], { cwd: rRepo, stdio: 'ignore' });
+      await ensureRepoSynced(rRepo, { env: rEnv });
+      closeStore(rRepo, rEnv);
+      invalidateSyncCache();
+
+      fs.writeFileSync(path.join(rRepo, 'app.ts'), 'export function baseFn() { return 1; }\nexport function newly_added_symbol() { return 42; }\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: rRepo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'B'], { cwd: rRepo, stdio: 'ignore' });
+
+      const child = spawn(process.execPath, [besraCli, 'sync'], { cwd: rRepo, env: rEnv, detached: true, stdio: 'ignore', windowsHide: true });
+      child.unref();
+      await new Promise((r) => setTimeout(r, 25));
+      const searchRes = await runBatchSearchTool(
+        { cwd: rRepo, queries: [{ type: 'definition_of', pattern: 'newly_added_symbol' }] },
+        { env: rEnv },
+      );
+      assert.equal(searchRes.isError, false, searchRes.text);
+      assert.ok(searchRes.text.includes('newly_added_symbol') && !searchRes.text.includes('(not found)'), `T3 iter ${iter} stale:\n${searchRes.text}`);
+      await new Promise((r) => setTimeout(r, 200));
+      closeStore(rRepo, rEnv);
+    }
+
+    // Hard-rail budget check
+    const fullDefs = getBesraToolDefinitions({ readOnly: false });
+    const roDefs = getBesraToolDefinitions({ readOnly: true });
+    assert.equal(fullDefs.length, 5);
+    assert.equal(roDefs.length, 4);
+    const total = estimateTokens(JSON.stringify(fullDefs)) + estimateTokens(loadAgentsTemplate()) + estimateTokens(buildSessionStartSnapshot(docRepo));
+    assert.ok(total <= 950, `total resident tokens ${total} > 950`);
+  });
 });

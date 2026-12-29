@@ -20,13 +20,58 @@ const BANNER_LINE_RE = /^(?:TAP version \d+|>\s+\S+@\S+\s+\S+|>\s+(?:tsc|node|vi
 
 const KEEP_SUMMARY_RE = /^(?:#\s*(?:tests|suites|pass|fail|cancelled|skipped|todo)\b|Tests:\s+|Test Suites:\s+|FAILED|FAIL\b|Error:|ERROR:|AssertionError|Expected|Actual|\+\s|\-\s|\d+\s+passed|\d+\s+failed)/i;
 
+const DIAG_TS_RE = /^([^\s:(][^:(]*\.[A-Za-z0-9]+)\(\d+,\d+\):|^([^\s:][^:]*\.[A-Za-z0-9]+):\d+:\d+\s*(?:-|:\s*(?:error|warning))/i;
+const DIAG_RS_LOC_RE = /^\s*-->\s+([^:\s]+):\d+:\d+/;
+const DIAG_PY_RE = /^\s*File\s+"([^"]+)",\s+line\s+\d+|^FAILED\s+([^:\s]+)::|^([^\s:][^:]*\.py):\d+:/;
+const DIAG_RS_HDR_RE = /^(?:error(?:\[E\d+\])?:|warning(?:\[[^\]]+\])?:)\s/;
+const DIAG_SUMMARY_RE = /^(?:Found\s+\d+\s+errors?\b|error:\s+could\s+not\s+compile\b|warning:\s+.*\bgenerated\b|===+\s*\d+\s+failed|\d+\s+failed,\s+\d+\s+passed)/i;
+const normDiagPath = (p: string): string => p.trim().replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase();
+
+function prioritizeByTouchedFiles(lines: readonly string[], touchedFiles: readonly string[]): string[] {
+  const touched = touchedFiles.map(normDiagPath).filter(Boolean);
+  if (touched.length === 0) return [...lines];
+  const matches = (f: string): boolean => touched.some((t) => f === t || f.endsWith(`/${t}`));
+  type Block = { file: string | null; isTouched: boolean; rsHdr: boolean; lines: string[] };
+  const pre: string[] = [];
+  const trail: string[] = [];
+  const blocks: Block[] = [];
+  let cur: Block | null = null;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) { if (cur && !cur.rsHdr) cur = null; continue; }
+    if (DIAG_SUMMARY_RE.test(t)) { cur = null; trail.push(line); continue; }
+    const m = DIAG_TS_RE.exec(line) ?? DIAG_RS_LOC_RE.exec(line) ?? DIAG_PY_RE.exec(line);
+    const f = m ? normDiagPath(m[1] ?? m[2] ?? m[3]!) : null;
+    if (cur?.rsHdr && !cur.file && f && DIAG_RS_LOC_RE.test(line)) { cur.file = f; cur.isTouched = matches(f); cur.lines.push(line); continue; }
+    if (DIAG_RS_HDR_RE.test(t)) { cur = { file: null, isTouched: false, rsHdr: true, lines: [line] }; blocks.push(cur); continue; }
+    if (f) { cur = { file: f, isTouched: matches(f), rsHdr: false, lines: [line] }; blocks.push(cur); continue; }
+    if (cur) cur.lines.push(line);
+    else if (blocks.length === 0) pre.push(line);
+    else blocks.push((cur = { file: null, isTouched: false, rsHdr: false, lines: [line] }));
+  }
+  const attr = blocks.filter((b) => b.file !== null);
+  if (attr.length < 5 || !attr.some((b) => b.isTouched)) return [...lines];
+  const out = [...pre, ...blocks.filter((b) => b.isTouched).flatMap((b) => b.lines)];
+  const shown = new Set<string>();
+  const omitted = new Set<string>();
+  let collapsed = 0;
+  for (const b of attr) {
+    if (b.isTouched || !b.file) continue;
+    if (!shown.has(b.file) && shown.size < 5) { shown.add(b.file); out.push(...b.lines); }
+    else { collapsed++; omitted.add(b.file); }
+  }
+  if (collapsed > 0) out.push(`(+${collapsed} downstream error${collapsed === 1 ? '' : 's'} across ${omitted.size} untouched file${omitted.size === 1 ? '' : 's'}; pass raw: true for full output)`);
+  for (const b of blocks) if (!b.file) out.push(...b.lines);
+  return [...out, ...trail];
+}
+
 /**
  * Deterministically condenses noisy failed command/test/compiler output:
  * strips ANSI codes, drops passing test lines, deduplicates repeated diagnostics,
- * and collapses consecutive external stack frames while preserving repo file:line
- * references and expected/actual diffs.
+ * collapses consecutive external stack frames, and optionally sorts touched-file
+ * diagnostics first while collapsing downstream cascades across untouched files.
  */
-export function condenseCheckOutput(rawOutput: string): CondenseResult {
+export function condenseCheckOutput(rawOutput: string, opts?: { touchedFiles?: readonly string[] }): CondenseResult {
   const origBytes = utf8Bytes(rawOutput);
   const cleaned = rawOutput.replace(ANSI_RE, '').replace(/\r\n/g, '\n');
   const lines = cleaned.split('\n');
@@ -104,7 +149,11 @@ export function condenseCheckOutput(rawOutput: string): CondenseResult {
   }
 
   while (deduped.length > 0 && deduped[deduped.length - 1] === '') deduped.pop();
-  const text = deduped.join('\n');
+  const finalLines =
+    opts?.touchedFiles && opts.touchedFiles.length > 0
+      ? prioritizeByTouchedFiles(deduped, opts.touchedFiles)
+      : deduped;
+  const text = finalLines.join('\n');
   const condensedBytes = utf8Bytes(text);
   const reductionPct =
     origBytes > 0 ? Math.max(0, Math.round(((origBytes - condensedBytes) / origBytes) * 100)) : 0;
