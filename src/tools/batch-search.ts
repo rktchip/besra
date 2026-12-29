@@ -261,9 +261,11 @@ export async function runBatchSearchTool(
     if (PACKET_QUERY_TYPES.has(effectiveType)) {
       const siblingReserve = Math.max(0, rawList.length - 1) * 900;
       const defaultPktBudget =
-        effectiveType === 'packet'
-          ? Math.max(2400, Math.min(5600, hardBudget - siblingReserve))
-          : Math.max(1200, Math.floor(hardBudget / Math.max(1, rawList.length)));
+        effectiveType === 'refactor_plan'
+          ? Math.max(5600, Math.min(8800, hardBudget - Math.max(0, rawList.length - 1) * 800))
+          : effectiveType === 'packet'
+            ? Math.max(2400, Math.min(5600, hardBudget - siblingReserve))
+            : Math.max(1200, Math.floor(hardBudget / Math.max(1, rawList.length)));
       const qBudget =
         typeof q.maxBytes === 'number' && Number.isFinite(q.maxBytes) && q.maxBytes >= 512
           ? Math.min(Math.trunc(q.maxBytes), hardBudget)

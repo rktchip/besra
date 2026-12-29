@@ -769,38 +769,74 @@ export async function runPacketStyleQuery(opts: {
       }
     }
 
-    const lines: string[] = [`## Query ${queryIndex} [refactor_plan] ${sym}${scopeSuffix}`];
+    const headerLines: string[] = [`## Query ${queryIndex} [refactor_plan] ${sym}${scopeSuffix}`];
     if (defRows.length > 0) {
-      lines.push(
+      headerLines.push(
         `### Definitions (${defRows.length})`,
         ...defRows.slice(0, 6).map((d) => `- ${d.rel_path}:${d.start_line}-${d.end_line} [${d.kind}] ${d.fqn}`),
       );
     }
     const codeCnt = editTargets.filter((t) => !t.isDoc).length;
     const docCnt = editTargets.filter((t) => t.isDoc).length;
-    lines.push(`### Edit Targets (${codeCnt} code, ${docCnt} doc — exhaustive, no follow-up grep needed)`);
-    for (const t of editTargets.slice(0, 60)) {
-      lines.push(`- ${t.rel} [${t.summary}]${t.hasMixedNoise ? ' *mixed*' : ''}`);
-    }
+    const targetsHeading = `### Edit Targets (${codeCnt} code, ${docCnt} doc — exhaustive, no follow-up grep needed)`;
+    const verboseTargetLines = editTargets.slice(0, 60).map((t) => `- ${t.rel} [${t.summary}]${t.hasMixedNoise ? ' *mixed*' : ''}`);
     if (editTargets.length > 60) {
-      lines.push(`- ... +${editTargets.length - 60} more edit target files`);
+      verboseTargetLines.push(`- ... +${editTargets.length - 60} more edit target files`);
     }
+    const noiseLines: string[] = [];
     if (noiseOnly.length > 0) {
-      lines.push(`### Field / Local-Only Noise (${noiseOnly.length} files — skip unless renaming fields)`);
+      noiseLines.push(`### Field / Local-Only Noise (${noiseOnly.length} files — skip unless renaming fields)`);
       for (const n of noiseOnly.slice(0, 16)) {
-        lines.push(`- ${n.rel} [${n.summary}]`);
+        noiseLines.push(`- ${n.rel} [${n.summary}]`);
       }
-      if (noiseOnly.length > 16) lines.push(`- ... +${noiseOnly.length - 16} more`);
+      if (noiseOnly.length > 16) noiseLines.push(`- ... +${noiseOnly.length - 16} more`);
     }
+    const readyLines: string[] = [];
     if (editTargets.length > 0) {
       const pathsJson = JSON.stringify(editTargets.map((t) => t.rel));
-      lines.push(`### apply_edits Ready`);
-      lines.push(`paths: ${pathsJson}`);
-      lines.push(`tip: apply directly with astRename:true (skips fields/locals/comments/strings atomically with undo; skip dryRun).`);
+      readyLines.push(`### apply_edits Ready`);
+      readyLines.push(`paths: ${pathsJson}`);
+      readyLines.push(`tip: apply directly with astRename:true (skips fields/locals/comments/strings atomically with undo; skip dryRun).`);
     } else if (defRows.length === 0) {
-      lines.push('(no matches)');
+      readyLines.push('(no matches)');
     }
-    return enforceByteBudget(lines.join('\n'), Math.min(budgetBytes, 8800));
+
+    const cap = Math.min(budgetBytes, 8800);
+    const fullText = [...headerLines, targetsHeading, ...verboseTargetLines, ...noiseLines, ...readyLines].join('\n');
+    if (Buffer.byteLength(fullText, 'utf8') <= cap) {
+      return fullText;
+    }
+
+    // Reserve header + apply_edits Ready (with complete paths: [...]) first so paths are never truncated.
+    const compactTargetLines = editTargets.slice(0, 60).map((t) => `- ${t.rel}`);
+    if (editTargets.length > 60) {
+      compactTargetLines.push(`- ... +${editTargets.length - 60} more edit target files`);
+    }
+    const withoutNoiseCompact = [...headerLines, targetsHeading, ...compactTargetLines, ...readyLines].join('\n');
+    if (Buffer.byteLength(withoutNoiseCompact, 'utf8') <= cap) {
+      // Fit as many verbose target lines or noise summary as space allows.
+      const noiseNote = noiseOnly.length > 0 ? `\n### Field / Local-Only Noise (${noiseOnly.length} files — omitted for budget)` : '';
+      const withNoiseNote = [...headerLines, targetsHeading, ...compactTargetLines, ...(noiseNote ? [noiseNote.slice(1)] : []), ...readyLines].join('\n');
+      return Buffer.byteLength(withNoiseNote, 'utf8') <= cap ? withNoiseNote : withoutNoiseCompact;
+    }
+
+    // Tightest fallback: keep header + readyLines intact and pack as many compact targets as fit.
+    const baseText = [...headerLines, targetsHeading, ...readyLines].join('\n');
+    if (Buffer.byteLength(baseText, 'utf8') >= cap) {
+      return enforceByteBudget([...headerLines, ...readyLines].join('\n'), cap);
+    }
+    const packedTargets: string[] = [];
+    let used = Buffer.byteLength(baseText, 'utf8') + 64;
+    for (const tl of compactTargetLines) {
+      const len = Buffer.byteLength(tl, 'utf8') + 1;
+      if (used + len > cap) break;
+      packedTargets.push(tl);
+      used += len;
+    }
+    if (packedTargets.length < compactTargetLines.length) {
+      packedTargets.push(`- ... +${editTargets.length - packedTargets.length} more (all listed in paths below)`);
+    }
+    return enforceByteBudget([...headerLines, targetsHeading, ...packedTargets, ...readyLines].join('\n'), cap);
   }
 
   if (type === 'intent') {

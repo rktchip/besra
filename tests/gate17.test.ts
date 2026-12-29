@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -1292,5 +1293,142 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
       .get() as { name: string; kind: string } | undefined;
     assert.equal(complexSym?.kind, 'interface');
     store.close();
+  });
+
+  it('v0.6.4: run_checks cmd alias + compile/test split + py_compile fallback, read_slices lineRanges deps:, refactor_plan non-truncating paths, and astRename clean footer', async () => {
+    const repo = mkTmp('besra-g17-v064-');
+    const dataDir = mkTmp('besra-g17-v064-db-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    execFileSync('git', ['init', '-q'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['config', 'user.email', 'test@besra.local'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['config', 'user.name', 'Besra Test'], { cwd: repo, windowsHide: true });
+
+    // 1. run_checks accepts `cmd` alias and string entries without crashing
+    const { runChecksTool } = await import('../src/tools/run-checks.js');
+    const aliasRes = await runChecksTool(
+      {
+        cwd: repo,
+        commands: [
+          { name: 'alias-cmd', cmd: 'node -e "console.log(42)"' },
+          'node -e "console.log(99)"',
+        ],
+      },
+      { env },
+    );
+    assert.equal(aliasRes.isError, false, aliasRes.text);
+    assert.ok(aliasRes.text.includes('42') && aliasRes.text.includes('99'), aliasRes.text);
+
+    // 2. Python repo: compile:true runs py_compile (NOT pytest), and affectedTests excludes examples/ + falls back on external ModuleNotFoundError
+    fs.mkdirSync(path.join(repo, 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'examples', 'demo', 'tests'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'pkg', 'mod.py'),
+      [
+        'import itertools',
+        'from typing import Optional',
+        '',
+        'def extract_me(items):',
+        '    return list(itertools.chain.from_iterable(items))',
+        '',
+        'def keep_here(x: Optional[str]) -> str:',
+        '    return x or ""',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'tests', 'test_mod.py'),
+      'import nonexistent_ext_dep_xyz_987\nfrom pkg.mod import extract_me\ndef test_ok(): assert extract_me([[1]]) == [1]\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'examples', 'demo', 'tests', 'test_demo.py'),
+      'from pkg.mod import extract_me\ndef test_demo(): assert True\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(repo, 'pyproject.toml'), '[project]\nname = "demo"\n', 'utf8');
+    execFileSync('git', ['add', '-A'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo, windowsHide: true });
+    // Dirty pkg/mod.py so affectedTests/compile detect it
+    fs.writeFileSync(
+      path.join(repo, 'pkg', 'mod.py'),
+      fs.readFileSync(path.join(repo, 'pkg', 'mod.py'), 'utf8') + '# touch\n',
+      'utf8',
+    );
+
+    await ensureRepoSynced(repo, { env });
+    const compileOnly = await runChecksTool({ cwd: repo, compile: true }, { env });
+    assert.equal(compileOnly.isError, false, compileOnly.text);
+    assert.ok(compileOnly.text.includes('py_compile'), compileOnly.text);
+    assert.ok(!compileOnly.text.includes('affected-pytest'), compileOnly.text);
+
+    const affFallback = await runChecksTool({ cwd: repo, affectedTests: true }, { env });
+    assert.equal(affFallback.isError, false, affFallback.text);
+    assert.ok(affFallback.text.includes('env-unavailable'), affFallback.text);
+    assert.ok(affFallback.text.includes('fallback py_compile PASS'), affFallback.text);
+    assert.ok(!affFallback.text.includes('examples/demo/tests/test_demo.py'), affFallback.text);
+
+    // 3. read_slices lineRanges emits deps: (unique vs shared) while skipping import lines; omits deps: on full-file read
+    const { runReadSlicesTool } = await import('../src/tools/read-slices.js');
+    const partialSlice = await runReadSlicesTool({ cwd: repo, lineRanges: ['pkg/mod.py:1-6'] }, { env });
+    assert.equal(partialSlice.isError, false, partialSlice.text);
+    assert.ok(partialSlice.text.includes('deps:') && partialSlice.text.includes('itertools (unique)'), partialSlice.text);
+    assert.ok(!partialSlice.text.includes('Optional ('), `import line should not count as usage: ${partialSlice.text}`);
+
+    const fullSlice = await runReadSlicesTool({ cwd: repo, lineRanges: ['pkg/mod.py:1-20'] }, { env });
+    assert.equal(fullSlice.isError, false, fullSlice.text);
+    assert.ok(!fullSlice.text.includes('deps:'), `full-file read should omit deps:: ${fullSlice.text}`);
+
+    // 4. refactor_plan bundled with 3 sibling text queries over 28 files NEVER truncates `### apply_edits Ready` paths
+    fs.mkdirSync(path.join(repo, 'src', 'many'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'many', 'def.ts'),
+      'export interface LegacyStatusCard { id: string; ok: boolean; }\n',
+      'utf8',
+    );
+    const createdPaths = ['src/many/def.ts'];
+    for (let i = 1; i <= 27; i++) {
+      const rel = `src/many/component_module_feature_panel_entry_${String(i).padStart(2, '0')}.ts`;
+      createdPaths.push(rel);
+      fs.writeFileSync(
+        path.join(repo, rel),
+        `import { LegacyStatusCard } from './def';\nexport function render${i}(s: LegacyStatusCard): boolean { return s.ok; }\n`,
+        'utf8',
+      );
+    }
+    await ensureRepoSynced(repo, { env });
+    const { runBatchSearchTool } = await import('../src/tools/batch-search.js');
+    const rpRes = await runBatchSearchTool(
+      {
+        cwd: repo,
+        queries: [
+          { type: 'refactor_plan', pattern: 'LegacyStatusCard' },
+          { type: 'text', pattern: 'LegacyStatusCard', path: 'src/many' },
+          { type: 'text', pattern: 'render1', path: 'src/many' },
+          { type: 'text', pattern: 'render2', path: 'src/many' },
+        ],
+      },
+      { env },
+    );
+    assert.equal(rpRes.isError, false, rpRes.text);
+    assert.ok(rpRes.text.includes('### apply_edits Ready'), rpRes.text);
+    const pathsMatch = /paths: (\[[^\n]+\])/.exec(rpRes.text);
+    assert.ok(pathsMatch?.[1], `expected intact paths JSON in refactor_plan:\n${rpRes.text}`);
+    const parsedPaths = JSON.parse(pathsMatch[1]) as string[];
+    assert.equal(parsedPaths.length, 28, `expected all 28 files in paths, got ${parsedPaths.length}`);
+
+    // 5. apply_edits astRename emits 0 remaining defs footer + suppresses pre-existing non-parse noise on pure rename
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+    const renRes = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: JSON.stringify([{ paths: createdPaths, target: 'LegacyStatusCard', replacement: 'NextStatusCard', astRename: true }]),
+      },
+      { env },
+    );
+    assert.equal(renRes.isError, false, renRes.text);
+    assert.ok(renRes.text.includes('astRename(LegacyStatusCard->NextStatusCard): 0 remaining defs (skip re-grep)'), renRes.text);
+    assert.ok(renRes.text.includes('| clean |'), `expected clean delta on pure rename:\n${renRes.text}`);
   });
 });

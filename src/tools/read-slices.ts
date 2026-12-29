@@ -253,6 +253,7 @@ function computeSymbolImportDeps(
   startLine: number,
   endLine: number,
   relPath: string,
+  requirePartial = false,
 ): string | null {
   const ext = path.extname(relPath).toLowerCase();
   const { names, importLineIdxs } = extractTopImportBindings(lines, ext);
@@ -260,29 +261,35 @@ function computeSymbolImportDeps(
 
   const sIdx = Math.max(0, Math.trunc(startLine) - 1);
   const eIdx = Math.min(lines.length - 1, Math.trunc(endLine) - 1);
-  const symText = lines.slice(sIdx, eIdx + 1).join('\n');
-  const symTokens = new Set(symText.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
-  const usedInSym = names.filter((n) => symTokens.has(n));
-  if (usedInSym.length === 0) return null;
-
+  const sliceBodyParts: string[] = [];
+  for (let i = sIdx; i <= eIdx; i++) {
+    if (importLineIdxs.has(i)) continue;
+    sliceBodyParts.push(lines[i]!);
+  }
   const restParts: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     if (importLineIdxs.has(i) || (i >= sIdx && i <= eIdx)) continue;
     restParts.push(lines[i]!);
   }
+  if (requirePartial && restParts.length === 0) return null;
+
+  const symTokens = new Set(sliceBodyParts.join('\n').match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
+  const usedInSym = names.filter((n) => symTokens.has(n));
+  if (usedInSym.length === 0) return null;
+
   const restTokens = new Set(restParts.join('\n').match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
   const tagged = usedInSym
-    .slice(0, 12)
+    .slice(0, 16)
     .map((n) => `${n} (${restTokens.has(n) ? 'shared' : 'unique'})`);
-  const suffix = usedInSym.length > 12 ? `, +${usedInSym.length - 12} more` : '';
-  return `deps: ${tagged.join(', ')}${suffix}`.slice(0, 200);
+  const suffix = usedInSym.length > 16 ? `, +${usedInSym.length - 16} more` : '';
+  return `deps: ${tagged.join(', ')}${suffix}`.slice(0, 260);
 }
 
 function formatFileRanges(
   absPath: string,
   relPath: string,
   ranges: readonly [number, number][],
-  withDeps = false,
+  depsMode: 'symbol' | 'slice' | 'none' = 'none',
 ): string {
   const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
   const blocks: string[] = [];
@@ -295,7 +302,10 @@ function formatFileRanges(
     }
     const body: string[] = [];
     for (let i = s; i <= e; i++) body.push(`${i}: ${lines[i - 1]!}`);
-    const depsLine = withDeps ? computeSymbolImportDeps(lines, s, e, relPath) : null;
+    const depsLine =
+      depsMode === 'none'
+        ? null
+        : computeSymbolImportDeps(lines, s, e, relPath, depsMode === 'slice');
     blocks.push(`## ${relPath}:${s}-${e}\n${body.join('\n')}${depsLine ? `\n${depsLine}` : ''}`);
   }
   return blocks.join('\n\n');
@@ -512,7 +522,7 @@ export async function runReadSlicesTool(
   for (const req of resolvedRanges) {
     const span = req.ranges.map(([a, b]) => `${a}-${b}`).join(',');
     if (!shouldEmit(req.abs, req.rel, span)) continue;
-    sections.push(formatFileRanges(req.abs, req.rel, req.ranges, Boolean(req.fromSymbol)));
+    sections.push(formatFileRanges(req.abs, req.rel, req.ranges, req.fromSymbol ? 'symbol' : 'slice'));
   }
 
   const notices: string[] = [];

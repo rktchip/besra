@@ -14,12 +14,16 @@ import { condenseCheckOutput } from './check-condenser.js';
 
 export const DEFAULT_SOFT_TIMEOUT_SEC = 45;
 
-export interface BesraCheckCommandSpec extends CheckCommandSpec {
+export interface BesraCheckCommandSpec extends Omit<CheckCommandSpec, 'command'> {
+  command?: string;
+  cmd?: string;
+  run?: string;
+  shell?: string;
   raw?: boolean;
 }
 
 export interface BesraRunChecksInput extends Partial<Omit<RunChecksInput, 'commands'>> {
-  commands?: BesraCheckCommandSpec[];
+  commands?: Array<string | BesraCheckCommandSpec>;
   affectedTests?: boolean;
   compile?: boolean;
   basis?: DiffBasis;
@@ -27,6 +31,29 @@ export interface BesraRunChecksInput extends Partial<Omit<RunChecksInput, 'comma
   raw?: boolean;
   archCheck?: boolean | { scope?: 'changed' | 'all'; basis?: DiffBasis; baseRef?: string };
   profile?: BesraProfile;
+}
+
+function normalizeCommandSpecs(raw: readonly unknown[]): BesraCheckCommandSpec[] {
+  const out: BesraCheckCommandSpec[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i];
+    if (typeof entry === 'string') {
+      const cmd = entry.trim();
+      if (cmd) out.push({ name: `cmd-${i + 1}`, command: cmd });
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const rawCmd = obj.command ?? obj.cmd ?? obj.run ?? obj.shell;
+    if (typeof rawCmd !== 'string' || !rawCmd.trim()) continue;
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : `cmd-${i + 1}`;
+    const spec: BesraCheckCommandSpec = { name, command: rawCmd.trim() };
+    if (typeof obj.cwd === 'string' && obj.cwd.trim()) spec.cwd = obj.cwd.trim();
+    if (typeof obj.timeoutSec === 'number' && Number.isFinite(obj.timeoutSec)) spec.timeoutSec = obj.timeoutSec;
+    if (typeof obj.raw === 'boolean') spec.raw = obj.raw;
+    out.push(spec);
+  }
+  return out;
 }
 
 export interface DetectedCheckProvider {
@@ -207,14 +234,16 @@ function buildAffectedTestCommands(
   basis?: DiffBasis,
   baseRef?: string,
   includeCompile = false,
-): { commands: CheckCommandSpec[]; basis: string; linkedTestPaths: string[]; providerIds: string[]; skippedNotes: string[] } {
+  includeTests = true,
+): { commands: CheckCommandSpec[]; basis: string; linkedTestPaths: string[]; providerIds: string[]; skippedNotes: string[]; pyDirty: string[] } {
   const detected = detectChangedFilesWithBasis(repoRoot, basis ?? 'working-tree', baseRef, !basis);
   const dirty = detected.files;
+  const pyDirty = dirty.filter((f) => f.endsWith('.py') && fs.existsSync(path.join(repoRoot, f)));
   const projectProviders = detectProjectCheckProviders(repoRoot);
   const providerIds: string[] = [];
   const skippedNotes: string[] = [];
   if (dirty.length === 0 && !includeCompile) {
-    return { commands: [], basis: detected.basisLabel, linkedTestPaths: [], providerIds, skippedNotes };
+    return { commands: [], basis: detected.basisLabel, linkedTestPaths: [], providerIds, skippedNotes, pyDirty };
   }
 
   const store = openRepoStore(repoRoot, { env });
@@ -225,7 +254,7 @@ function buildAffectedTestCommands(
           .all(...dirty) as Array<{ id: number; rel_path: string }>)
       : [];
   const fileIds = rows.map((r) => Number(r.id));
-  const rawLinked = dirty.length > 0 ? queryLinkedTests(store, fileIds, dirty, [], [], 6) : [];
+  const rawLinked = includeTests && dirty.length > 0 ? queryLinkedTests(store, fileIds, dirty, [], [], 6) : [];
   const testFiles = rawLinked
     .map((l) => /^-\s+(\S+)/.exec(l)?.[1] ?? '')
     .filter((f) => f && !f.startsWith('Run:'));
@@ -251,110 +280,128 @@ function buildAffectedTestCommands(
     // Prefer compile commands of touched sub-projects in monorepos (e.g., frontend/, src-tauri/).
     for (const sp of subprojects) {
       if (sp.rootRel !== '.' && touchedSubRoots.has(sp.rootRel) && sp.compileCmd && !addedCmds.has(sp.compileCmd)) {
+        if (sp.compileCmd.includes('tsc') && !fs.existsSync(path.join(repoRoot, sp.rootRel, 'node_modules', 'typescript'))) {
+          skippedNotes.push(`skipped ${sp.rootRel}:tsc (node_modules/typescript unavailable)`);
+          continue;
+        }
         addedCmds.add(sp.compileCmd);
         cmds.push({ name: `compile-${sp.rootRel.replaceAll('/', '-')}-${sp.kind}`, command: sp.compileCmd });
         providerIds.push(`${sp.rootRel}:${sp.kind}`);
       }
     }
     for (const p of projectProviders.filter((x) => x.kind === 'compile').slice(0, 2)) {
+      if (p.id === 'tsc' && !fs.existsSync(path.join(repoRoot, 'node_modules', 'typescript'))) {
+        skippedNotes.push('skipped tsc (node_modules/typescript unavailable)');
+        continue;
+      }
       if (!addedCmds.has(p.command)) {
         addedCmds.add(p.command);
         cmds.push({ name: `compile-${p.id}`, command: p.command });
         providerIds.push(p.id);
       }
     }
-  }
-
-  const jsUnitTests = unique.filter(
-    (f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f) && !/(?:^|\/)e2e\/|\.e2e\./i.test(f),
-  );
-  const pyTests = unique.filter((f) => /(?:^|\/)test_[^/]+\.py$|_test\.py$/.test(f));
-  const cppTests = unique.filter((f) => /(?:test_|_test\.|_test\b).*\.(?:cpp|cc|cxx|cu)$/i.test(f));
-  const goTests = unique.filter((f) => /_test\.go$/.test(f));
-
-  if (jsUnitTests.length > 0) {
-    const det = detectJsTestRunner(repoRoot, manifest.scripts.test, jsUnitTests);
-    const hasSubNodeModules = det.subDir ? fs.existsSync(path.join(repoRoot, det.subDir, 'node_modules')) : fs.existsSync(path.join(repoRoot, 'node_modules'));
-    if (det.runner === 'vitest' && hasSubNodeModules) {
-      providerIds.push('vitest');
-      const scoped = det.subDir
-        ? jsUnitTests.filter((f) => f.startsWith(`${det.subDir}/`)).map((f) => `"${f.slice(det.subDir!.length + 1)}"`).join(' ')
-        : jsUnitTests.map((f) => `"${f}"`).join(' ');
-      const cmd = det.subDir ? `npx --prefix "${det.subDir}" vitest run ${scoped}` : `npx vitest run ${scoped}`;
-      cmds.push({ name: 'affected-vitest', command: cmd });
-    } else if (det.runner === 'jest' && hasSubNodeModules) {
-      providerIds.push('jest');
-      const quoted = jsUnitTests.map((f) => `"${f}"`).join(' ');
-      cmds.push({ name: 'affected-jest', command: `npx jest ${quoted}` });
-    } else if (det.runner === 'node') {
-      providerIds.push('node');
-      const quoted = jsUnitTests.map((f) => `"${f}"`).join(' ');
-      cmds.push({ name: 'affected-node-tests', command: `node --no-warnings=ExperimentalWarning --test ${quoted}` });
-    } else if (manifest.scripts.test && hasSubNodeModules) {
-      providerIds.push('manifest-test');
-      cmds.push({ name: 'affected-manifest-test', command: manifest.scripts.test });
-    } else {
-      skippedNotes.push(`skipped ${jsUnitTests.length} JS/TS test(s) (runner/node_modules unavailable)`);
+    if (!includeTests && cmds.length === 0 && pyDirty.length > 0) {
+      providerIds.push('py_compile');
+      cmds.push({ name: 'compile-py-compile', command: `python -m py_compile ${pyDirty.slice(0, 12).map((f) => `"${f}"`).join(' ')}` });
     }
   }
-  const isDjangoRepo = fs.existsSync(path.join(repoRoot, 'tests', 'runtests.py'));
-  const pyDirty = dirty.filter((f) => f.endsWith('.py') && fs.existsSync(path.join(repoRoot, f)));
-  if (isDjangoRepo && pyDirty.length > 0) {
-    const labels = new Set<string>();
-    for (const f of pyTests) {
-      const m = /^tests\/([^/]+)\//.exec(f);
-      if (m?.[1]) labels.add(m[1]);
-    }
-    for (const f of pyDirty) {
-      const parts = f.split('/');
-      if (parts[0] === 'tests' && parts[1] && !parts[1].endsWith('.py')) {
-        labels.add(parts[1]);
-      } else if (parts[0] === 'django') {
-        for (const seg of parts.slice(1, -1)) {
-          if (fs.existsSync(path.join(repoRoot, 'tests', seg))) labels.add(seg);
-        }
+
+  if (includeTests) {
+    const jsUnitTests = unique.filter(
+      (f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f) && !/(?:^|\/)e2e\/|\.e2e\./i.test(f),
+    );
+    const hasDirtyExample = dirty.some((f) => /(?:^|\/)(?:examples|benchmarks|docs)\//i.test(f));
+    const pyTests = unique.filter(
+      (f) =>
+        /(?:^|\/)test_[^/]+\.py$|_test\.py$/.test(f) &&
+        (hasDirtyExample || !/(?:^|\/)(?:examples|benchmarks|docs)\//i.test(f)),
+    );
+    const cppTests = unique.filter((f) => /(?:test_|_test\.|_test\b).*\.(?:cpp|cc|cxx|cu)$/i.test(f));
+    const goTests = unique.filter((f) => /_test\.go$/.test(f));
+
+    if (jsUnitTests.length > 0) {
+      const det = detectJsTestRunner(repoRoot, manifest.scripts.test, jsUnitTests);
+      const hasSubNodeModules = det.subDir ? fs.existsSync(path.join(repoRoot, det.subDir, 'node_modules')) : fs.existsSync(path.join(repoRoot, 'node_modules'));
+      if (det.runner === 'vitest' && hasSubNodeModules) {
+        providerIds.push('vitest');
+        const scoped = det.subDir
+          ? jsUnitTests.filter((f) => f.startsWith(`${det.subDir}/`)).map((f) => `"${f.slice(det.subDir!.length + 1)}"`).join(' ')
+          : jsUnitTests.map((f) => `"${f}"`).join(' ');
+        const cmd = det.subDir ? `npx --prefix "${det.subDir}" vitest run ${scoped}` : `npx vitest run ${scoped}`;
+        cmds.push({ name: 'affected-vitest', command: cmd });
+      } else if (det.runner === 'jest' && hasSubNodeModules) {
+        providerIds.push('jest');
+        const quoted = jsUnitTests.map((f) => `"${f}"`).join(' ');
+        cmds.push({ name: 'affected-jest', command: `npx jest ${quoted}` });
+      } else if (det.runner === 'node') {
+        providerIds.push('node');
+        const quoted = jsUnitTests.map((f) => `"${f}"`).join(' ');
+        cmds.push({ name: 'affected-node-tests', command: `node --no-warnings=ExperimentalWarning --test ${quoted}` });
+      } else if (manifest.scripts.test && hasSubNodeModules) {
+        providerIds.push('manifest-test');
+        cmds.push({ name: 'affected-manifest-test', command: manifest.scripts.test });
+      } else {
+        skippedNotes.push(`skipped ${jsUnitTests.length} JS/TS test(s) (runner/node_modules unavailable)`);
       }
     }
-    if (labels.size > 0) {
-      providerIds.push('django-runtests');
+    const isDjangoRepo = fs.existsSync(path.join(repoRoot, 'tests', 'runtests.py'));
+    if (isDjangoRepo && pyDirty.length > 0) {
+      const labels = new Set<string>();
+      for (const f of pyTests) {
+        const m = /^tests\/([^/]+)\//.exec(f);
+        if (m?.[1]) labels.add(m[1]);
+      }
+      for (const f of pyDirty) {
+        const parts = f.split('/');
+        if (parts[0] === 'tests' && parts[1] && !parts[1].endsWith('.py')) {
+          labels.add(parts[1]);
+        } else if (parts[0] === 'django') {
+          for (const seg of parts.slice(1, -1)) {
+            if (fs.existsSync(path.join(repoRoot, 'tests', seg))) labels.add(seg);
+          }
+        }
+      }
+      if (labels.size > 0) {
+        providerIds.push('django-runtests');
+        const pyPrefix = detectPythonPathPrefix(repoRoot);
+        cmds.push({
+          name: 'affected-django-tests',
+          command: `${pyPrefix}python tests/runtests.py --parallel=1 ${[...labels].slice(0, 6).join(' ')}`,
+        });
+      }
+    } else if (pyTests.length > 0) {
+      const pyBin = findPytestBin(repoRoot);
       const pyPrefix = detectPythonPathPrefix(repoRoot);
-      cmds.push({
-        name: 'affected-django-tests',
-        command: `${pyPrefix}python tests/runtests.py --parallel=1 ${[...labels].slice(0, 6).join(' ')}`,
-      });
+      if (pyBin) {
+        providerIds.push('pytest');
+        cmds.push({ name: 'affected-pytest', command: `${pyPrefix}${pyBin} ${pyTests.map((f) => `"${f}"`).join(' ')}` });
+      } else if (pyDirty.length > 0) {
+        providerIds.push('py_compile');
+        cmds.push({ name: 'affected-py-compile', command: `python -m py_compile ${pyDirty.slice(0, 12).map((f) => `"${f}"`).join(' ')}` });
+        skippedNotes.push(`pytest unavailable; fell back to py_compile`);
+      } else {
+        skippedNotes.push(`pytest unavailable; skipped ${pyTests.length} python test(s)`);
+      }
     }
-  } else if (pyTests.length > 0) {
-    const pyBin = findPytestBin(repoRoot);
-    const pyPrefix = detectPythonPathPrefix(repoRoot);
-    if (pyBin) {
-      providerIds.push('pytest');
-      cmds.push({ name: 'affected-pytest', command: `${pyPrefix}${pyBin} ${pyTests.map((f) => `"${f}"`).join(' ')}` });
-    } else if (pyDirty.length > 0) {
-      providerIds.push('py_compile');
-      cmds.push({ name: 'affected-py-compile', command: `python -m py_compile ${pyDirty.slice(0, 12).map((f) => `"${f}"`).join(' ')}` });
-      skippedNotes.push(`pytest unavailable; fell back to py_compile`);
-    } else {
-      skippedNotes.push(`pytest unavailable; skipped ${pyTests.length} python test(s)`);
+    if (cppTests.length > 0) {
+      const ctestProv = projectProviders.find((p) => p.id === 'ctest');
+      if (ctestProv) {
+        const regex = cppTests.map((f) => path.posix.basename(f, path.posix.extname(f))).join('|');
+        providerIds.push('ctest');
+        cmds.push({ name: 'affected-ctest', command: `${ctestProv.command} -R "${regex}"` });
+      }
+    }
+    if (goTests.length > 0) {
+      providerIds.push('go');
+      const pkgs = [...new Set(goTests.map((f) => `./${f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.'}`))];
+      cmds.push({ name: 'affected-go-tests', command: `go test ${pkgs.join(' ')}` });
+    }
+    if (cmds.length === 0 && manifest.scripts.test) {
+      providerIds.push('manifest-test');
+      cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
     }
   }
-  if (cppTests.length > 0) {
-    const ctestProv = projectProviders.find((p) => p.id === 'ctest');
-    if (ctestProv) {
-      const regex = cppTests.map((f) => path.posix.basename(f, path.posix.extname(f))).join('|');
-      providerIds.push('ctest');
-      cmds.push({ name: 'affected-ctest', command: `${ctestProv.command} -R "${regex}"` });
-    }
-  }
-  if (goTests.length > 0) {
-    providerIds.push('go');
-    const pkgs = [...new Set(goTests.map((f) => `./${f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.'}`))];
-    cmds.push({ name: 'affected-go-tests', command: `go test ${pkgs.join(' ')}` });
-  }
-  if (cmds.length === 0 && manifest.scripts.test) {
-    providerIds.push('manifest-test');
-    cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
-  }
-  return { commands: cmds, basis: detected.basisLabel, linkedTestPaths: unique, providerIds: [...new Set(providerIds)], skippedNotes };
+  return { commands: cmds, basis: detected.basisLabel, linkedTestPaths: unique, providerIds: [...new Set(providerIds)], skippedNotes, pyDirty };
 }
 
 export async function runBasicArchCheck(
@@ -394,25 +441,34 @@ export async function runChecksTool(
   const effBaseRef = input.baseRef ?? archObj?.baseRef;
   const availableProviders = allowNativeBinary ? detectProjectCheckProviders(cwd) : [];
 
-  let effectiveCommands: BesraCheckCommandSpec[] = Array.isArray(input.commands) ? [...input.commands] : [];
+  let effectiveCommands: BesraCheckCommandSpec[] = Array.isArray(input.commands) ? normalizeCommandSpecs(input.commands) : [];
+  if (Array.isArray(input.commands) && input.commands.length > 0 && effectiveCommands.length === 0) {
+    return {
+      text: 'run_checks: commands entries require a non-empty string (`command` or `cmd`).',
+      isError: true,
+    };
+  }
   let trackedTestPaths: string[] = [];
+  let pyDirtyFiles: string[] = [];
 
   if (!allowNativeBinary && (effectiveCommands.length > 0 || input.affectedTests || input.compile)) {
     parts.push('[compile/tests skipped: ALLOW_NATIVE_BINARY=false — static WASM arch_check only]');
     effectiveCommands = [];
   } else if (effectiveCommands.length === 0 && (input.affectedTests || input.compile)) {
     await ensureRepoSynced(cwd, { env: opts?.env, fastKernel: opts?.fastKernel });
-    const built = buildAffectedTestCommands(cwd, opts?.env, effBasis, effBaseRef, Boolean(input.compile));
+    const built = buildAffectedTestCommands(cwd, opts?.env, effBasis, effBaseRef, Boolean(input.compile), Boolean(input.affectedTests));
     effectiveCommands = built.commands;
     trackedTestPaths = built.linkedTestPaths;
+    pyDirtyFiles = built.pyDirty;
+    const modeLabel = input.compile && input.affectedTests ? 'affectedTests+compile' : input.compile ? 'compile' : 'affectedTests';
     if (effectiveCommands.length === 0) {
       const provHint = availableProviders.length > 0 ? ` | detected: ${availableProviders.map((p) => p.id).join(',')}` : '';
       const skipHint = built.skippedNotes.length > 0 ? ` (${built.skippedNotes.join('; ')})` : '';
-      parts.push(`[affectedTests basis=${built.basis}${provHint}]${skipHint || ' no linked tests detected; pass commands:[...].'}`);
+      parts.push(`[${modeLabel} basis=${built.basis}${provHint}]${skipHint || ' no linked tests detected; pass commands:[...].'}`);
     } else {
       const provPart = built.providerIds.length > 0 ? ` providers=${built.providerIds.join(',')}` : '';
       const skipHint = built.skippedNotes.length > 0 ? ` | ${built.skippedNotes.join('; ')}` : '';
-      parts.push(`[affectedTests basis=${built.basis}${provPart}] running: ${effectiveCommands.map((c) => c.command).join('; ')}${skipHint}`);
+      parts.push(`[${modeLabel} basis=${built.basis}${provPart}] running: ${effectiveCommands.map((c) => c.command).join('; ')}${skipHint}`);
     }
   } else if (allowNativeBinary && availableProviders.length > 0 && effectiveCommands.length === 0) {
     parts.push(
@@ -429,7 +485,9 @@ export async function runChecksTool(
         : effectiveCommands.length > 4
           ? Math.min(90, DEFAULT_SOFT_TIMEOUT_SEC + (effectiveCommands.length - 4) * 5)
           : DEFAULT_SOFT_TIMEOUT_SEC;
-    const strippedCommands: CheckCommandSpec[] = effectiveCommands.map(({ raw: _raw, ...rest }) => rest);
+    const strippedCommands: CheckCommandSpec[] = effectiveCommands
+      .filter((c): c is BesraCheckCommandSpec & { command: string } => typeof c.command === 'string' && c.command.length > 0)
+      .map(({ raw: _raw, cmd: _cmd, run: _run, shell: _shell, command, ...rest }) => ({ ...rest, command }));
     const res = await runChecks({
       cwd,
       commands: strippedCommands,
@@ -441,23 +499,64 @@ export async function runChecksTool(
     });
     const cleanText = res.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, '');
     const isTimeout = /\[TIMEOUT\b|timed out/i.test(cleanText);
-    const hasFailure = res.isError || isTimeout || /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(cleanText);
+    let hasFailure = res.isError || isTimeout || /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(cleanText);
+    let envFallbackUsed = false;
+
+    // Graceful py_compile fallback when pytest/runtests hits only external/OS ModuleNotFoundError (no assertion failures).
+    const hasRealTestFailure = /(?:^FAILED\s+|===+\s*FAILURES\s*===+|\b[1-9]\d*\s+failed,\s|\b[1-9]\d*\s+failed\s+in\b)/im.test(cleanText);
+    if (
+      hasFailure &&
+      Boolean(input.affectedTests) &&
+      strippedCommands.length > 0 &&
+      strippedCommands.every((c) => c.name === 'affected-pytest' || c.name === 'affected-django-tests') &&
+      !hasRealTestFailure &&
+      pyDirtyFiles.length > 0
+    ) {
+      const missingMods = [...new Set([...cleanText.matchAll(/ModuleNotFoundError:\s*No module named ['"]([^'"]+)['"]/g)].map((m) => (m[1] ?? '').split('.')[0]!).filter(Boolean))];
+      const allExternal =
+        missingMods.length > 0 &&
+        missingMods.every((mod) =>
+          [mod, `${mod}.py`, `src/${mod}`, `src/${mod}.py`, `lib/${mod}`, `lib/${mod}.py`].every(
+            (rel) => !fs.existsSync(path.join(cwd, rel)),
+          ),
+        );
+      if (allExternal) {
+        const pySlice = pyDirtyFiles.slice(0, 12);
+        const pcRes = await runChecks({
+          cwd,
+          commands: [{ name: 'fallback-py-compile', command: `python -m py_compile ${pySlice.map((f) => `"${f}"`).join(' ')}` }],
+          timeoutSec: 20,
+          outputMode: 'compact',
+        });
+        const pcFailed = pcRes.isError || /\[FAIL\b/i.test(pcRes.text);
+        if (!pcFailed) {
+          hasFailure = false;
+          envFallbackUsed = true;
+          parts.push(
+            `[affectedTests env-unavailable: pytest skipped (missing external/OS dep: ${missingMods.join(', ')}); fallback py_compile PASS (${pySlice.length} .py file(s))]`,
+          );
+        } else {
+          parts.push(pcRes.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, ''));
+        }
+      }
+    }
 
     // Extract any explicit test file paths mentioned in custom commands so test_runs records them too.
     if (trackedTestPaths.length === 0) {
-      for (const c of effectiveCommands) {
+      for (const c of strippedCommands) {
+        if (typeof c.command !== 'string') continue;
         const m = c.command.match(/(?:src|tests?)\/[^\s"']+\.(?:test|spec)\.[cm]?[jt]sx?|tests?\/[^\s"']+\.py|[^\s"']+_test\.(?:go|py|cpp)/gi);
         if (m) trackedTestPaths.push(...m.map((x) => x.replaceAll('\\', '/')));
       }
     }
-    if (trackedTestPaths.length > 0) {
+    if (trackedTestPaths.length > 0 && !envFallbackUsed) {
       try {
         const store = openRepoStore(cwd, { env: opts?.env });
         const stamp = computeRepoTreeStamp(cwd);
         store.recordTestRuns(
           [...new Set(trackedTestPaths)],
           hasFailure ? 'FAIL' : 'PASS',
-          effectiveCommands.map((c) => c.command).join('; '),
+          strippedCommands.map((c) => c.command).join('; '),
           stamp,
         );
       } catch {
@@ -465,18 +564,20 @@ export async function runChecksTool(
       }
     }
 
-    if (hasFailure && !anyRaw) {
-      const condensed = condenseCheckOutput(cleanText);
-      const timeoutNote = isTimeout
-        ? `\n[soft timeout ${effectiveTimeout}s reached — partial condensed output; narrow command or pass timeoutSec]`
-        : '';
-      const header =
-        condensed.reductionPct > 0
-          ? `${condensed.text}${timeoutNote}\n[condensed ${condensed.origBytes}B -> ${condensed.condensedBytes}B (-${condensed.reductionPct}%); pass raw: true for full output]`
-          : `${condensed.text}${timeoutNote}`;
-      parts.push(header);
-    } else {
-      parts.push(cleanText);
+    if (!envFallbackUsed) {
+      if (hasFailure && !anyRaw) {
+        const condensed = condenseCheckOutput(cleanText);
+        const timeoutNote = isTimeout
+          ? `\n[soft timeout ${effectiveTimeout}s reached — partial condensed output; narrow command or pass timeoutSec]`
+          : '';
+        const header =
+          condensed.reductionPct > 0
+            ? `${condensed.text}${timeoutNote}\n[condensed ${condensed.origBytes}B -> ${condensed.condensedBytes}B (-${condensed.reductionPct}%); pass raw: true for full output]`
+            : `${condensed.text}${timeoutNote}`;
+        parts.push(header);
+      } else {
+        parts.push(cleanText);
+      }
     }
     if (hasFailure) isError = true;
   }

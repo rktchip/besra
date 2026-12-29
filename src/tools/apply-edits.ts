@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { runApplyEdits, type ApplyEditsInput, type FileEdit } from '../adapters/agy-fast.js';
+import { openRepoStore } from '../adapters/sqlite-store.js';
 import { runArchCheck } from '../checks/engine.js';
 import { checkBesraConfigTamper, findUnreasonedSuppressions } from '../cli/guard.js';
 import { APPLY_EDITS_MAX_BYTES, enforceByteBudget, utf8Bytes } from '../core/budget.js';
@@ -576,6 +577,29 @@ export async function runApplyEditsTool(
     }
   }
 
+  const astRenamePairs: Array<{ target: string; replacement: string }> = [];
+  const seenRenameKey = new Set<string>();
+  let isPureRenameOnly = Boolean(rawEntries && rawEntries.length > 0);
+  if (rawEntries) {
+    for (const entry of rawEntries) {
+      if (!entry || entry.create !== undefined || !Array.isArray(entry.hunks) || entry.hunks.length === 0) {
+        isPureRenameOnly = false;
+        continue;
+      }
+      for (const h of entry.hunks) {
+        const isRen = Boolean(h.astRename) || (Boolean(h.wholeWord) && Boolean(h.replaceAll));
+        if (!isRen) isPureRenameOnly = false;
+        if (h.astRename && typeof h.target === 'string' && h.target.trim() && h.target !== h.replacement) {
+          const k = `${h.target}\0${h.replacement}`;
+          if (!seenRenameKey.has(k)) {
+            seenRenameKey.add(k);
+            astRenamePairs.push({ target: h.target, replacement: h.replacement });
+          }
+        }
+      }
+    }
+  }
+
   let resolvedEntries: FileEdit[] | null = null;
   if (rawEntries) {
     const anchRes = await resolveAnchoredHunks(rawEntries, beforeTexts, repoRoot);
@@ -684,11 +708,58 @@ export async function runApplyEditsTool(
   const syncT0 = performance.now();
   await syncTouchedFiles(repoRoot, touchedRelPaths, { env: opts?.env });
   const syncMs = Math.round(performance.now() - syncT0);
-  const delta = await computeDeltaSummary(repoRoot, touchedRelPaths, opts?.env);
-  const advisoryStr = advisories.length > 0 ? ` | ${advisories.join(' | ')}` : '';
-  const verifyHint = detectProjectCheckProviders(repoRoot).length > 0 ? ' | verify: run_checks({affectedTests:true})' : '';
 
-  const footer = `\n[delta] +${totalAdded}/-${totalRemoved} LOC (${touchedRelPaths.length} files) | ${delta}${advisoryStr}${verifyHint} | synced ${syncMs} ms | undo: besra undo ${undoId}`;
+  let delta: string;
+  if (isPureRenameOnly && totalAdded === totalRemoved) {
+    const report = await runArchCheck(repoRoot, {
+      scope: 'changed',
+      changedFiles: touchedRelPaths,
+      env: opts?.env,
+    });
+    const parseErrs = report.findings.filter((f) => f.rule === 'parse_error');
+    delta = parseErrs.length > 0 ? `${parseErrs.length} parse_error` : 'clean';
+  } else {
+    delta = await computeDeltaSummary(repoRoot, touchedRelPaths, opts?.env);
+  }
+
+  const renameNotes: string[] = [];
+  if (astRenamePairs.length > 0) {
+    try {
+      const store = openRepoStore(repoRoot, { env: opts?.env });
+      const touchedSet = new Set(touchedRelPaths.map((p) => p.replaceAll('\\', '/')));
+      for (const pair of astRenamePairs.slice(0, 3)) {
+        const rows = store.db
+          .prepare(
+            `SELECT DISTINCT f.rel_path FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ? LIMIT 10`,
+          )
+          .all(pair.target) as Array<{ rel_path: string }>;
+        const remaining = rows.map((r) => r.rel_path).filter((p) => !touchedSet.has(p)).slice(0, 5);
+        if (remaining.length === 0) {
+          renameNotes.push(`astRename(${pair.target}->${pair.replacement}): 0 remaining defs (skip re-grep)`);
+        } else {
+          renameNotes.push(`astRename(${pair.target}): ${remaining.length} other def(s) in ${remaining.join(', ')}`);
+        }
+      }
+    } catch {
+      // ignore rename check errors
+    }
+  }
+
+  const renameStr = renameNotes.length > 0 ? ` | ${renameNotes.join(' | ')}` : '';
+  const advisoryStr = advisories.length > 0 ? ` | ${advisories.join(' | ')}` : '';
+  const providers = detectProjectCheckProviders(repoRoot);
+  const hasRunnableCompile = providers.some(
+    (p) => p.kind === 'compile' && (p.id !== 'tsc' || fs.existsSync(path.join(repoRoot, 'node_modules', 'typescript'))),
+  );
+  const hasTest = providers.some((p) => p.kind === 'test');
+  const verifyHint = hasRunnableCompile
+    ? ' | verify: run_checks({compile:true,affectedTests:true})'
+    : hasTest || providers.length > 0
+      ? ' | verify: run_checks({affectedTests:true})'
+      : '';
+
+  const footer = `\n[delta] +${totalAdded}/-${totalRemoved} LOC (${touchedRelPaths.length} files) | ${delta}${renameStr}${advisoryStr}${verifyHint} | synced ${syncMs} ms | undo: besra undo ${undoId}`;
   return {
     text: enforceByteBudget(`${res.text}${footer}`, APPLY_EDITS_MAX_BYTES),
     isError: false,
