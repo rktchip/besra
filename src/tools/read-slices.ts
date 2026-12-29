@@ -329,6 +329,43 @@ function extractTopImportBindings(
         }
       }
     }
+  } else if (ext === '.swift') {
+    for (let i = 0; i < maxScan; i++) {
+      const m = /^import\s+(?:(?:struct|class|func|enum|protocol|var|let|typealias)\s+)?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)/.exec(lines[i]!.trim());
+      if (m?.[1]) { importLineIdxs.add(i); addName(m[1].split('.').pop() ?? m[1], i + 1); }
+    }
+  } else if (ext === '.dart') {
+    for (let i = 0; i < maxScan; i++) {
+      const m = /^(?:import|export|part(?:\s+of)?)\s+['"]([^'"]+)['"]/.exec(lines[i]!.trim());
+      if (m?.[1]) { importLineIdxs.add(i); addName((m[1].split('/').pop() ?? m[1]).replace(/\.dart$/i, ''), i + 1); }
+    }
+  } else if (ext === '.rb' || ext === '.rake' || ext === '.gemspec') {
+    for (let i = 0; i < maxScan; i++) {
+      const m = /^require(?:_relative)?\s+\(?['"]([^'"]+)['"]/.exec(lines[i]!.trim());
+      if (m?.[1]) { importLineIdxs.add(i); addName((m[1].split('/').pop() ?? m[1]).replace(/\.rb$/i, ''), i + 1); }
+    }
+  } else if (ext === '.lua' || ext === '.luau') {
+    for (let i = 0; i < maxScan; i++) {
+      const m = /\brequire\s*\(?['"]([^'"]+)['"]/.exec(lines[i]!.trim());
+      if (m?.[1]) { importLineIdxs.add(i); addName(m[1].split(/[/.]/).pop() ?? m[1], i + 1); }
+    }
+  } else if (ext === '.sol') {
+    for (let i = 0; i < maxScan; i++) {
+      const m = /^import\s+(?:\{([^}]+)\}\s+from\s+)?['"]([^'"]+)['"]/.exec(lines[i]!.trim());
+      if (m?.[2]) {
+        importLineIdxs.add(i);
+        if (m[1]) {
+          for (const item of m[1].split(',')) addName(item.trim().split(/\s+as\s+/).pop() ?? '', i + 1);
+        } else {
+          addName((m[2].split('/').pop() ?? m[2]).replace(/\.sol$/i, ''), i + 1);
+        }
+      }
+    }
+  } else if (ext === '.liquid') {
+    for (let i = 0; i < maxScan; i++) {
+      const m = /\{%-?\s*(?:render|include|section|sections|layout)\s+['"]?([A-Za-z0-9_/-]+)/.exec(lines[i]!.trim());
+      if (m?.[1] && m[1] !== 'none') { importLineIdxs.add(i); addName(m[1].split('/').pop() ?? m[1], i + 1); }
+    }
   }
   return { names: [...names.entries()].map(([name, line]) => ({ name, line })), importLineIdxs };
 }

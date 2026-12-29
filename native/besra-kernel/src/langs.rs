@@ -6,7 +6,7 @@ extern "C" {
     fn tree_sitter_kotlin() -> *const ();
 }
 
-pub const LANGUAGES: [&str; 13] = [
+pub const LANGUAGES: [&str; 20] = [
     "typescript",
     "tsx",
     "javascript",
@@ -20,6 +20,13 @@ pub const LANGUAGES: [&str; 13] = [
     "csharp",
     "php",
     "kotlin",
+    "swift",
+    "dart",
+    "ruby",
+    "lua",
+    "luau",
+    "solidity",
+    "liquid",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -38,6 +45,11 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         "kotlin" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_kotlin) }.into())
         }
+        "swift" => Some(tree_sitter_swift::LANGUAGE.into()),
+        "dart" => Some(tree_sitter_dart::LANGUAGE.into()),
+        "ruby" => Some(tree_sitter_ruby::LANGUAGE.into()),
+        "lua" | "luau" => Some(tree_sitter_lua::LANGUAGE.into()),
+        "solidity" => Some(tree_sitter_solidity::LANGUAGE.into()),
         _ => None,
     }
 }

@@ -1,0 +1,11 @@
+---
+import Layout from '../layouts/Layout.astro';
+import HeroBanner from '../components/HeroBanner.astro';
+
+export function buildTitle(site: string): string {
+  return `${site} — Home`;
+}
+---
+<Layout title={buildTitle('Besra')}>
+  <HeroBanner />
+</Layout>

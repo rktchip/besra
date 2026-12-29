@@ -30,12 +30,15 @@ import { extractJavaFile, extractKotlinFile } from '../extractors/android-extrac
 import { extractAndroidManifestFile, extractGradleFile } from '../extractors/android-seams.js';
 import { extractCppFile } from '../extractors/cpp-extractor.js';
 import { extractCSharpFile } from '../extractors/csharp-extractor.js';
+import { extractDartFile } from '../extractors/dart-extractor.js';
 import { extractDrizzleTablesFromTs } from '../extractors/entities/drizzle.js';
 import { extractPrismaFile } from '../extractors/entities/prisma.js';
 import { getCachedActiveProviders } from '../extractors/entities/registry.js';
 import { extractSqlFile } from '../extractors/entities/sql-ddl.js';
 import { extractGoFile } from '../extractors/go-extractor.js';
 import { extractDockerComposeFile, extractTerraformFile } from '../extractors/infra-seams.js';
+import { extractLiquidFile } from '../extractors/liquid-extractor.js';
+import { extractLuaFile } from '../extractors/lua-extractor.js';
 import { detectSubprojects } from '../extractors/manifest-extractor.js';
 import { extractGraphQlFile, extractOpenApiFile } from '../extractors/manifest-extractor.js';
 import { extractMarkdownFile } from '../extractors/markdown-extractor.js';
@@ -43,7 +46,11 @@ import { extractPhpFile } from '../extractors/php-extractor.js';
 import { extractPowerShellFile } from '../extractors/powershell-extractor.js';
 import { countLines, extractInlineDocTags, findUnreasonedSuppressions, sha1Hex, type ExtractedFileRecord, type ExtractedHygieneIssue } from '../extractors/protocol.js';
 import { extractPythonFile } from '../extractors/python-extractor.js';
+import { extractRubyFile } from '../extractors/ruby-extractor.js';
 import { extractRustFile } from '../extractors/rust-extractor.js';
+import { extractSolidityFile } from '../extractors/solidity-extractor.js';
+import { extractSwiftFile } from '../extractors/swift-extractor.js';
+import { tierToExtractedFileRecord } from '../extractors/tier-adapter.js';
 import { extractSfcFile, extractTsFile, registerTsSourceHook } from '../extractors/ts-extractor.js';
 import { recomputeCommunities } from '../store/communities.js';
 
@@ -79,8 +86,26 @@ registerLanguageExtractor(['c', 'cpp'], extractCppFile);
 registerLanguageExtractor(['markdown'], extractMarkdownFile);
 registerLanguageExtractor(['openapi'], extractOpenApiFile);
 registerLanguageExtractor(['graphql'], extractGraphQlFile);
-registerLanguageExtractor(['vue', 'svelte'], (root, rel, src, st, lang) =>
-  extractSfcFile(root, rel, src, st, lang === 'svelte' ? 'svelte' : 'vue'),
+registerLanguageExtractor(['vue', 'svelte', 'astro'], (root, rel, src, st, lang) =>
+  extractSfcFile(root, rel, src, st, lang === 'svelte' ? 'svelte' : lang === 'astro' ? 'astro' : 'vue'),
+);
+registerLanguageExtractor(['swift'], (_root, rel, src, st, lang) =>
+  tierToExtractedFileRecord(rel, src, st, lang, extractSwiftFile(rel, src)),
+);
+registerLanguageExtractor(['dart'], (_root, rel, src, st, lang) =>
+  tierToExtractedFileRecord(rel, src, st, lang, extractDartFile(rel, src)),
+);
+registerLanguageExtractor(['ruby'], (_root, rel, src, st, lang) =>
+  tierToExtractedFileRecord(rel, src, st, lang, extractRubyFile(rel, src)),
+);
+registerLanguageExtractor(['lua', 'luau'], (_root, rel, src, st, lang) =>
+  tierToExtractedFileRecord(rel, src, st, lang, extractLuaFile(rel, src)),
+);
+registerLanguageExtractor(['solidity'], (_root, rel, src, st, lang) =>
+  tierToExtractedFileRecord(rel, src, st, lang, extractSolidityFile(rel, src)),
+);
+registerLanguageExtractor(['liquid'], (_root, rel, src, st, lang) =>
+  tierToExtractedFileRecord(rel, src, st, lang, extractLiquidFile(rel, src)),
 );
 registerLanguageExtractor(['gradle'], extractGradleFile);
 registerLanguageExtractor(['manifest'], extractAndroidManifestFile);
@@ -283,6 +308,7 @@ const BATCH_SKIP_LANGS = new Set<SupportedLang>([
   'graphql',
   'vue',
   'svelte',
+  'astro',
   'gradle',
   'manifest',
   'terraform',

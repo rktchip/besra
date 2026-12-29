@@ -704,7 +704,7 @@ export class BesraStore {
     const updStmt = this.db.prepare('UPDATE edges SET to_file_id = ?, to_symbol_id = ?, confidence = ? WHERE id = ?');
     const langFamily = (lang: string): string => {
       const l = lang.toLowerCase();
-      if (l === 'ts' || l === 'tsx' || l === 'js' || l === 'jsx' || l === 'vue' || l === 'svelte') return 'js';
+      if (l === 'ts' || l === 'tsx' || l === 'js' || l === 'jsx' || l === 'vue' || l === 'svelte' || l === 'astro') return 'js';
       if (l === 'c' || l === 'cpp') return 'c';
       if (l === 'java' || l === 'kotlin') return 'jvm';
       return l;

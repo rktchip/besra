@@ -9,16 +9,26 @@ mod besra_signals;
 mod buffers;
 mod ccpp;
 mod csharp;
+mod dart;
 mod docstring;
 mod go;
 mod ids;
 mod java;
 mod kotlin;
 mod langs;
+mod liquid;
+mod lua;
 mod php;
 mod python;
+mod ruby;
 mod rustlang;
+#[allow(dead_code)]
+mod sfc;
+mod solidity;
+mod swift;
 mod textutil;
+#[allow(dead_code)]
+mod tier_types;
 mod tsjs;
 
 use napi::bindgen_prelude::*;
@@ -115,12 +125,116 @@ pub fn extract_file(file_path: String, content: String, language: String) -> Res
     })
 }
 
+fn map_tier_symbol_kind(kind: &str) -> &'static str {
+    match kind {
+        "function" => "function",
+        "method" | "modifier" => "method",
+        "class" | "enum" | "contract" => "class",
+        "struct" => "struct",
+        "interface" | "type" => "interface",
+        "event" | "variable" => "constant",
+        _ => "module",
+    }
+}
+
+fn map_tier_edge_kind(kind: &str) -> &'static str {
+    match kind {
+        "calls" => "calls",
+        "extends" => "extends",
+        "implements" => "implements",
+        _ => "imports",
+    }
+}
+
+fn tier_module_stem(file_path: &str) -> &str {
+    let base = file_path.rsplit('/').next().unwrap_or(file_path);
+    let base = base.rsplit('\\').next().unwrap_or(base);
+    base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base)
+}
+
+fn try_extract_tier_besra(
+    file_path: &str,
+    content: &str,
+    language: &str,
+) -> Option<std::result::Result<besra_signals::BesraExtractResult, String>> {
+    let stem = tier_module_stem(file_path);
+    let res = match language {
+        "liquid" => Ok(liquid::extract_liquid(stem, content)),
+        "swift" => swift::extract_swift(stem, content),
+        "dart" => dart::extract_dart(stem, content),
+        "ruby" => ruby::extract_ruby(stem, content),
+        "lua" => lua::extract_lua(stem, content, false),
+        "luau" => lua::extract_lua(stem, content, true),
+        "solidity" => solidity::extract_solidity(stem, content),
+        _ => return None,
+    };
+    Some(res.map(|ex| {
+        let symbols = ex
+            .symbols
+            .into_iter()
+            .map(|s| besra_signals::BesraSymbolOut {
+                fqn: format!("{file_path}#{}", s.fqn),
+                name: s.name,
+                kind: map_tier_symbol_kind(s.kind).to_string(),
+                signature: s.signature.unwrap_or_default(),
+                start_line: s.start_line,
+                end_line: s.end_line,
+                is_exported: s.exported,
+                loc: s.end_line.saturating_sub(s.start_line) + 1,
+                body_hash: None,
+                norm_ast_hash: None,
+                shingles: None,
+                lsh_bands: None,
+                const_value: None,
+                param_spec: None,
+            })
+            .collect();
+        let edges = ex
+            .edges
+            .into_iter()
+            .map(|e| besra_signals::BesraEdgeOut {
+                from_symbol_fqn: if e.from_fqn.is_empty() {
+                    None
+                } else {
+                    Some(format!("{file_path}#{}", e.from_fqn))
+                },
+                to_fqn: e.target,
+                kind: map_tier_edge_kind(e.kind).to_string(),
+                line: e.line,
+                confidence: Some(if e.type_only { "type_only" } else { "extracted" }.to_string()),
+            })
+            .collect();
+        besra_signals::BesraExtractResult {
+            parse_error: if ex.parse_errors > 0 {
+                Some(format!("partial:{} syntax error(s)", ex.parse_errors))
+            } else {
+                None
+            },
+            is_cuda: false,
+            is_client_directive: false,
+            symbols,
+            edges,
+            includes: Vec::new(),
+            loop_io_sites: Vec::new(),
+            hygiene_issues: Vec::new(),
+            call_sites: Vec::new(),
+            content_hash: None,
+            loc: None,
+            byte_size: None,
+            post_pass_applied: Some(false),
+        }
+    }))
+}
+
 #[napi]
 pub fn extract_besra_file(
     file_path: String,
     content: String,
     language: String,
 ) -> Result<besra_signals::BesraExtractResult> {
+    if let Some(tier_res) = try_extract_tier_besra(&file_path, &content, &language) {
+        return tier_res.map_err(Error::from_reason);
+    }
     let (prepared, is_cuda) = besra_signals::prepare_cuda_if_needed(&file_path, &content, &language);
     let (out, tree) = run_raw_extract_with_tree(&file_path, &prepared, &language).map_err(Error::from_reason)?;
     besra_signals::enrich_from_emit(&file_path, &content, &language, out, &tree, &prepared, is_cuda)
@@ -166,6 +280,17 @@ pub fn extract_disk_batch(files: Vec<DiskBatchInput>) -> Vec<BatchFileOutput> {
             let byte_size = content.len() as u32;
             let loc = content.lines().count().max(1) as u32;
             let content_hash = besra_signals::sha1_hex_full(&content);
+            if let Some(tier_res) = try_extract_tier_besra(&item.file_path, &content, &item.language) {
+                return match tier_res {
+                    Ok(mut res) => {
+                        res.content_hash = Some(content_hash);
+                        res.loc = Some(loc);
+                        res.byte_size = Some(byte_size);
+                        BatchFileOutput { file_path: item.file_path, result: Some(res), error: None }
+                    }
+                    Err(err) => BatchFileOutput { file_path: item.file_path, result: None, error: Some(err) },
+                };
+            }
             let (prepared, is_cuda) =
                 besra_signals::prepare_cuda_if_needed(&item.file_path, &content, &item.language);
             match run_raw_extract_with_tree(&item.file_path, &prepared, &item.language)
@@ -205,6 +330,12 @@ pub fn extract_besra_batch(files: Vec<BatchFileInput>) -> Vec<BatchFileOutput> {
     files
         .into_par_iter()
         .map(|item| {
+            if let Some(tier_res) = try_extract_tier_besra(&item.file_path, &item.content, &item.language) {
+                return match tier_res {
+                    Ok(res) => BatchFileOutput { file_path: item.file_path, result: Some(res), error: None },
+                    Err(err) => BatchFileOutput { file_path: item.file_path, result: None, error: Some(err) },
+                };
+            }
             let (prepared, is_cuda) =
                 besra_signals::prepare_cuda_if_needed(&item.file_path, &item.content, &item.language);
             match run_raw_extract_with_tree(&item.file_path, &prepared, &item.language)

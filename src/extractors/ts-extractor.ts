@@ -313,7 +313,7 @@ export function extractTsFile(
   relPath: string,
   source: string,
   stat: { mtimeMs: number; byteSize: number },
-  lang: 'ts' | 'js' | 'vue' | 'svelte',
+  lang: 'ts' | 'js' | 'vue' | 'svelte' | 'astro',
   prePass?: BesraTsPrePass,
 ): ExtractedFileRecord {
   const ts = getTs();
@@ -934,22 +934,52 @@ export function extractSfcFile(
   relPath: string,
   source: string,
   stat: { mtimeMs: number; byteSize: number },
-  lang: 'vue' | 'svelte',
+  lang: 'vue' | 'svelte' | 'astro',
 ): ExtractedFileRecord {
-  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
   const parts: string[] = [];
   let cursorLine = 0;
-  let hasTs = false;
+  let hasTs = lang === 'astro';
+  let scanFrom = 0;
+
+  if (lang === 'astro') {
+    const fmMatch = /^\uFEFF?\s*---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(source);
+    if (fmMatch && fmMatch[1] !== undefined) {
+      const bodyStart = source.indexOf('\n', fmMatch.index) + 1;
+      const lineBefore = countLines(source.slice(0, bodyStart)) - 1;
+      const pad = Math.max(0, lineBefore - cursorLine);
+      parts.push('\n'.repeat(pad) + fmMatch[1]);
+      cursorLine = lineBefore + countLines(fmMatch[1]) - 1;
+      scanFrom = fmMatch.index + fmMatch[0].length;
+    }
+  }
+
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  scriptRe.lastIndex = scanFrom;
   let m: RegExpExecArray | null;
   while ((m = scriptRe.exec(source)) !== null) {
     const attrs = m[1] ?? '';
     const body = m[2] ?? '';
-    if (/lang\s*=\s*["']ts["']/i.test(attrs)) hasTs = true;
+    if (/\blang\s*=\s*["']tsx?["']/i.test(attrs)) hasTs = true;
     const openEndIdx = m.index + m[0].indexOf('>') + 1;
     const lineBefore = countLines(source.slice(0, openEndIdx)) - 1;
     const pad = Math.max(0, lineBefore - cursorLine);
     parts.push('\n'.repeat(pad) + body);
     cursorLine = lineBefore + countLines(body) - 1;
+  }
+
+  const templateEdges: ExtractedEdge[] = [];
+  const compRe = /<([A-Z][A-Za-z0-9_.]*)(?=[\s/>])/g;
+  const seenComp = new Set<string>();
+  while ((m = compRe.exec(source)) !== null) {
+    const name = m[1];
+    if (!name || name === 'DOCTYPE' || name === 'Fragment' || name === 'Slot' || seenComp.has(name)) continue;
+    seenComp.add(name);
+    templateEdges.push({
+      toFqn: name,
+      kind: 'imports',
+      confidence: 'extracted',
+      line: countLines(source.slice(0, m.index)),
+    });
   }
 
   if (parts.length === 0) {
@@ -963,7 +993,7 @@ export function extractSfcFile(
       layer: inferLayer(relPath),
       parseError: null,
       symbols: [],
-      edges: [],
+      edges: templateEdges,
       entities: [],
       entityRelations: [],
       loopIoSites: [],
@@ -988,5 +1018,6 @@ export function extractSfcFile(
     contentHash: sha1Hex(source),
     loc: countLines(source),
     symbols: fixedSymbols,
+    edges: templateEdges.length > 0 ? [...rec.edges, ...templateEdges] : rec.edges,
   };
 }

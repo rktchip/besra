@@ -1,0 +1,8 @@
+{% layout 'theme' %}
+{% assign badge_text = product.metafields.custom.badge %}
+{% capture price_html %}<span>{{ product.price | money }}</span>{% endcapture %}
+{% render 'price-badge', label: badge_text %}
+{% section 'related-products' %}
+{% schema %}
+{ "name": "Product Card" }
+{% endschema %}

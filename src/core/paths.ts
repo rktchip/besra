@@ -22,6 +22,14 @@ export type SupportedLang =
   | 'graphql'
   | 'vue'
   | 'svelte'
+  | 'astro'
+  | 'swift'
+  | 'dart'
+  | 'ruby'
+  | 'lua'
+  | 'luau'
+  | 'solidity'
+  | 'liquid'
   | 'gradle'
   | 'manifest'
   | 'terraform'
@@ -107,6 +115,11 @@ export const DEFAULT_IGNORE_DIRS: ReadonlySet<string> = new Set([
   'target',
   'out',
   'pb_data',
+  '.dart_tool',
+  '.swiftpm',
+  'DerivedData',
+  'Pods',
+  'typechain-types',
 ]);
 
 const EXT_TO_LANG: Readonly<Record<string, SupportedLang>> = {
@@ -139,6 +152,16 @@ const EXT_TO_LANG: Readonly<Record<string, SupportedLang>> = {
   '.cuh': 'cpp',
   '.vue': 'vue',
   '.svelte': 'svelte',
+  '.astro': 'astro',
+  '.swift': 'swift',
+  '.dart': 'dart',
+  '.rb': 'ruby',
+  '.rake': 'ruby',
+  '.gemspec': 'ruby',
+  '.lua': 'lua',
+  '.luau': 'luau',
+  '.sol': 'solidity',
+  '.liquid': 'liquid',
   '.ps1': 'powershell',
   '.psm1': 'powershell',
 };

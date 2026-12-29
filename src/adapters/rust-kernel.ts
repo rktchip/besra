@@ -364,6 +364,13 @@ function mapSupportedLangToKernel(relPath: string, lang: SupportedLang): string 
     case 'php':
     case 'kotlin':
     case 'java':
+    case 'swift':
+    case 'dart':
+    case 'ruby':
+    case 'lua':
+    case 'luau':
+    case 'solidity':
+    case 'liquid':
       return lang;
     case 'js':
       return relPath.endsWith('.jsx') ? 'jsx' : 'javascript';
@@ -385,7 +392,21 @@ export function canRouteToRustKernel(
   const hasRichBesraApi = typeof loaded.mod.extractBesraFile === 'function';
 
   if (hasRichBesraApi) {
-    if (lang === 'c' || lang === 'cpp' || lang === 'python' || lang === 'go' || lang === 'rust' || lang === 'csharp') {
+    if (
+      lang === 'c' ||
+      lang === 'cpp' ||
+      lang === 'python' ||
+      lang === 'go' ||
+      lang === 'rust' ||
+      lang === 'csharp' ||
+      lang === 'swift' ||
+      lang === 'dart' ||
+      lang === 'ruby' ||
+      lang === 'lua' ||
+      lang === 'luau' ||
+      lang === 'solidity' ||
+      lang === 'liquid'
+    ) {
       return loaded.info.languages.includes(lang);
     }
     if (lang === 'js') {

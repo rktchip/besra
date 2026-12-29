@@ -424,7 +424,7 @@ export function queryArea(store: BesraStore, target: string, maxBytes: number): 
 
   const areaLangFamily = (lang: string): string => {
     const l = lang.toLowerCase();
-    if (l === 'ts' || l === 'tsx' || l === 'js' || l === 'jsx' || l === 'vue' || l === 'svelte') return 'web_js';
+    if (l === 'ts' || l === 'tsx' || l === 'js' || l === 'jsx' || l === 'vue' || l === 'svelte' || l === 'astro') return 'web_js';
     if (l === 'c' || l === 'cpp') return 'cpp';
     if (l === 'java' || l === 'kotlin') return 'jvm';
     return l;
