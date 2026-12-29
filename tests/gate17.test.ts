@@ -1430,5 +1430,9 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.equal(renRes.isError, false, renRes.text);
     assert.ok(renRes.text.includes('astRename(LegacyStatusCard->NextStatusCard): 0 remaining defs (skip re-grep)'), renRes.text);
     assert.ok(renRes.text.includes('| clean |'), `expected clean delta on pure rename:\n${renRes.text}`);
+    assert.ok(renRes.text.includes('[runs ') && renRes.text.includes('; skip shell]'), `expected explicit provider skip-shell verifyHint:\n${renRes.text}`);
+
+    const agentsTpl = fs.readFileSync(path.join(process.cwd(), 'src', 'templates', 'AGENTS.md'), 'utf8');
+    assert.ok(agentsTpl.includes('batched `read_slices`'), `expected AGENTS.md to prefer batched read_slices:\n${agentsTpl}`);
   });
 });

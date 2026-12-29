@@ -749,15 +749,16 @@ export async function runApplyEditsTool(
   const renameStr = renameNotes.length > 0 ? ` | ${renameNotes.join(' | ')}` : '';
   const advisoryStr = advisories.length > 0 ? ` | ${advisories.join(' | ')}` : '';
   const providers = detectProjectCheckProviders(repoRoot);
-  const hasRunnableCompile = providers.some(
-    (p) => p.kind === 'compile' && (p.id !== 'tsc' || fs.existsSync(path.join(repoRoot, 'node_modules', 'typescript'))),
-  );
-  const hasTest = providers.some((p) => p.kind === 'test');
-  const verifyHint = hasRunnableCompile
-    ? ' | verify: run_checks({compile:true,affectedTests:true})'
-    : hasTest || providers.length > 0
-      ? ' | verify: run_checks({affectedTests:true})'
-      : '';
+  const runnableCompileIds = providers
+    .filter((p) => p.kind === 'compile' && (p.id !== 'tsc' || fs.existsSync(path.join(repoRoot, 'node_modules', 'typescript'))))
+    .map((p) => p.id);
+  const testIds = providers.filter((p) => p.kind === 'test').map((p) => p.id);
+  const verifyHint =
+    runnableCompileIds.length > 0
+      ? ` | verify: run_checks({compile:true,affectedTests:true}) [runs ${runnableCompileIds.join('+')}+tests; skip shell]`
+      : testIds.length > 0 || providers.length > 0
+        ? ` | verify: run_checks({affectedTests:true}) [runs ${testIds.join('+') || 'tests'}; skip shell]`
+        : '';
 
   const footer = `\n[delta] +${totalAdded}/-${totalRemoved} LOC (${touchedRelPaths.length} files) | ${delta}${renameStr}${advisoryStr}${verifyHint} | synced ${syncMs} ms | undo: besra undo ${undoId}`;
   return {
