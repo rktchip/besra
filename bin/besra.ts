@@ -10,6 +10,7 @@ process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { BesraClient, BesraInitMode } from '../src/cli/init.js';
 import type { BesraProfile } from '../src/core/config.js';
 import type { ArchMapMode } from '../src/tools/arch-map.js';
@@ -696,7 +697,23 @@ async function main(): Promise<void> {
         shell: process.platform === 'win32',
       });
       const entryScript = path.join(appRoot, 'dist', 'bin', 'besra.js');
-      const synced = syncGlobalAgentConfigs(entryScript);
+      const freshInitUrl = pathToFileURL(path.join(appRoot, 'dist', 'src', 'cli', 'init.js')).href;
+      let synced: ReturnType<typeof syncGlobalAgentConfigs>;
+      try {
+        const out = execFileSync(
+          process.execPath,
+          [
+            '--no-warnings=ExperimentalWarning',
+            '--input-type=module',
+            '-e',
+            `import { syncGlobalAgentConfigs } from ${JSON.stringify(freshInitUrl)}; process.stdout.write(JSON.stringify(syncGlobalAgentConfigs(${JSON.stringify(entryScript)})));`,
+          ],
+          { cwd: appRoot, encoding: 'utf8', windowsHide: true },
+        );
+        synced = JSON.parse(out) as ReturnType<typeof syncGlobalAgentConfigs>;
+      } catch {
+        synced = syncGlobalAgentConfigs(entryScript);
+      }
       const changed = synced.filter((a) => a.action !== 'kept');
       if (changed.length > 0) {
         process.stdout.write(
