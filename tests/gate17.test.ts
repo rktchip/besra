@@ -1502,4 +1502,38 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     const doc = await runBesraDoctor({ cwd: repo, env });
     assert.ok(doc.lines.some((l) => l.startsWith('version: besra v')), doc.lines.join('\n'));
   });
+
+  it('v0.6.7: doctor --prune-dry-run and --prune remove deleted-repo & legacy orphan DBs while preserving live repos', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const liveRepo = mkTmp('besra-g17-v067-live-');
+    const dataDir = mkTmp('besra-g17-v067-db-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    const reposDir = path.join(dataDir, 'repos');
+    fs.mkdirSync(reposDir, { recursive: true });
+
+    const makeDb = (name: string, meta: Record<string, string>): string => {
+      const p = path.join(reposDir, name);
+      const db = new DatabaseSync(p);
+      db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE edges (id INTEGER);');
+      const ins = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
+      for (const [k, v] of Object.entries(meta)) ins.run(k, v);
+      db.close();
+      return p;
+    };
+
+    const liveDb = makeDb('live.db', { repo_root: liveRepo, index_schema_version: '10' });
+    const deadDb = makeDb('dead.db', { repo_root: path.join(liveRepo, 'does-not-exist-xyz'), index_schema_version: '10' });
+    const legacyDb = makeDb('legacy.db', { index_schema_version: '8' });
+
+    const { runBesraDoctor } = await import('../src/cli/doctor.js');
+    const dry = await runBesraDoctor({ cwd: liveRepo, env, pruneDryRun: true });
+    assert.ok(dry.lines.some((l) => l.includes('[dry-run] would remove 2 orphan DB(s)') && l.includes('1 live repo(s) kept')), dry.lines.join('\n'));
+    assert.ok(fs.existsSync(liveDb) && fs.existsSync(deadDb) && fs.existsSync(legacyDb));
+
+    const real = await runBesraDoctor({ cwd: liveRepo, env, prune: true });
+    assert.ok(real.lines.some((l) => l.includes('removed 2 orphan DB(s)') && l.includes('1 live repo(s) kept')), real.lines.join('\n'));
+    assert.ok(fs.existsSync(liveDb), 'live DB must be preserved');
+    assert.ok(!fs.existsSync(deadDb), 'deleted-repo DB must be removed');
+    assert.ok(!fs.existsSync(legacyDb), 'legacy pre-repo_root DB must be removed');
+  });
 });

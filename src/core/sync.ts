@@ -559,7 +559,7 @@ function getGitChangedSinceCommit(repoRoot: string, fromHead: string, toHead: st
   }
 }
 
-const INDEX_SCHEMA_VERSION = '10';
+export const INDEX_SCHEMA_VERSION = '10';
 // WASM kernel version stamp. Bump when the parsing modules (web-tree-sitter,
 // @repomix/tree-sitter-wasms, @lumis-sh/wasm-sql) are updated so the index
 // kernel_signature changes and sync recommends `init --force` to rebuild.

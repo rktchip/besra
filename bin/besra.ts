@@ -46,7 +46,7 @@ function printHelp(version: string): void {
       '  besra uninstall [--purge-data] [--force-delete]',
       '  besra upgrade [--force]',
       '  besra session-start [--format antigravity|claude]',
-      '  besra doctor [--cwd <dir>] [--fast-kernel]',
+      '  besra doctor [--cwd <dir>] [--fast-kernel] [--prune|--prune-dry-run]',
       '',
     ].join('\n'),
   );
@@ -731,6 +731,8 @@ async function main(): Promise<void> {
       const cwd = getFlagValue(args, '--cwd') ?? process.cwd();
       const fastKernel = args.includes('--fast-kernel') ? true : undefined;
       const forceIndex = args.includes('--index');
+      const prune = args.includes('--prune');
+      const pruneDryRun = args.includes('--prune-dry-run');
       const isTty = Boolean(process.stdout.isTTY);
       let lastPct = -1;
       const clearProgress = (): void => {
@@ -743,6 +745,8 @@ async function main(): Promise<void> {
         cwd,
         fastKernel,
         forceIndex,
+        prune,
+        pruneDryRun,
         onLine: (line) => {
           clearProgress();
           process.stdout.write(`${line}\n`);

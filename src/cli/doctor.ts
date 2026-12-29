@@ -7,7 +7,7 @@ import { probeRustKernel } from '../adapters/rust-kernel.js';
 import { closeStore } from '../adapters/sqlite-store.js';
 import { loadBesraConfig, resolveEffectiveFastKernel } from '../core/config.js';
 import { getBesraDataDir, getRepoDbPath, normalizeRepoRoot, walkRepoSourceFiles } from '../core/paths.js';
-import { ensureRepoSynced, invalidateSyncCache, type SyncProgressEvent } from '../core/sync.js';
+import { ensureRepoSynced, INDEX_SCHEMA_VERSION, invalidateSyncCache, type SyncProgressEvent } from '../core/sync.js';
 import { detectActiveProviders } from '../extractors/entities/registry.js';
 import { verifyAllWasmGrammars } from '../extractors/wasm-loader.js';
 
@@ -53,6 +53,8 @@ export async function runBesraDoctor(opts?: {
   fastKernel?: boolean;
   env?: NodeJS.ProcessEnv;
   forceIndex?: boolean;
+  prune?: boolean;
+  pruneDryRun?: boolean;
   onLine?: (line: string) => void;
   onProgress?: (event: SyncProgressEvent) => void;
 }): Promise<DoctorReport> {
@@ -199,6 +201,8 @@ export async function runBesraDoctor(opts?: {
       const dbFiles = entries.filter((f) => f.endsWith('.db'));
       let staleCount = 0;
       let strandedWals = 0;
+      let liveCount = 0;
+      const orphans: Array<{ dbFile: string; bytes: number }> = [];
       for (const f of entries) {
         if (f.endsWith('.db-wal')) {
           try {
@@ -209,21 +213,80 @@ export async function runBesraDoctor(opts?: {
         }
       }
       for (const f of dbFiles) {
+        const full = path.join(dbsDir, f);
         try {
-          const roDb = new DatabaseSync(path.join(dbsDir, f), { open: true, readOnly: true });
+          let repoRootMeta: string | null = null;
+          let schemaMeta: string | null = null;
+          let kernelMeta: string | null = null;
+          const roDb = new DatabaseSync(full, { open: true, readOnly: true });
           try {
-            const row = roDb.prepare("SELECT value FROM meta WHERE key = 'kernel_signature'").get() as { value?: string } | undefined;
-            if (row?.value && row.value !== expectedKernelSig) staleCount++;
+            const rows = roDb
+              .prepare("SELECT key, value FROM meta WHERE key IN ('kernel_signature', 'repo_root', 'index_schema_version')")
+              .all() as Array<{ key: string; value: string }>;
+            for (const r of rows) {
+              if (r.key === 'kernel_signature') kernelMeta = r.value;
+              else if (r.key === 'repo_root') repoRootMeta = r.value;
+              else if (r.key === 'index_schema_version') schemaMeta = r.value;
+            }
           } finally {
             roDb.close();
+          }
+          if (kernelMeta && kernelMeta !== expectedKernelSig) staleCount++;
+          const isOrphan =
+            (repoRootMeta !== null && !fs.existsSync(repoRootMeta)) ||
+            (repoRootMeta === null && schemaMeta !== INDEX_SCHEMA_VERSION);
+          if (isOrphan) {
+            let bytes = 0;
+            for (const ext of ['', '-wal', '-shm']) {
+              const p = full + ext;
+              try {
+                if (fs.existsSync(p)) bytes += fs.statSync(p).size;
+              } catch {
+                // ignore
+              }
+            }
+            orphans.push({ dbFile: full, bytes });
+          } else {
+            liveCount++;
           }
         } catch {
           // ignore locked/corrupt db during concurrent scan
         }
       }
       if (dbFiles.length > 0) {
-        const hint = staleCount > 0 ? ' -> run besra sync --force' : '';
-        emit(`fleet: ${dbFiles.length} indexed repo(s) | ${staleCount} stale kernel(s) | ${strandedWals} stranded WAL(s)${hint}`);
+        const staleHint = staleCount > 0 && orphans.length === 0 ? ' -> run besra sync --force' : '';
+        const orphanPart =
+          orphans.length > 0
+            ? ` | ${orphans.length} orphan(s) -> run besra doctor --prune`
+            : ' | 0 orphan(s)';
+        emit(`fleet: ${dbFiles.length} indexed repo(s) | ${staleCount} stale kernel(s) | ${strandedWals} stranded WAL(s)${orphanPart}${staleHint}`);
+      }
+      if (opts?.prune || opts?.pruneDryRun) {
+        const dry = Boolean(opts.pruneDryRun);
+        let removed = 0;
+        let freedBytes = 0;
+        for (const o of orphans) {
+          if (dry) {
+            removed++;
+            freedBytes += o.bytes;
+          } else {
+            let okRm = true;
+            for (const ext of ['', '-wal', '-shm']) {
+              const p = o.dbFile + ext;
+              try {
+                if (fs.existsSync(p)) fs.unlinkSync(p);
+              } catch {
+                okRm = false;
+              }
+            }
+            if (okRm) {
+              removed++;
+              freedBytes += o.bytes;
+            }
+          }
+        }
+        const mb = (freedBytes / 1048576).toFixed(1);
+        emit(`prune: ${dry ? '[dry-run] would remove' : 'removed'} ${removed} orphan DB(s) (${mb} MB; ${liveCount} live repo(s) kept)`);
       }
     }
   } catch {
