@@ -467,6 +467,19 @@ function isTreeSitterFieldOrPropertySkip(node: SyntaxNode): boolean {
     return !isCall;
   }
 
+  // Rust macro `token_tree` (e.g. `format!("{}", f.elapsed_ms)` or `Event { elapsed_ms: compute() }`):
+  // macros tokenize arguments flatly without `field_expression` / `field_initializer` nodes.
+  if (parent.type === 'token_tree') {
+    const prevText = node.previousSibling?.text;
+    const nextText = node.nextSibling?.text;
+    if (prevText === '.' && !(nextText && nextText.startsWith('('))) {
+      return true;
+    }
+    if (nextText === ':') {
+      return true;
+    }
+  }
+
   // Parameter declaration names (`fn f(elapsed_ms: u64)` / `def f(elapsed_ms):`).
   if (TS_PARAM_TYPES.has(parent.type)) {
     const pName = getParamNameNode(parent);
@@ -485,6 +498,12 @@ function isCallOrQualifiedOrType(node: SyntaxNode): boolean {
   }
   if ((parent.type === 'call_expression' || parent.type === 'call') && parent.childForFieldName('function')?.id === node.id) {
     return true;
+  }
+  if (parent.type === 'token_tree') {
+    const nextText = node.nextSibling?.text;
+    if (nextText && nextText.startsWith('(')) {
+      return true;
+    }
   }
   return false;
 }

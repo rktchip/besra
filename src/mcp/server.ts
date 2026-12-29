@@ -142,7 +142,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   if (!opts?.readOnly) {
     defs.push({
       name: 'apply_edits',
-      description: 'Atomic edit+undo: {paths[],target,replacement,astRename|wholeWord,replaceAll,excludePattern?} | {path,hunks|create}. dryRun,verify.',
+      description: 'Atomic edit+undo: {paths[],target,replacement,astRename|wholeWord,replaceAll,excludePattern?} | {path,hunks|create}. verify.',
       inputSchema: {
         type: 'object',
         required: ['edits'],

@@ -796,9 +796,7 @@ export async function runPacketStyleQuery(opts: {
       const pathsJson = JSON.stringify(editTargets.map((t) => t.rel));
       lines.push(`### apply_edits Ready`);
       lines.push(`paths: ${pathsJson}`);
-      if (editTargets.some((t) => t.hasMixedNoise)) {
-        lines.push(`tip: some target files contain *mixed* field_or_local lines; pass excludePattern to skip field/local lines.`);
-      }
+      lines.push(`tip: apply directly with astRename:true (skips fields/locals/comments/strings atomically with undo; skip dryRun).`);
     } else if (defRows.length === 0) {
       lines.push('(no matches)');
     }

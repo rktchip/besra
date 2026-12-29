@@ -1070,6 +1070,10 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
         '    let label = "elapsed_ms";',
         '    let elapsed_ms = crate::timer::elapsed_ms(start);',
         '    let _ = (label, s.elapsed_ms, elapsed_ms);',
+        '    let _m1 = format!("{} ms", s.elapsed_ms);',
+        '    let _m2 = format!("{} ms", obj.elapsed_ms(start));',
+        '    let _m3 = json!({ "duration_ms": elapsed_ms(start) });',
+        '    let _m4 = emit!(Metric { elapsed_ms: elapsed_ms(start) });',
         '    Metric { elapsed_ms: elapsed_ms(start) }',
         '}',
         'pub fn show(elapsed_ms: u64) -> u64 { elapsed_ms }',
@@ -1140,6 +1144,10 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(rsTimer.includes('let label = "elapsed_ms";'), rsTimer);
     assert.ok(rsTimer.includes('let elapsed_ms = crate::timer::elapsed_millis(start);'), rsTimer);
     assert.ok(rsTimer.includes('let _ = (label, s.elapsed_ms, elapsed_ms);'), rsTimer);
+    assert.ok(rsTimer.includes('let _m1 = format!("{} ms", s.elapsed_ms);'), rsTimer);
+    assert.ok(rsTimer.includes('let _m2 = format!("{} ms", obj.elapsed_millis(start));'), rsTimer);
+    assert.ok(rsTimer.includes('let _m3 = json!({ "duration_ms": elapsed_millis(start) });'), rsTimer);
+    assert.ok(rsTimer.includes('let _m4 = emit!(Metric { elapsed_ms: elapsed_millis(start) });'), rsTimer);
     assert.ok(rsTimer.includes('Metric { elapsed_ms: elapsed_millis(start) }'), rsTimer);
     assert.ok(rsTimer.includes('pub fn show(elapsed_ms: u64) -> u64 { elapsed_ms }'), rsTimer);
     assert.ok(rsUse.includes('use crate::timer::elapsed_millis;'), rsUse);
