@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { openRepoStore } from '../adapters/sqlite-store.js';
-import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
+import { enforceByteBudget, READ_SLICES_BATCH_MAX_BYTES, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
 import {
   isGeneratedOrMinifiedFile,
   isSecretEnvFile,
@@ -417,7 +417,7 @@ export async function runReadSlicesTool(
   const ambiguities: string[] = [];
   const blockedSecrets: string[] = [];
   const deduped: string[] = [];
-  const sections: string[] = [];
+  const emitted: Array<{ text: string; cache?: { abs: string; rel: string; span: string } }> = [];
 
   const allowPath = (rawPath: string): { abs: string; rel: string } | null => {
     const posix = rawPath.replaceAll('\\', '/');
@@ -448,22 +448,32 @@ export async function runReadSlicesTool(
     return { abs, rel };
   };
 
-  const shouldEmit = (abs: string, rel: string, span: string): boolean => {
-    if (force) return true;
+  const isCacheHit = (abs: string, rel: string, span: string): boolean => {
+    if (force) return false;
     try {
       const st = fs.statSync(abs);
       const key = `${cwd}|${rel}|${span}`;
       const stamp = `${Math.trunc(st.mtimeMs)}:${st.size}`;
       if (sessionReadCache.get(key) === stamp) {
         deduped.push(`${rel}:${span}`);
-        return false;
+        return true;
       }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
+  const markEmitted = (abs: string, rel: string, span: string): void => {
+    try {
+      const st = fs.statSync(abs);
+      const key = `${cwd}|${rel}|${span}`;
+      const stamp = `${Math.trunc(st.mtimeMs)}:${st.size}`;
       if (sessionReadCache.size >= SESSION_CACHE_MAX) sessionReadCache.clear();
       sessionReadCache.set(key, stamp);
     } catch {
-      return true;
+      // ignore vanished file
     }
-    return true;
   };
 
   const needsStore =
@@ -476,7 +486,7 @@ export async function runReadSlicesTool(
   if (store && Array.isArray(input.outlines)) {
     for (const rawP of input.outlines.slice(0, 20)) {
       const ok = allowPath(rawP);
-      if (ok) sections.push(queryFileSkeleton(store, ok.rel, 1600, { repoRoot: cwd }));
+      if (ok) emitted.push({ text: queryFileSkeleton(store, ok.rel, 1600, { repoRoot: cwd }) });
     }
   }
 
@@ -606,8 +616,11 @@ export async function runReadSlicesTool(
 
   for (const req of resolvedRanges) {
     const span = req.ranges.map(([a, b]) => `${a}-${b}`).join(',');
-    if (!shouldEmit(req.abs, req.rel, span)) continue;
-    sections.push(formatFileRanges(req.abs, req.rel, req.ranges, req.fromSymbol ? 'symbol' : 'slice'));
+    if (isCacheHit(req.abs, req.rel, span)) continue;
+    emitted.push({
+      text: formatFileRanges(req.abs, req.rel, req.ranges, req.fromSymbol ? 'symbol' : 'slice'),
+      cache: { abs: req.abs, rel: req.rel, span },
+    });
   }
 
   const notices: string[] = [];
@@ -617,25 +630,41 @@ export async function runReadSlicesTool(
   if (generatedSkipped.length > 0) notices.push(`[skipped ${generatedSkipped.length} generated/ignored file(s): ${generatedSkipped.join(', ')}; pass includeGenerated: true to read]`);
   if (missingItems.length > 0) notices.push(`[not found: ${missingItems.join(', ')}]`);
 
-  if (sections.length === 0) {
+  if (emitted.length === 0) {
     return {
       text: notices.join('\n') || 'No slices requested.',
       isError: blockedSecrets.length > 0 && generatedSkipped.length === 0 && missingItems.length === 0 && deduped.length === 0,
     };
   }
 
+  const defaultCap = emitted.length >= 2 ? READ_SLICES_BATCH_MAX_BYTES : TOOL_HARD_MAX_BYTES;
+  const maxAllowed = emitted.length >= 2 ? READ_SLICES_BATCH_MAX_BYTES : TOOL_HARD_MAX_BYTES;
   const cap =
     typeof input.maxChars === 'number' && Number.isFinite(input.maxChars) && input.maxChars > 256
-      ? Math.min(Math.trunc(input.maxChars), TOOL_HARD_MAX_BYTES)
-      : TOOL_HARD_MAX_BYTES;
+      ? Math.min(Math.trunc(input.maxChars), maxAllowed)
+      : defaultCap;
+  const sections = emitted.map((e) => e.text);
   const combined = notices.length > 0 ? `${sections.join('\n\n')}\n${notices.join('\n')}` : sections.join('\n\n');
   if (Buffer.byteLength(combined, 'utf8') > cap) {
+    // Only cache entries that fit completely before the truncation cut so clipped files never need force:true.
+    let offset = 0;
+    const safeLimit = cap - 96;
+    for (const e of emitted) {
+      const len = Buffer.byteLength(e.text, 'utf8');
+      if (offset + len <= safeLimit && e.cache) {
+        markEmitted(e.cache.abs, e.cache.rel, e.cache.span);
+      }
+      offset += len + 2;
+    }
     const approxHead = enforceByteBudget(combined, Math.max(256, cap - 72), '');
     const resumeAt = findTruncateResumePointer(approxHead);
     const notice = resumeAt
       ? `\n... [truncated <= ${cap} B; continue at ${resumeAt}]`
       : `\n... [truncated to <= ${cap} B]`;
     return { text: enforceByteBudget(combined, cap, notice), isError: false };
+  }
+  for (const e of emitted) {
+    if (e.cache) markEmitted(e.cache.abs, e.cache.rel, e.cache.span);
   }
   return { text: combined, isError: false };
 }

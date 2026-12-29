@@ -1490,7 +1490,7 @@ export function queryEntity(store: BesraStore, target: string, maxBytes: number,
   }
 
   const isFrontier = maxBytes >= 6000 && Boolean(repoRoot);
-  const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot!, whyDocs, 2, 16) : [];
+  const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot!, whyDocs, 1, 8) : [];
   const constLines: string[] = [];
   if (isFrontier && repoRoot) {
     const upperStem = norm.toUpperCase();
@@ -2960,7 +2960,7 @@ export function queryAuto(
       }
     }
     const callerSnippets = isFrontier ? readCallerSnippets(store, repoRoot, Number(fRow.id), 3) : [];
-    const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot, whyDocs, 2, 14) : [];
+    const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot, whyDocs, 1, 8) : [];
     const recentGit = isFrontier ? readRecentGitCommits(repoRoot, fRow.rel_path, 4) : [];
     return packCardSections(
       `# Besra Auto: ${fRow.rel_path} (${fRow.lang}, ${fRow.loc}L, ${fRow.layer})`,
@@ -3098,7 +3098,7 @@ export function queryAuto(
             )
           : readCallerSnippets(store, repoRoot, fileId, 3)
       : [];
-    const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot, whyDocs, 2, 18) : [];
+    const docExcerpts = isFrontier ? readDocExcerptsFromWhyLines(repoRoot, whyDocs, 1, 8) : [];
     const recentGit = isFrontier ? readRecentGitCommits(repoRoot, symHit.rel_path, 4) : [];
     const compactSig = symHit.signature.replace(/\s+/g, ' ').trim();
     return packCardSections(

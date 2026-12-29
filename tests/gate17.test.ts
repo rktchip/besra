@@ -1536,4 +1536,47 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(!fs.existsSync(deadDb), 'deleted-repo DB must be removed');
     assert.ok(!fs.existsSync(legacyDb), 'legacy pre-repo_root DB must be removed');
   });
+
+  it('v0.6.8: read_slices allows 36KB multi-file batches without truncating, never caches clipped/omitted slices, and slims AGENTS.md', async () => {
+    const repo = mkTmp('besra-g17-v068-');
+    const dataDir = mkTmp('besra-g17-v068-db-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    const mkLines = (tag: string, n: number, width: number): string =>
+      Array.from({ length: n }, (_, i) => `const ${tag}_${i} = "${'x'.repeat(width)}";`).join('\n');
+
+    // 1. 3 files totaling ~25 KB fit completely in one multi-file batch (no truncation)
+    fs.writeFileSync(path.join(repo, 'big1.ts'), mkLines('a', 90, 75), 'utf8');
+    fs.writeFileSync(path.join(repo, 'big2.ts'), mkLines('b', 90, 75), 'utf8');
+    fs.writeFileSync(path.join(repo, 'big3.ts'), mkLines('c', 90, 75), 'utf8');
+    const { runReadSlicesTool } = await import('../src/tools/read-slices.js');
+    const bigBatch = await runReadSlicesTool(
+      { cwd: repo, lineRanges: ['big1.ts:1-90', 'big2.ts:1-90', 'big3.ts:1-90'] },
+      { env },
+    );
+    assert.equal(bigBatch.isError, false);
+    assert.ok(!bigBatch.text.includes('truncated'), `25KB batch should fit in 36KB cap:\n${bigBatch.text.slice(-300)}`);
+    assert.ok(bigBatch.text.includes('c_89'), 'expected tail of 3rd file intact');
+
+    // 2. When a batch DOES truncate, intact 1st file is cached while clipped 2nd & omitted 3rd are NOT poisoned
+    fs.writeFileSync(path.join(repo, 's1.ts'), mkLines('p', 6, 40), 'utf8');
+    fs.writeFileSync(path.join(repo, 's2.ts'), mkLines('q', 15, 70), 'utf8');
+    fs.writeFileSync(path.join(repo, 's3.ts'), mkLines('r', 15, 70), 'utf8');
+    const truncRes = await runReadSlicesTool(
+      { cwd: repo, lineRanges: ['s1.ts:1-6', 's2.ts:1-15', 's3.ts:1-15'], maxChars: 1200 },
+      { env },
+    );
+    assert.ok(truncRes.text.includes('truncated'), truncRes.text);
+
+    const retryRes = await runReadSlicesTool(
+      { cwd: repo, lineRanges: ['s1.ts:1-6', 's2.ts:1-15', 's3.ts:1-15'] },
+      { env },
+    );
+    assert.ok(retryRes.text.includes('unchanged since earlier read: s1.ts:1-6'), `intact s1 should be cached:\n${retryRes.text}`);
+    assert.ok(retryRes.text.includes('q_14') && retryRes.text.includes('r_14'), `clipped s2 & omitted s3 must re-emit without force:true:\n${retryRes.text.slice(-300)}`);
+
+    // 3. AGENTS.md skips mode:"file" on known / <=250L files while keeping batched read_slices
+    const agentsTpl = fs.readFileSync(path.join(process.cwd(), 'src', 'templates', 'AGENTS.md'), 'utf8');
+    assert.ok(agentsTpl.includes('Skip `mode:"file"`'), agentsTpl);
+    assert.ok(agentsTpl.includes('batched `read_slices`'), agentsTpl);
+  });
 });
