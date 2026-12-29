@@ -185,11 +185,15 @@ describe('Gate 16 — Stratified rank budget: reserved non-starved Docs bucket',
       );
     }
 
-    const res = await runBatchSearchTool({
-      cwd: repo,
-      queries: [{ type: 'packet', pattern: 'score' }],
-      maxChars: 8000,
-    });
+    const dataDir = mkTmp('besra-g16-pkt-data-');
+    const res = await runBatchSearchTool(
+      {
+        cwd: repo,
+        queries: [{ type: 'packet', pattern: 'score' }],
+        maxChars: 8000,
+      },
+      { env: { ...process.env, BESRA_DATA_DIR: dataDir } },
+    );
     assert.equal(res.isError, false);
     assert.ok(res.text.includes('### Hit Index'), 'expected packet Hit Index');
     assert.ok(res.text.includes('hidden across'), 'expected dropped 4th/5th docs and extra lines in hiddenFooter');
@@ -413,7 +417,11 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
       'utf8',
     );
 
-    const res = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'packet', pattern: 'Deal' }], maxChars: 8000 });
+    const dataDir = mkTmp('besra-g16-pkt-rank0-data-');
+    const res = await runBatchSearchTool(
+      { cwd: repo, queries: [{ type: 'packet', pattern: 'Deal' }], maxChars: 8000 },
+      { env: { ...process.env, BESRA_DATA_DIR: dataDir } },
+    );
     assert.equal(res.isError, false);
     const firstHit = res.text.split('\n').find((l) => l.startsWith('- '));
     assert.ok(firstHit && firstHit.includes('src/lib/deal-service.ts'), `expected src/ first in Hit Index, got:\n${res.text.slice(0, 600)}`);

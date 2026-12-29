@@ -35,6 +35,7 @@ export interface SchemaDiffOptions {
   remoteUrl?: string;
   remoteFile?: string;
   token?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 /**

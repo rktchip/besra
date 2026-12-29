@@ -55,9 +55,9 @@ export const postgresDiffProvider: EntityProvider = {
   async diffSchema(repoRootRaw, opts): Promise<SchemaDiffResult> {
     const repoRoot = normalizeRepoRoot(repoRootRaw);
     const remote = loadRemotePgTables(opts);
-    const store = openRepoStore(repoRoot);
+    const store = openRepoStore(repoRoot, { env: opts.env });
     const { ensureRepoSynced } = await import('../../core/sync.js');
-    await ensureRepoSynced(repoRoot, { store });
+    await ensureRepoSynced(repoRoot, { store, env: opts.env });
 
     const localRows = store.db
       .prepare(

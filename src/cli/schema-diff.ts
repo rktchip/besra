@@ -8,6 +8,7 @@ export async function runBesraSchemaDiff(opts: {
   remoteUrl?: string;
   remoteFile?: string;
   token?: string;
+  env?: NodeJS.ProcessEnv;
 }): Promise<{ result: SchemaDiffResult; formatted: string }> {
   const repoRoot = normalizeRepoRoot(opts.cwd ?? process.cwd());
   const relFiles = walkRepoSourceFiles(repoRoot);
@@ -26,6 +27,7 @@ export async function runBesraSchemaDiff(opts: {
     remoteUrl: opts.remoteUrl,
     remoteFile: opts.remoteFile,
     token: opts.token,
+    env: opts.env,
   });
 
   if (result.entries.length === 0) {

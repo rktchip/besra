@@ -257,7 +257,7 @@ describe('Gate 10B — Modularity Report, 16-Client Init, Infra Seams & Postgres
 
     const dumpFile = path.join(repo, 'pg-dump.json');
     fs.writeFileSync(dumpFile, JSON.stringify({ deals: ['id'] }), 'utf8');
-    const diff = await runBesraSchemaDiff({ cwd: repo, provider: 'postgres', remoteFile: dumpFile });
+    const diff = await runBesraSchemaDiff({ cwd: repo, provider: 'postgres', remoteFile: dumpFile, env });
     assert.ok(diff.result.entries.some((e) => e.target === 'deals.amount_cents'), diff.formatted);
   });
 
