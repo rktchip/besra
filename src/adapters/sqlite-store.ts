@@ -9,6 +9,18 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+
+const SQLITE_WARN_FLAG = Symbol.for('besra.sqliteWarningSilenced');
+const _globalFlags = globalThis as Record<symbol, boolean>;
+if (!_globalFlags[SQLITE_WARN_FLAG]) {
+  _globalFlags[SQLITE_WARN_FLAG] = true;
+  const _origEmitWarning = process.emitWarning.bind(process);
+  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
+    const msg = typeof warning === 'string' ? warning : warning?.message ?? '';
+    if (msg.includes('SQLite is an experimental feature')) return;
+    return (_origEmitWarning as (...a: unknown[]) => void)(warning, ...rest);
+  }) as typeof process.emitWarning;
+}
 import { getRepoDbPath, normalizeRepoRoot } from '../core/paths.js';
 import {
   extractReturnTypeFromSignature,

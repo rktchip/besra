@@ -210,7 +210,7 @@ function collectCppBodySignals(
 function isOnlyCppModernOrCudaErrors(root: SyntaxNode, source: string): boolean {
   const lines = source.split(/\r?\n/);
   const modernRe =
-    /\[\[\s*(?:nodiscard|maybe_unused|deprecated|likely|unlikely|no_unique_address|fallthrough|noreturn|gnu::|clang::|msvc::)[^\]]*\]\]|\b(?:requires|concept|consteval|constinit|co_await|co_return|co_yield|__global__|__device__|__host__|__shared__|__launch_bounds__|__forceinline__|__restrict__)\b|<<<|=\s*\{\s*\}/;
+    /\[\[\s*(?:nodiscard|maybe_unused|deprecated|likely|unlikely|no_unique_address|fallthrough|noreturn|gnu::|clang::|msvc::)[^\]]*\]\]|\b(?:requires|concept|consteval|constinit|co_await|co_return|co_yield|typename|WINAPI|APIENTRY|CALLBACK|CUDART_CB|CUDARTAPI|CUDA_CB|__stdcall|__cdecl|__fastcall|__declspec|__attribute__|__user|__init|__exit|__iomem|__force|__global__|__device__|__host__|__shared__|__launch_bounds__|__forceinline__|__restrict__)\b|\boperator\s*(?:==|<=>)|\b(?:unsigned|signed|size_t)\s*\(|::\*|\{\s*\.[A-Za-z_]\w*\s*=|=\s*\{\s*\}|\{\{|<<<|^\s*#\s*(?:if|ifdef|ifndef|elif|else|endif|define|pragma)\b|^\s*[A-Z][A-Z0-9_]{2,}\s*\([^;]*\)\s*$/m;
   let sawError = false;
   let allModern = true;
   const stack: SyntaxNode[] = [root];

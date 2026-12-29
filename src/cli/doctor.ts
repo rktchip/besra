@@ -164,6 +164,72 @@ export async function runBesraDoctor(opts?: {
     // ignore missing or locked existing index
   }
 
+  // 6b. Version/plugin & fleet DB health (read-only)
+  try {
+    let curVer = 'unknown';
+    try {
+      const pkgPath = path.resolve(import.meta.dirname, '..', '..', '..', 'package.json');
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+      if (pkg.version) curVer = pkg.version;
+    } catch {
+      // ignore missing package.json
+    }
+    let agyPart = '';
+    const agyPluginPath = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'besra', 'plugin.json');
+    if (fs.existsSync(agyPluginPath)) {
+      try {
+        const pj = JSON.parse(fs.readFileSync(agyPluginPath, 'utf8')) as { version?: string };
+        const pver = pj.version ?? 'unknown';
+        agyPart = ` | agy-plugin: v${pver} (${pver === curVer ? 'OK' : 'MISMATCH -> run besra upgrade'})`;
+      } catch {
+        agyPart = ' | agy-plugin: unreadable';
+      }
+    }
+    const legacyPart = fs.existsSync(path.join(repoRoot, '.spannercg')) ? ' | legacy .spannercg present' : '';
+    emit(`version: besra v${curVer}${agyPart}${legacyPart}`);
+  } catch {
+    // ignore version probe errors
+  }
+
+  try {
+    const dbsDir = path.join(dataDir, 'dbs');
+    if (fs.existsSync(dbsDir)) {
+      const expectedKernelSig = kernel.available ? `r:besra-kernel@${kernel.kernelVersion ?? '0.2.0'}` : 'w:wasm@0.1.0';
+      const entries = fs.readdirSync(dbsDir);
+      const dbFiles = entries.filter((f) => f.endsWith('.db'));
+      let staleCount = 0;
+      let strandedWals = 0;
+      for (const f of entries) {
+        if (f.endsWith('.db-wal')) {
+          try {
+            if (fs.statSync(path.join(dbsDir, f)).size > 512 * 1024) strandedWals++;
+          } catch {
+            // ignore vanished wal
+          }
+        }
+      }
+      for (const f of dbFiles) {
+        try {
+          const roDb = new DatabaseSync(path.join(dbsDir, f), { open: true, readOnly: true });
+          try {
+            const row = roDb.prepare("SELECT value FROM meta WHERE key = 'kernel_signature'").get() as { value?: string } | undefined;
+            if (row?.value && row.value !== expectedKernelSig) staleCount++;
+          } finally {
+            roDb.close();
+          }
+        } catch {
+          // ignore locked/corrupt db during concurrent scan
+        }
+      }
+      if (dbFiles.length > 0) {
+        const hint = staleCount > 0 ? ' -> run besra sync --force' : '';
+        emit(`fleet: ${dbFiles.length} indexed repo(s) | ${staleCount} stale kernel(s) | ${strandedWals} stranded WAL(s)${hint}`);
+      }
+    }
+  } catch {
+    // ignore fleet scan errors
+  }
+
   // 7. Active EntityProviders & real cold-index / lazy-sync timings on target repo
   const isRepo = looksLikeSingleRepo(repoRoot);
   if (!isRepo && !opts?.forceIndex) {

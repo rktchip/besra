@@ -1435,4 +1435,71 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     const agentsTpl = fs.readFileSync(path.join(process.cwd(), 'src', 'templates', 'AGENTS.md'), 'utf8');
     assert.ok(agentsTpl.includes('batched `read_slices`'), `expected AGENTS.md to prefer batched read_slices:\n${agentsTpl}`);
   });
+
+  it('v0.6.6: suppresses benign C++20/CUDA/Win32/kernel parse errors, emits polyglot deps:@L<n>, and adds doctor version/fleet lines', async () => {
+    const repo = mkTmp('besra-g17-v066-');
+    const dataDir = mkTmp('besra-g17-v066-db-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+
+    // 1. C++ modern/CUDA/Win32/kernel constructs yield parseError:null while truly broken C++ still errors
+    const { extractCppFile } = await import('../src/extractors/cpp-extractor.js');
+    const benignCpp = [
+      'BOOL WINAPI handle_console_event(DWORD event) { return TRUE; }',
+      'void CUDART_CB collect_cb(void* opaque) noexcept {}',
+      '[[nodiscard]] friend constexpr bool operator==(const Key&, const Key&) = default;',
+      'void f() { auto x = typename Core::Member{.a = 1}; }',
+      'NINFER_GUARDED_TEST_MAIN(run)',
+      '',
+    ].join('\n');
+    const okRec = await extractCppFile(repo, 'src/ok.cpp', benignCpp, { mtimeMs: 1, byteSize: benignCpp.length }, 'cpp');
+    assert.equal(okRec.parseError, null, `expected null parseError for benign modern C++, got: ${okRec.parseError}`);
+
+    const brokenCpp = 'int broken( { return;;;\n';
+    const badRec = await extractCppFile(repo, 'src/bad.cpp', brokenCpp, { mtimeMs: 1, byteSize: brokenCpp.length }, 'cpp');
+    assert.ok(badRec.parseError && badRec.parseError.includes('syntax error'), `expected parseError for broken C++, got: ${badRec.parseError}`);
+
+    // 2. Polyglot read_slices deps: with @L<n> line pointers (Py, Go, PHP, Kotlin, C++)
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src', 'a.py'),
+      'import itertools\nfrom typing import Optional\n\ndef f(xs):\n    return list(itertools.chain.from_iterable(xs))\n\ndef g(x: Optional[str]):\n    return x\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'a.go'),
+      'package main\n\nimport (\n    "fmt"\n    "strings"\n)\n\nfunc one() { fmt.Println(1) }\nfunc two() string { return strings.TrimSpace("x") }\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'a.php'),
+      '<?php\nuse App\\Http\\Router;\nuse App\\Log\\Logger;\nfunction one() { return new Router(); }\nfunction two() { return new Logger(); }\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'a.kt'),
+      'package app\nimport kotlinx.coroutines.CoroutineScope\nimport java.io.File\nfun one(s: CoroutineScope) = s\nfun two(f: File) = f\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src', 'a.cpp'),
+      '#include <string_view>\nusing std::string_view;\nusing std::size_t;\nvoid one(string_view s) {}\nvoid two(size_t n) {}\n',
+      'utf8',
+    );
+    const { runReadSlicesTool } = await import('../src/tools/read-slices.js');
+    const py = await runReadSlicesTool({ cwd: repo, lineRanges: ['src/a.py:1-5'] }, { env });
+    assert.ok(py.text.includes('itertools (unique)@L1'), py.text);
+    const go = await runReadSlicesTool({ cwd: repo, lineRanges: ['src/a.go:1-8'] }, { env });
+    assert.ok(go.text.includes('fmt (unique)@L4'), go.text);
+    const php = await runReadSlicesTool({ cwd: repo, lineRanges: ['src/a.php:1-4'] }, { env });
+    assert.ok(php.text.includes('Router (unique)@L2'), php.text);
+    const kt = await runReadSlicesTool({ cwd: repo, lineRanges: ['src/a.kt:1-4'] }, { env });
+    assert.ok(kt.text.includes('CoroutineScope (unique)@L2'), kt.text);
+    const cpp = await runReadSlicesTool({ cwd: repo, lineRanges: ['src/a.cpp:1-4'] }, { env });
+    assert.ok(cpp.text.includes('string_view (unique)@L2'), cpp.text);
+
+    // 3. runBesraDoctor reports version: line cleanly
+    const { runBesraDoctor } = await import('../src/cli/doctor.js');
+    const doc = await runBesraDoctor({ cwd: repo, env });
+    assert.ok(doc.lines.some((l) => l.startsWith('version: besra v')), doc.lines.join('\n'));
+  });
 });

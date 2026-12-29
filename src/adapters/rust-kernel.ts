@@ -1020,7 +1020,7 @@ function buildRecordFromNativeResult(
     !effectiveParseError.startsWith('partial:') &&
     (lang === 'c' || lang === 'cpp') &&
     symbols.length > 0 &&
-    /\[\[\s*(?:nodiscard|maybe_unused|deprecated|likely|unlikely|no_unique_address|fallthrough|noreturn|gnu::|clang::|msvc::)[^\]]*\]\]|\b(?:requires|concept|consteval|constinit|co_await|co_return|co_yield)\b/.test(
+    /\[\[\s*(?:nodiscard|maybe_unused|deprecated|likely|unlikely|no_unique_address|fallthrough|noreturn|gnu::|clang::|msvc::)[^\]]*\]\]|\b(?:requires|concept|consteval|constinit|co_await|co_return|co_yield|typename|WINAPI|APIENTRY|CALLBACK|CUDART_CB|CUDARTAPI|CUDA_CB|__stdcall|__cdecl|__fastcall|__declspec|__attribute__|__user|__init|__exit|__iomem|__force)\b|::\*|\{\s*\.[A-Za-z_]\w*\s*=|operator\s*(?:==|<=>)/m.test(
       source,
     )
   ) {
