@@ -349,6 +349,9 @@ const JAVA_FRAMEWORK_MARKER_RE =
   /@(?:GET|POST|PUT|PATCH|DELETE|Entity|Dao|Provides|Inject)\b|\b[A-Z]\w*(?:Dto|DTO|Entity)\b/;
 const JS_COMPLEX_MARKER_RE =
   /\b(?:pgTable|mysqlTable|sqliteTable|outputSchema|defineStore|createStore)\b|^\s*['"]use (?:client|server)['"]|this\.[A-Za-z_]/m;
+const TS_COMPLEX_MARKER_RE =
+  /\b(?:pgTable|mysqlTable|sqliteTable|pgEnum|outputSchema|inputSchema|defineStore|createStore|createTool|z\.object|prisma\.)\b|^\s*['"]use (?:client|server)['"]|export\s+(?:\*|\{[^}]+\})\s+from\b|export\s+(?:interface|type)\s+[A-Z]|this\.[A-Za-z_]/m;
+const TS_COMPLEX_PATH_RE = /(?:^|\/)(?:route|api|schema|drizzle|dto|models?)\.(?:ts|tsx)$/i;
 
 function mapSupportedLangToKernel(relPath: string, lang: SupportedLang): string | null {
   switch (lang) {
@@ -872,7 +875,7 @@ function buildRecordFromNativeResult(
       else if (lang === 'rust') resolved = resolveRustUsePath(repoRoot, absFile, e.toFqn);
       else if (lang === 'csharp') resolved = resolveCsUsing(repoRoot, absFile, e.toFqn);
       else if (lang === 'php') resolved = resolvePsr4Class(repoRoot, absFile, e.toFqn);
-      else if (lang === 'js') resolved = resolveTsImport(repoRoot, absFile, e.toFqn.replace(/^['"]|['"]$/g, ''));
+      else if (lang === 'js' || lang === 'ts') resolved = resolveTsImport(repoRoot, absFile, e.toFqn.replace(/^['"]|['"]$/g, ''));
       if (resolved && resolved !== relPath) {
         edges.push({ toFqPath: resolved, toFqn: e.toFqn, kind: 'imports', confidence: 'extracted', line: Math.max(1, e.line) });
       } else {
@@ -965,7 +968,7 @@ function buildRecordFromNativeResult(
   }
 
   const fileLayer = inferLayer(relPath);
-  if (lang === 'js' && fileLayer !== 'test') {
+  if ((lang === 'js' || lang === 'ts') && fileLayer !== 'test') {
     const seenSeam = new Set<string>();
     const jsLines = source.split(/\r?\n/);
     for (let i = 0; i < jsLines.length; i++) {
@@ -1075,13 +1078,13 @@ export function tryExtractDiskBatchWithRustKernel(
       item.lang !== 'java' &&
       item.lang !== 'kotlin' &&
       item.lang !== 'php' &&
-      item.lang !== 'js'
+      item.lang !== 'js' &&
+      item.lang !== 'ts'
     ) {
       continue;
     }
-    if (!loaded.info.languages.includes(item.lang)) continue;
     const kLang = mapSupportedLangToKernel(item.relPath, item.lang);
-    if (!kLang) continue;
+    if (!kLang || !loaded.info.languages.includes(kLang)) continue;
     eligible.push({ item, kLang });
   }
   if (eligible.length === 0) return out;
@@ -1104,18 +1107,26 @@ export function tryExtractDiskBatchWithRustKernel(
       const item = byPath.get(res.filePath);
       if (!item) continue;
       // C/C++/Java/Kotlin/PHP need zero JS source copy when postPassApplied ran in Rust;
-      // Go/Rust/C#/Python/JS still read source for ORM/DTO/import/API post-pass in JS.
+      // Go/Rust/C#/Python/JS/TS still read source for ORM/DTO/import/API post-pass in JS.
       const needsSource =
         item.lang === 'go' ||
         item.lang === 'rust' ||
         item.lang === 'csharp' ||
         item.lang === 'python' ||
-        item.lang === 'js';
+        item.lang === 'js' ||
+        item.lang === 'ts';
       const tRead0 = profileEnabled && needsSource ? performance.now() : 0;
       const source = needsSource ? fs.readFileSync(item.absPath, 'utf8') : '';
       if (profileEnabled && needsSource) {
         diskBatchProfile.filesSourceRead++;
         diskBatchProfile.jsReadSourceMs += performance.now() - tRead0;
+      }
+      // Defer schema/DTO/re-export/complex TS & JS files to full extractTsFile for 100% AST hook parity.
+      if (item.lang === 'ts' && (res.result.parseError || TS_COMPLEX_PATH_RE.test(item.relPath) || TS_COMPLEX_MARKER_RE.test(source))) {
+        continue;
+      }
+      if (item.lang === 'js' && (res.result.parseError || JS_COMPLEX_MARKER_RE.test(source))) {
+        continue;
       }
       const tMap0 = profileEnabled ? performance.now() : 0;
       const rec = buildRecordFromNativeResult(repoRoot, item.relPath, source, item.stat, item.lang, res.result);

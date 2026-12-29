@@ -150,7 +150,140 @@ function parseLineRangeSpec(spec: string): { rel: string; ranges: Array<[number,
   return ranges.length > 0 ? { rel, ranges } : null;
 }
 
-function formatFileRanges(absPath: string, relPath: string, ranges: readonly [number, number][]): string {
+function extractTopImportBindings(
+  lines: readonly string[],
+  ext: string,
+): { names: string[]; importLineIdxs: Set<number> } {
+  const maxScan = Math.min(lines.length, 140);
+  const names = new Set<string>();
+  const importLineIdxs = new Set<number>();
+  const addName = (raw: string): void => {
+    const clean = raw.trim().replace(/^type\s+/, '');
+    if (!clean || clean === '*' || clean === 'self' || clean === 'super' || clean === 'crate') return;
+    const asMatch = /^[A-Za-z_][A-Za-z0-9_]*\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(clean);
+    const name = asMatch?.[1] ?? clean;
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && name.length >= 2) names.add(name);
+  };
+
+  if (ext === '.py' || ext === '.pyi') {
+    for (let i = 0; i < maxScan; i++) {
+      const t = lines[i]!.trim();
+      if (!t || t.startsWith('#')) continue;
+      const fromM = /^from\s+\S+\s+import\s+(.+)$/.exec(t);
+      if (fromM?.[1]) {
+        importLineIdxs.add(i);
+        let spec = fromM[1].replace(/#.*$/, '').trim();
+        if (spec.includes('(') && !spec.includes(')')) {
+          let j = i + 1;
+          while (j < maxScan) {
+            importLineIdxs.add(j);
+            const cont = lines[j]!.replace(/#.*$/, '').trim();
+            spec += ` ${cont}`;
+            if (cont.includes(')')) {
+              i = j;
+              break;
+            }
+            j++;
+          }
+        }
+        spec = spec.replace(/[()]/g, '');
+        for (const item of spec.split(',')) addName(item);
+        continue;
+      }
+      const impM = /^import\s+(.+)$/.exec(t);
+      if (impM?.[1]) {
+        importLineIdxs.add(i);
+        for (const item of impM[1].replace(/#.*$/, '').split(',')) {
+          const trimmed = item.trim();
+          const asM = /\bas\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(trimmed);
+          addName(asM?.[1] ?? trimmed.split('.')[0] ?? '');
+        }
+      }
+    }
+  } else if (['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'].includes(ext)) {
+    for (let i = 0; i < maxScan; i++) {
+      const t = lines[i]!.trim();
+      if (!t.startsWith('import ')) continue;
+      importLineIdxs.add(i);
+      let stmt = t;
+      let j = i;
+      while (!stmt.includes(';') && !stmt.includes(' from ') && j + 1 < maxScan) {
+        j++;
+        importLineIdxs.add(j);
+        stmt += ` ${lines[j]!.trim()}`;
+      }
+      i = j;
+      const clauseM = /^import\s+(?:type\s+)?(.+?)\s+from\s+['"]/.exec(stmt);
+      if (!clauseM?.[1]) continue;
+      let clause = clauseM[1].trim();
+      const braceM = /\{([^}]*)\}/.exec(clause);
+      if (braceM?.[1]) {
+        for (const item of braceM[1].split(',')) addName(item);
+        clause = clause.replace(/\{[^}]*\}/, '').replace(/,/g, ' ').trim();
+      }
+      const nsM = /\*\s+as\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(clause);
+      if (nsM?.[1]) {
+        addName(nsM[1]);
+        clause = clause.replace(nsM[0], '').trim();
+      }
+      if (clause) addName(clause);
+    }
+  } else if (ext === '.rs') {
+    for (let i = 0; i < maxScan; i++) {
+      const t = lines[i]!.trim();
+      const useM = /^(?:pub(?:\([^)]*\))?\s+)?use\s+(.+);/.exec(t);
+      if (!useM?.[1]) continue;
+      importLineIdxs.add(i);
+      const spec = useM[1].trim();
+      const braceM = /\{([^}]*)\}/.exec(spec);
+      if (braceM?.[1]) {
+        for (const item of braceM[1].split(',')) {
+          addName(item.split('::').pop() ?? '');
+        }
+      } else {
+        addName(spec.split('::').pop() ?? '');
+      }
+    }
+  }
+  return { names: [...names], importLineIdxs };
+}
+
+function computeSymbolImportDeps(
+  lines: readonly string[],
+  startLine: number,
+  endLine: number,
+  relPath: string,
+): string | null {
+  const ext = path.extname(relPath).toLowerCase();
+  const { names, importLineIdxs } = extractTopImportBindings(lines, ext);
+  if (names.length === 0) return null;
+
+  const sIdx = Math.max(0, Math.trunc(startLine) - 1);
+  const eIdx = Math.min(lines.length - 1, Math.trunc(endLine) - 1);
+  const symText = lines.slice(sIdx, eIdx + 1).join('\n');
+  const symTokens = new Set(symText.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
+  const usedInSym = names.filter((n) => symTokens.has(n));
+  if (usedInSym.length === 0) return null;
+
+  const restParts: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (importLineIdxs.has(i) || (i >= sIdx && i <= eIdx)) continue;
+    restParts.push(lines[i]!);
+  }
+  const restTokens = new Set(restParts.join('\n').match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
+  const tagged = usedInSym
+    .slice(0, 12)
+    .map((n) => `${n} (${restTokens.has(n) ? 'shared' : 'unique'})`);
+  const suffix = usedInSym.length > 12 ? `, +${usedInSym.length - 12} more` : '';
+  return `deps: ${tagged.join(', ')}${suffix}`.slice(0, 200);
+}
+
+function formatFileRanges(
+  absPath: string,
+  relPath: string,
+  ranges: readonly [number, number][],
+  withDeps = false,
+): string {
   const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
   const blocks: string[] = [];
   for (const [rawStart, rawEnd] of ranges) {
@@ -162,7 +295,8 @@ function formatFileRanges(absPath: string, relPath: string, ranges: readonly [nu
     }
     const body: string[] = [];
     for (let i = s; i <= e; i++) body.push(`${i}: ${lines[i - 1]!}`);
-    blocks.push(`## ${relPath}:${s}-${e}\n${body.join('\n')}`);
+    const depsLine = withDeps ? computeSymbolImportDeps(lines, s, e, relPath) : null;
+    blocks.push(`## ${relPath}:${s}-${e}\n${body.join('\n')}${depsLine ? `\n${depsLine}` : ''}`);
   }
   return blocks.join('\n\n');
 }
@@ -252,7 +386,7 @@ export async function runReadSlicesTool(
   }
 
   // 2. Symbols (bare names, qualified C++/Rust `Ns::Cls::fn`, OR `path#sym` / `path/file.cpp::sym1,sym2`)
-  const resolvedRanges: Array<{ abs: string; rel: string; ranges: Array<[number, number]> }> = [];
+  const resolvedRanges: Array<{ abs: string; rel: string; ranges: Array<[number, number]>; fromSymbol?: boolean }> = [];
   if (store && Array.isArray(input.symbols) && input.symbols.length > 0) {
     const candStmt = store.stmt(
       `SELECT f.rel_path, s.fqn, s.name, s.kind, s.start_line, s.end_line, f.layer
@@ -286,7 +420,7 @@ export async function runReadSlicesTool(
           if (hit) ranges.push([Number(hit.start_line), Number(hit.end_line)]);
           else missingItems.push(`symbol:${sym} (not found in ${ok.rel})`);
         }
-        if (ranges.length > 0) resolvedRanges.push({ ...ok, ranges });
+        if (ranges.length > 0) resolvedRanges.push({ ...ok, ranges, fromSymbol: true });
         continue;
       }
 
@@ -345,7 +479,7 @@ export async function runReadSlicesTool(
         ambiguities.push(`"${sym}" matched ${ranked.length}: ${preview}${ranked.length > 4 ? ', ...' : ''} — pass path#symbol to select`);
       }
       const ok = allowPath(best.rel_path);
-      if (ok) resolvedRanges.push({ ...ok, ranges: [[Number(best.start_line), Number(best.end_line)]] });
+      if (ok) resolvedRanges.push({ ...ok, ranges: [[Number(best.start_line), Number(best.end_line)]], fromSymbol: true });
     }
   }
 
@@ -378,7 +512,7 @@ export async function runReadSlicesTool(
   for (const req of resolvedRanges) {
     const span = req.ranges.map(([a, b]) => `${a}-${b}`).join(',');
     if (!shouldEmit(req.abs, req.rel, span)) continue;
-    sections.push(formatFileRanges(req.abs, req.rel, req.ranges));
+    sections.push(formatFileRanges(req.abs, req.rel, req.ranges, Boolean(req.fromSymbol)));
   }
 
   const notices: string[] = [];

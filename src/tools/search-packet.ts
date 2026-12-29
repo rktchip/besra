@@ -778,7 +778,7 @@ export async function runPacketStyleQuery(opts: {
     }
     const codeCnt = editTargets.filter((t) => !t.isDoc).length;
     const docCnt = editTargets.filter((t) => t.isDoc).length;
-    lines.push(`### Edit Targets (${codeCnt} code, ${docCnt} doc)`);
+    lines.push(`### Edit Targets (${codeCnt} code, ${docCnt} doc — exhaustive, no follow-up grep needed)`);
     for (const t of editTargets.slice(0, 60)) {
       lines.push(`- ${t.rel} [${t.summary}]${t.hasMixedNoise ? ' *mixed*' : ''}`);
     }

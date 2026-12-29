@@ -9,6 +9,7 @@ import { APPLY_EDITS_MAX_BYTES, enforceByteBudget, utf8Bytes } from '../core/bud
 import { getUndoDir, isSecretEnvFile, normalizeRepoRoot, resolveSafeRepoPath, toPosixRelPath } from '../core/paths.js';
 import { syncTouchedFiles } from '../core/sync.js';
 import { computeAstRenameHunks } from './ast-rename.js';
+import { detectProjectCheckProviders } from './run-checks.js';
 
 export interface BesraEditHunk {
   target?: string;
@@ -685,8 +686,9 @@ export async function runApplyEditsTool(
   const syncMs = Math.round(performance.now() - syncT0);
   const delta = await computeDeltaSummary(repoRoot, touchedRelPaths, opts?.env);
   const advisoryStr = advisories.length > 0 ? ` | ${advisories.join(' | ')}` : '';
+  const verifyHint = detectProjectCheckProviders(repoRoot).length > 0 ? ' | verify: run_checks({affectedTests:true})' : '';
 
-  const footer = `\n[delta] +${totalAdded}/-${totalRemoved} LOC (${touchedRelPaths.length} files) | ${delta}${advisoryStr} | synced ${syncMs} ms | undo: besra undo ${undoId}`;
+  const footer = `\n[delta] +${totalAdded}/-${totalRemoved} LOC (${touchedRelPaths.length} files) | ${delta}${advisoryStr}${verifyHint} | synced ${syncMs} ms | undo: besra undo ${undoId}`;
   return {
     text: enforceByteBudget(`${res.text}${footer}`, APPLY_EDITS_MAX_BYTES),
     isError: false,

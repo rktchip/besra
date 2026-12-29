@@ -82,6 +82,24 @@ function findCppBuildDir(repoRoot: string): string | null {
   return null;
 }
 
+function detectPythonPathPrefix(repoRoot: string): string {
+  const exists = (rel: string): boolean => fs.existsSync(path.join(repoRoot, rel));
+  const entries: string[] = [];
+  if (exists('lib')) {
+    entries.push('lib');
+    if (exists('test')) entries.push('test');
+  } else if (exists('src') && (exists('pyproject.toml') || exists('setup.py') || exists('pytest.ini'))) {
+    entries.push('src');
+  } else if (exists('tests/runtests.py')) {
+    entries.push('.');
+  }
+  if (entries.length === 0) return '';
+  if (process.platform === 'win32') {
+    return `set PYTHONPATH=${entries.join(';')}${entries.length > 0 ? '&& ' : ''}`;
+  }
+  return `PYTHONPATH="${entries.join(':')}" `;
+}
+
 export function detectProjectCheckProviders(repoRoot: string): DetectedCheckProvider[] {
   const providers: DetectedCheckProvider[] = [];
   const exists = (rel: string): boolean => fs.existsSync(path.join(repoRoot, rel));
@@ -108,22 +126,24 @@ export function detectProjectCheckProviders(repoRoot: string): DetectedCheckProv
     providers.push({ id: 'make', kind: 'compile', command: 'make -j4' });
   }
 
-  // Python (Windows .venv/Scripts + POSIX .venv/bin)
-  if (exists('pytest.ini') || exists('pyproject.toml') || exists('tests')) {
+  // Python (Django runtests.py + Windows .venv/Scripts + POSIX .venv/bin)
+  if (exists('tests/runtests.py')) {
+    const pyPrefix = detectPythonPathPrefix(repoRoot);
+    providers.push({ id: 'django-runtests', kind: 'test', command: `${pyPrefix}python tests/runtests.py --parallel=1` });
+  }
+  if (exists('pytest.ini') || exists('pyproject.toml') || exists('tests') || exists('test')) {
     const pyBin = findPytestBin(repoRoot);
-    const hasPy =
-      exists('pytest.ini') ||
-      exists('pyproject.toml') ||
-      (exists('tests') &&
-        (() => {
-          try {
-            return fs.readdirSync(path.join(repoRoot, 'tests')).some((f) => f.endsWith('.py'));
-          } catch {
-            return false;
-          }
-        })());
+    const hasPyDir = (dir: string): boolean => {
+      if (!exists(dir)) return false;
+      try {
+        return fs.readdirSync(path.join(repoRoot, dir)).some((f) => f.endsWith('.py'));
+      } catch {
+        return false;
+      }
+    };
+    const hasPy = exists('pytest.ini') || exists('pyproject.toml') || hasPyDir('tests') || hasPyDir('test');
     if (hasPy && pyBin) {
-      providers.push({ id: 'pytest', kind: 'test', command: pyBin });
+      providers.push({ id: 'pytest', kind: 'test', command: `${detectPythonPathPrefix(repoRoot)}${pyBin}` });
     }
   }
 
@@ -277,11 +297,42 @@ function buildAffectedTestCommands(
       skippedNotes.push(`skipped ${jsUnitTests.length} JS/TS test(s) (runner/node_modules unavailable)`);
     }
   }
-  if (pyTests.length > 0) {
+  const isDjangoRepo = fs.existsSync(path.join(repoRoot, 'tests', 'runtests.py'));
+  const pyDirty = dirty.filter((f) => f.endsWith('.py') && fs.existsSync(path.join(repoRoot, f)));
+  if (isDjangoRepo && pyDirty.length > 0) {
+    const labels = new Set<string>();
+    for (const f of pyTests) {
+      const m = /^tests\/([^/]+)\//.exec(f);
+      if (m?.[1]) labels.add(m[1]);
+    }
+    for (const f of pyDirty) {
+      const parts = f.split('/');
+      if (parts[0] === 'tests' && parts[1] && !parts[1].endsWith('.py')) {
+        labels.add(parts[1]);
+      } else if (parts[0] === 'django') {
+        for (const seg of parts.slice(1, -1)) {
+          if (fs.existsSync(path.join(repoRoot, 'tests', seg))) labels.add(seg);
+        }
+      }
+    }
+    if (labels.size > 0) {
+      providerIds.push('django-runtests');
+      const pyPrefix = detectPythonPathPrefix(repoRoot);
+      cmds.push({
+        name: 'affected-django-tests',
+        command: `${pyPrefix}python tests/runtests.py --parallel=1 ${[...labels].slice(0, 6).join(' ')}`,
+      });
+    }
+  } else if (pyTests.length > 0) {
     const pyBin = findPytestBin(repoRoot);
+    const pyPrefix = detectPythonPathPrefix(repoRoot);
     if (pyBin) {
       providerIds.push('pytest');
-      cmds.push({ name: 'affected-pytest', command: `${pyBin} ${pyTests.map((f) => `"${f}"`).join(' ')}` });
+      cmds.push({ name: 'affected-pytest', command: `${pyPrefix}${pyBin} ${pyTests.map((f) => `"${f}"`).join(' ')}` });
+    } else if (pyDirty.length > 0) {
+      providerIds.push('py_compile');
+      cmds.push({ name: 'affected-py-compile', command: `python -m py_compile ${pyDirty.slice(0, 12).map((f) => `"${f}"`).join(' ')}` });
+      skippedNotes.push(`pytest unavailable; fell back to py_compile`);
     } else {
       skippedNotes.push(`pytest unavailable; skipped ${pyTests.length} python test(s)`);
     }

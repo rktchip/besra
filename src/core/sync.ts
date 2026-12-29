@@ -827,7 +827,7 @@ async function ensureRepoSyncedImpl(
 
   const profileEnabled = (opts?.env?.BESRA_PROFILE ?? process.env.BESRA_PROFILE) === '1';
   if (profileEnabled) resetRustKernelProfile();
-  const prof = { readHashMs: 0, rustCallMs: 0, postPassMs: 0, fallbackMs: 0, storeMs: 0, linkMs: 0, communitiesMs: 0 };
+  const prof = { readHashMs: 0, rustCallMs: 0, postPassMs: 0, tsBatchMs: 0, fallbackMs: 0, storeMs: 0, linkMs: 0, communitiesMs: 0 };
 
   beginSyncProbeCache(repoRoot, allWalkedFiles);
   try {
@@ -879,15 +879,14 @@ async function ensureRepoSyncedImpl(
             lang === 'java' ||
             lang === 'kotlin' ||
             lang === 'php' ||
-            lang === 'js'
+            lang === 'js' ||
+            lang === 'ts'
           ) {
             diskBatchInput.push({ relPath: rel, absPath: abs, stat: meta, lang });
             continue;
           }
           const source = fs.readFileSync(abs, 'utf8');
-          if (lang === 'ts') {
-            tsBatchItems.push({ relPath: rel, source, meta, lang: 'ts' });
-          } else if (BATCH_SKIP_LANGS.has(lang)) {
+          if (BATCH_SKIP_LANGS.has(lang)) {
             fallbackItems.push({ rel, source, meta, lang });
           } else {
             batchInput.push({ relPath: rel, source, stat: meta, lang });
@@ -919,7 +918,11 @@ async function ensureRepoSyncedImpl(
             } else {
               try {
                 const source = fs.readFileSync(item.absPath, 'utf8');
-                fallbackItems.push({ rel: item.relPath, source, meta: item.stat, lang: item.lang });
+                if (item.lang === 'ts') {
+                  tsBatchItems.push({ relPath: item.relPath, source, meta: item.stat, lang: 'ts' });
+                } else {
+                  fallbackItems.push({ rel: item.relPath, source, meta: item.stat, lang: item.lang });
+                }
               } catch {
                 emitParseProgress(item.relPath);
               }
@@ -952,6 +955,7 @@ async function ensureRepoSyncedImpl(
         if (profileEnabled) prof.postPassMs += performance.now() - tPostStart;
 
         if (tsBatchItems.length > 0) {
+          const tTsBatchStart = profileEnabled ? performance.now() : 0;
           const tsPrePasses = runTsJsBatchPrePassWithRustKernel(tsBatchItems, {
             fastKernel: useFastKernel,
             forceWasm: opts?.forceWasm,
@@ -963,6 +967,7 @@ async function ensureRepoSyncedImpl(
             pushIfChanged(item.relPath, rec);
             emitParseProgress(item.relPath);
           }
+          if (profileEnabled) prof.tsBatchMs += performance.now() - tTsBatchStart;
         }
 
         const tFbStart = profileEnabled ? performance.now() : 0;
@@ -1104,7 +1109,7 @@ async function ensureRepoSyncedImpl(
   if (profileEnabled) {
     const f = (n: number) => `${Math.round(n * 10) / 10}ms`;
     process.stderr.write(
-      `[besra:profile] strategy=${strategy} engine="${engineLabel}" total=${totalMs}ms read_hash=${f(prof.readHashMs)} rust_call=${f(prof.rustCallMs)} (${formatRustKernelProfile()}) post_pass=${f(prof.postPassMs)} fallback=${f(prof.fallbackMs)} store=${f(prof.storeMs)} link=${f(prof.linkMs)} communities=${f(prof.communitiesMs)}\n`,
+      `[besra:profile] strategy=${strategy} engine="${engineLabel}" total=${totalMs}ms read_hash=${f(prof.readHashMs)} rust_call=${f(prof.rustCallMs)} (${formatRustKernelProfile()}) post_pass=${f(prof.postPassMs)} ts_batch=${f(prof.tsBatchMs)} fallback=${f(prof.fallbackMs)} store=${f(prof.storeMs)} link=${f(prof.linkMs)} communities=${f(prof.communitiesMs)}\n`,
     );
   }
   return {

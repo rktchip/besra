@@ -14,7 +14,7 @@ import { runBatchSearchTool } from '../tools/batch-search.js';
 import { runReadSlicesTool } from '../tools/read-slices.js';
 import { runChecksTool, type BesraRunChecksInput } from '../tools/run-checks.js';
 
-export const BESRA_VERSION = '0.6.2';
+export const BESRA_VERSION = '0.6.3';
 
 export interface BesraServerOptions {
   readOnly?: boolean;
@@ -111,7 +111,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'batch_search',
-      description: '1-20 {type,pattern}: text|regex|glob|git|packet|intent|refactor_plan|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of. kind,contextLines,maxMatches,maxBytes.',
+      description: '1-20 {type,pattern,path?}: text|regex|glob|git|packet|intent|refactor_plan|callers_of|callees_of|writers_of|fills_of|readers_of|definition_of. kind,contextLines,maxMatches,maxBytes.',
       inputSchema: {
         type: 'object',
         required: ['queries'],

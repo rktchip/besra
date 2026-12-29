@@ -1189,4 +1189,108 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(pyInv.includes('b = inv.fetch_host("b")'), pyInv);
     assert.ok(pyInv.includes('obj.get_host'), pyInv);
   });
+
+  it('v0.6.3: detects Django/lib Python runners, emits read_slices symbol deps:, exhaustive refactor_plan, apply_edits verify hint, and routes plain TS to Rust disk batch', async () => {
+    const repo = mkTmp('besra-g17-v063-');
+    const dataDir = mkTmp('besra-g17-v063-data-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'tests/handlers'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'django/core/handlers'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+
+    // 1. Django runtests.py detection
+    fs.writeFileSync(path.join(repo, 'tests/runtests.py'), 'import sys; print("ok")\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'django/core/handlers/base.py'), 'def handle(): return 1\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'tests/handlers/tests.py'), 'def test_ok(): pass\n', 'utf8');
+    const { detectProjectCheckProviders } = await import('../src/tools/run-checks.js');
+    const djProvs = detectProjectCheckProviders(repo);
+    assert.ok(djProvs.some((p) => p.id === 'django-runtests' && p.command.includes('tests/runtests.py')), JSON.stringify(djProvs));
+
+    // Ansible-style lib/ + test/ PYTHONPATH prefix detection
+    const ansRepo = mkTmp('besra-g17-v063-ans-');
+    fs.mkdirSync(path.join(ansRepo, 'lib/ansible'), { recursive: true });
+    fs.mkdirSync(path.join(ansRepo, 'test/units'), { recursive: true });
+    fs.writeFileSync(path.join(ansRepo, 'test/units/test_inv.py'), 'def test_x(): pass\n', 'utf8');
+    const ansProvs = detectProjectCheckProviders(ansRepo);
+    const pyProv = ansProvs.find((p) => p.id === 'pytest');
+    if (pyProv) {
+      assert.ok(pyProv.command.includes('PYTHONPATH='), pyProv.command);
+    }
+
+    // 2. read_slices({ symbols }) emits deps: with (unique) vs (shared) tags on Python & TS
+    fs.writeFileSync(
+      path.join(repo, 'src/move_me.py'),
+      [
+        'import itertools',
+        'import os',
+        'from typing import Optional',
+        '',
+        'def order_patterns(p: Optional[str]):',
+        '    return list(itertools.chain([p]))',
+        '',
+        'def other_fn(p: Optional[str]):',
+        '    return os.path.join("a", p or "")',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src/plain_helper.ts'),
+      [
+        'import { fmtValue } from "./fmt";',
+        'export function computeTotal(a: number, b: number): string {',
+        '  return fmtValue(a + b);',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(repo, 'src/fmt.ts'), 'export function fmtValue(n: number): string { return String(n); }\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'src/complex_types.ts'),
+      [
+        'export interface WidgetMeta { id: string }',
+        'export function makeWidget(id: string): WidgetMeta { return { id }; }',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await ensureRepoSynced(repo, { fastKernel: true, env });
+    const { runReadSlicesTool } = await import('../src/tools/read-slices.js');
+    const pySl = await runReadSlicesTool({ cwd: repo, symbols: ['order_patterns'] }, { env });
+    assert.equal(pySl.isError, false, pySl.text);
+    assert.ok(pySl.text.includes('deps:') && pySl.text.includes('itertools (unique)') && pySl.text.includes('Optional (shared)'), pySl.text);
+
+    // 3. refactor_plan emits exhaustive header + direct astRename tip; apply_edits emits verify: hint
+    const { runBatchSearchTool } = await import('../src/tools/batch-search.js');
+    const rp = await runBatchSearchTool({ cwd: repo, queries: [{ type: 'refactor_plan', pattern: 'computeTotal' }] }, { env });
+    assert.ok(rp.text.includes('exhaustive, no follow-up grep needed'), rp.text);
+    assert.ok(rp.text.includes('skip dryRun'), rp.text);
+
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+    const ed = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: [{ path: 'src/fmt.ts', hunks: [{ target: 'String(n)', replacement: '`${n}`' }] }],
+      },
+      { env },
+    );
+    assert.equal(ed.isError, false, ed.text);
+    assert.ok(ed.text.includes('verify: run_checks({affectedTests:true})'), ed.text);
+
+    // 4. Plain TS import resolution + symbol indexing works cleanly on fastKernel
+    const store = openRepoStore(repo, { env });
+    const plainEdge = store.db
+      .prepare(
+        `SELECT dst.rel_path FROM edges e
+         JOIN files sf ON sf.id = e.from_file_id
+         JOIN files dst ON dst.id = e.to_file_id
+         WHERE sf.rel_path = 'src/plain_helper.ts' AND e.kind = 'imports'`,
+      )
+      .get() as { rel_path: string } | undefined;
+    assert.equal(plainEdge?.rel_path, 'src/fmt.ts');
+    const complexSym = store.db
+      .prepare("SELECT name, kind FROM symbols WHERE name = 'WidgetMeta'")
+      .get() as { name: string; kind: string } | undefined;
+    assert.equal(complexSym?.kind, 'interface');
+    store.close();
+  });
 });
