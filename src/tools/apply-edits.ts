@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks';
 import { runApplyEdits, type ApplyEditsInput, type FileEdit } from '../adapters/agy-fast.js';
 import { openRepoStore } from '../adapters/sqlite-store.js';
 import { runArchCheck } from '../checks/engine.js';
+import { runDefaultChecks } from '../checks/rules-default.js';
 import { checkBesraConfigTamper, findUnreasonedSuppressions } from '../cli/guard.js';
 import { APPLY_EDITS_MAX_BYTES, TOOL_HARD_MAX_BYTES, enforceByteBudget, utf8Bytes } from '../core/budget.js';
 import { getUndoDir, isSecretEnvFile, normalizeRepoRoot, resolveSafeRepoPath, toPosixRelPath } from '../core/paths.js';
@@ -532,6 +533,7 @@ async function computeDeltaSummary(
   repoRoot: string,
   relPaths: readonly string[],
   env?: NodeJS.ProcessEnv,
+  beforeRuleCounts?: ReadonlyMap<string, number> | null,
 ): Promise<string> {
   if (relPaths.length === 0) return 'clean';
   const report = await runArchCheck(repoRoot, {
@@ -539,7 +541,22 @@ async function computeDeltaSummary(
     changedFiles: relPaths,
     env,
   });
-  return report.deltaLine;
+  if (!beforeRuleCounts) return report.deltaLine;
+  const afterCounts = new Map<string, number>();
+  for (const f of report.findings) {
+    afterCounts.set(f.rule, (afterCounts.get(f.rule) ?? 0) + 1);
+  }
+  const newParts: string[] = [];
+  let preExisting = 0;
+  for (const [rule, after] of afterCounts.entries()) {
+    const before = beforeRuleCounts.get(rule) ?? 0;
+    if (after > before) newParts.push(`+${after - before} ${rule}`);
+    preExisting += Math.min(after, before);
+  }
+  if (newParts.length === 0) {
+    return preExisting > 0 ? `clean (0 new; ${preExisting} pre-existing)` : 'clean';
+  }
+  return preExisting > 0 ? `${newParts.join(', ')} (${preExisting} pre-existing)` : newParts.join(', ');
 }
 
 function isDocsOrCommentOnlyDiff(
@@ -686,6 +703,22 @@ export async function runApplyEditsTool(
       isError: false,
     };
   }
+  let beforeRuleCounts: Map<string, number> | null = null;
+  if (!input.dryRun && touchedRelPaths.length > 0 && !isPureRenameOnly) {
+    try {
+      const preStore = openRepoStore(repoRoot, { env: opts?.env });
+      const hasFiles = Boolean(preStore.db.prepare('SELECT 1 FROM files LIMIT 1').get());
+      if (hasFiles) {
+        const preFindings = runDefaultChecks(preStore, new Set(touchedRelPaths));
+        beforeRuleCounts = new Map<string, number>();
+        for (const f of preFindings) {
+          beforeRuleCounts.set(f.rule, (beforeRuleCounts.get(f.rule) ?? 0) + 1);
+        }
+      }
+    } catch {
+      beforeRuleCounts = null;
+    }
+  }
   const besraVerifyMode = parseBesraVerifyMode(input.verify);
   const res = await runApplyEdits({
     ...input,
@@ -759,7 +792,7 @@ export async function runApplyEditsTool(
     const parseErrs = report.findings.filter((f) => f.rule === 'parse_error');
     delta = parseErrs.length > 0 ? `${parseErrs.length} parse_error` : 'clean';
   } else {
-    delta = await computeDeltaSummary(repoRoot, touchedRelPaths, opts?.env);
+    delta = await computeDeltaSummary(repoRoot, touchedRelPaths, opts?.env, beforeRuleCounts);
   }
 
   const renameNotes: string[] = [];
@@ -795,9 +828,9 @@ export async function runApplyEditsTool(
   const testIds = providers.filter((p) => p.kind === 'test').map((p) => p.id);
   const verifyHint =
     !besraVerifyMode && runnableCompileIds.length > 0
-      ? ` | verify: run_checks({compile:true,affectedTests:true}) [runs ${runnableCompileIds.join('+')}+tests; skip shell]`
+      ? ` | verify: run_checks({compile:true,affectedTests:true}) [runs ${runnableCompileIds.join('+')}+tests, or verify:"auto" on final edit; skip shell]`
       : !besraVerifyMode && (testIds.length > 0 || providers.length > 0)
-        ? ` | verify: run_checks({affectedTests:true}) [runs ${testIds.join('+') || 'tests'}; skip shell]`
+        ? ` | verify: run_checks({affectedTests:true}) [runs ${testIds.join('+') || 'tests'}, or verify:"auto" on final edit; skip shell]`
         : '';
 
   const footer = `\n[delta] +${totalAdded}/-${totalRemoved} LOC (${touchedRelPaths.length} files) | ${delta}${renameStr}${advisoryStr}${verifyHint} | synced ${syncMs} ms | undo: besra undo ${undoId}`;

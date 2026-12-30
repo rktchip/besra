@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { openRepoStore } from '../adapters/sqlite-store.js';
-import { enforceByteBudget, READ_SLICES_BATCH_MAX_BYTES, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
+import { enforceByteBudget, READ_SLICES_BATCH_MAX_BYTES, READ_SLICES_SAFE_DEFAULT_BYTES, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
 import {
   isGeneratedOrMinifiedFile,
   isSecretEnvFile,
@@ -786,7 +786,7 @@ export async function runReadSlicesTool(
     };
   }
 
-  const defaultCap = emitted.length >= 2 ? READ_SLICES_BATCH_MAX_BYTES : TOOL_HARD_MAX_BYTES;
+  const defaultCap = READ_SLICES_SAFE_DEFAULT_BYTES;
   const maxAllowed = emitted.length >= 2 ? READ_SLICES_BATCH_MAX_BYTES : TOOL_HARD_MAX_BYTES;
   const cap =
     typeof input.maxChars === 'number' && Number.isFinite(input.maxChars) && input.maxChars > 256

@@ -459,7 +459,10 @@ fn io_re_for_lang(lang: &str) -> &'static Regex {
             Regex::new(r"(?:\.(?:Query|QueryRow|Exec|Find|First|Create|Save|Update|Delete)\s*\(|\bhttp\.(?:Get|Post|Do)\s*\(|\bclient\.Do\s*\()").unwrap()
         }),
         "rust" => RS_RE.get_or_init(|| {
-            Regex::new(r"(?:\bsqlx::|\bdiesel::|\.(?:execute|fetch_all|fetch_one|fetch_optional|load|send)\s*\(|\breqwest::)").unwrap()
+            Regex::new(
+                r"(?:\bsqlx::|\bdiesel::|\breqwest::|\.(?:fetch_all|fetch_one|fetch_optional)\s*\(|\b(?:pool|conn|db|stmt|transaction|query|sqlx_tx)\.(?:execute|query|query_row|query_map)\s*\(|\b(?:client|http|http_client|req|request)\.(?:get|post|put|patch|delete|send)\s*\(|(?:\.(?:get|post|put|patch|delete|header|bearer_auth|basic_auth|json|form|body|query)\s*\([^)]*\)\s*)+\.send\s*\(|::table\b[\s\S]*\.load\s*\()",
+            )
+            .unwrap()
         }),
         "csharp" => CS_RE.get_or_init(|| {
             Regex::new(r"(?:\b(?:SaveChanges|SaveChangesAsync|ToList|ToListAsync|FirstOrDefault|FirstOrDefaultAsync|FromSql|ExecuteSql|GetAsync|PostAsync|SendAsync)\s*\(|\bHttpClient\.)").unwrap()
@@ -879,6 +882,12 @@ fn walk_ast_extras(root_node: Node, initial_in_loop: bool, ctx: &mut AstExtrasCt
                         || unquoted.contains("fetch(")
                         || unquoted.contains("reqwest::")
                         || unquoted.contains("Http::")
+                        || (ctx.lang == "rust"
+                            && (unquoted.contains(".get(")
+                                || unquoted.contains(".post(")
+                                || unquoted.contains(".put(")
+                                || unquoted.contains(".patch(")
+                                || unquoted.contains(".delete(")))
                     {
                         "http"
                     } else if unquoted.contains("openai") || unquoted.contains("anthropic") {

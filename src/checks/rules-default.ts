@@ -73,6 +73,138 @@ export function queryScopedRows<T>(
   return store.db.prepare(scopedSql(ph)).all(...changedFiles) as T[];
 }
 
+function createRustTestLineChecker(repoRoot: string): (relPath: string, line: number) => boolean {
+  const cache = new Map<string, Array<[number, number]>>();
+  const TEST_ATTR_RE = /#\[\s*(?:cfg\(\s*(?:test\s*\)|all\(\s*test\s*,)|(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*\])/g;
+  const parseRanges = (src: string): Array<[number, number]> => {
+    const ranges: Array<[number, number]> = [];
+    const n = src.length;
+    const isCode = new Uint8Array(n);
+    const lineOf = new Int32Array(n);
+    let line = 1;
+    let i = 0;
+    while (i < n) {
+      const ch = src[i]!;
+      const nx = i + 1 < n ? src[i + 1]! : '';
+      // Line comment
+      if (ch === '/' && nx === '/') {
+        while (i < n && src[i] !== '\n') { lineOf[i] = line; i++; }
+        continue;
+      }
+      // Nested block comment
+      if (ch === '/' && nx === '*') {
+        let depth = 1;
+        lineOf[i] = line; lineOf[i + 1] = line; i += 2;
+        while (i < n && depth > 0) {
+          lineOf[i] = line;
+          if (src[i] === '/' && src[i + 1] === '*') { depth++; lineOf[i + 1] = line; i += 2; continue; }
+          if (src[i] === '*' && src[i + 1] === '/') { depth--; lineOf[i + 1] = line; i += 2; continue; }
+          if (src[i] === '\n') line++;
+          i++;
+        }
+        continue;
+      }
+      // Raw string r"..." / r#"..."# (and br"..." / br#"..."#)
+      if ((ch === 'r' || (ch === 'b' && nx === 'r')) && (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]!))) {
+        let j = ch === 'b' ? i + 2 : i + 1;
+        let hashes = 0;
+        while (j < n && src[j] === '#') { hashes++; j++; }
+        if (j < n && src[j] === '"') {
+          const closeSeq = `"${'#'.repeat(hashes)}`;
+          while (i <= j) { lineOf[i] = line; i++; }
+          while (i < n) {
+            if (src.startsWith(closeSeq, i)) {
+              for (let k = 0; k < closeSeq.length; k++) lineOf[i + k] = line;
+              i += closeSeq.length;
+              break;
+            }
+            lineOf[i] = line;
+            if (src[i] === '\n') line++;
+            i++;
+          }
+          continue;
+        }
+      }
+      // Normal string literal
+      if (ch === '"') {
+        lineOf[i] = line; i++;
+        while (i < n) {
+          lineOf[i] = line;
+          if (src[i] === '\\' && i + 1 < n) {
+            lineOf[i + 1] = line;
+            if (src[i + 1] === '\n') line++;
+            i += 2;
+            continue;
+          }
+          if (src[i] === '\n') line++;
+          if (src[i] === '"') { i++; break; }
+          i++;
+        }
+        continue;
+      }
+      // Char literal (avoid lifetimes like 'a)
+      if (ch === "'") {
+        const end = nx === '\\' ? i + 3 : i + 2;
+        if (nx === '\\' && src[i + 2] === 'x' && i + 5 < n && src[i + 5] === "'") {
+          for (let k = i; k <= i + 5; k++) lineOf[k] = line;
+          i += 6;
+          continue;
+        }
+        if (end < n && src[end] === "'" && nx !== '\n') {
+          for (let k = i; k <= end; k++) lineOf[k] = line;
+          i = end + 1;
+          continue;
+        }
+      }
+      isCode[i] = 1;
+      lineOf[i] = line;
+      if (ch === '\n') line++;
+      i++;
+    }
+    TEST_ATTR_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = TEST_ATTR_RE.exec(src)) !== null) {
+      const startIdx = m.index;
+      if (!isCode[startIdx]) continue;
+      const attrLine = lineOf[startIdx]!;
+      let k = startIdx + m[0].length;
+      while (k < n && !(isCode[k] && (src[k] === '{' || src[k] === ';'))) k++;
+      if (k >= n || src[k] !== '{') continue;
+      let depth = 0;
+      let endLine = attrLine;
+      while (k < n) {
+        if (isCode[k]) {
+          if (src[k] === '{') depth++;
+          else if (src[k] === '}') {
+            depth--;
+            if (depth === 0) {
+              endLine = lineOf[k]!;
+              break;
+            }
+          }
+        }
+        k++;
+      }
+      ranges.push([attrLine, endLine]);
+    }
+    return ranges;
+  };
+  return (relPath: string, line: number): boolean => {
+    if (!relPath.endsWith('.rs')) return false;
+    let ranges = cache.get(relPath);
+    if (!ranges) {
+      try {
+        const abs = path.join(repoRoot, relPath);
+        ranges = fs.existsSync(abs) ? parseRanges(fs.readFileSync(abs, 'utf8')) : [];
+      } catch {
+        ranges = [];
+      }
+      cache.set(relPath, ranges);
+    }
+    return ranges.some(([s, e]) => line >= s && line <= e);
+  };
+}
+
 export function runDefaultChecks(
   store: BesraStore,
   changedFiles: ReadonlySet<string> | null,
@@ -258,6 +390,7 @@ export function runDefaultChecks(
     });
   };
 
+  const isInRustTest = createRustTestLineChecker(store.repoRoot);
   if (dupHashes.length > 0) {
     const hashStmt = store.db.prepare(
       `SELECT s.name, s.start_line, s.norm_ast_hash, s.loc, f.rel_path
@@ -267,13 +400,13 @@ export function runDefaultChecks(
        ORDER BY f.rel_path, s.start_line`,
     );
     for (const h of dupHashes) {
-      const group = hashStmt.all(h.norm_ast_hash) as Array<{
+      const group = (hashStmt.all(h.norm_ast_hash) as Array<{
         name: string;
         start_line: number;
         norm_ast_hash: string;
         loc: number;
         rel_path: string;
-      }>;
+      }>).filter((g) => !isInRustTest(g.rel_path, g.start_line));
       if (group.length < 2) continue;
       const base = group[0]!;
       for (let i = 1; i < group.length; i++) {
@@ -292,7 +425,7 @@ export function runDefaultChecks(
     const union = setA.size + b.length - inter;
     return union > 0 ? inter / union : 0;
   };
-  const fuzzyTargets = changedFiles !== null
+  const fuzzyTargets = (changedFiles !== null
     ? (store.db
         .prepare(
           `SELECT s.id, s.name, s.start_line, s.loc, s.shingles_json, s.lsh_bands, f.rel_path
@@ -314,7 +447,7 @@ export function runDefaultChecks(
         )
         .all() as Array<{
         id: number; name: string; start_line: number; loc: number; shingles_json: string; lsh_bands: string; rel_path: string;
-      }>);
+      }>)).filter((r) => !isInRustTest(r.rel_path, r.start_line));
 
   if (fuzzyTargets.length > 0) {
     let allBandRows: typeof fuzzyTargets;
@@ -327,7 +460,7 @@ export function runDefaultChecks(
         allBandRows = fuzzyTargets;
       } else {
         const likeClause = bandTokens.map(() => 's.lsh_bands LIKE ?').join(' OR ');
-        allBandRows = store.db
+        allBandRows = (store.db
           .prepare(
             `SELECT s.id, s.name, s.start_line, s.loc, s.shingles_json, s.lsh_bands, f.rel_path
              FROM symbols s JOIN files f ON f.id = s.file_id
@@ -336,7 +469,7 @@ export function runDefaultChecks(
                AND (${likeClause})
              LIMIT 400`,
           )
-          .all(...bandTokens.map((b) => `%${b}%`)) as typeof fuzzyTargets;
+          .all(...bandTokens.map((b) => `%${b}%`)) as typeof fuzzyTargets).filter((r) => !isInRustTest(r.rel_path, r.start_line));
       }
     }
     const bandBuckets = new Map<string, typeof fuzzyTargets>();

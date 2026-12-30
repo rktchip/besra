@@ -1537,25 +1537,34 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.ok(!fs.existsSync(legacyDb), 'legacy pre-repo_root DB must be removed');
   });
 
-  it('v0.6.8: read_slices allows 36KB multi-file batches without truncating, never caches clipped/omitted slices, and slims AGENTS.md', async () => {
+  it('v0.6.8: read_slices caps default output at 9.6KB, honors maxChars up to 36KB, never caches clipped/omitted slices, and slims AGENTS.md', async () => {
     const repo = mkTmp('besra-g17-v068-');
     const dataDir = mkTmp('besra-g17-v068-db-');
     const env = { ...process.env, BESRA_DATA_DIR: dataDir };
     const mkLines = (tag: string, n: number, width: number): string =>
       Array.from({ length: n }, (_, i) => `const ${tag}_${i} = "${'x'.repeat(width)}";`).join('\n');
 
-    // 1. 3 files totaling ~25 KB fit completely in one multi-file batch (no truncation)
+    // 1. Default multi-file batch caps cleanly <= 9,600 B (below Antigravity's 10 KiB middle-chop cliff),
+    //    and explicit maxChars: 36864 still returns the full ~25 KB batch.
     fs.writeFileSync(path.join(repo, 'big1.ts'), mkLines('a', 90, 75), 'utf8');
     fs.writeFileSync(path.join(repo, 'big2.ts'), mkLines('b', 90, 75), 'utf8');
     fs.writeFileSync(path.join(repo, 'big3.ts'), mkLines('c', 90, 75), 'utf8');
     const { runReadSlicesTool } = await import('../src/tools/read-slices.js');
-    const bigBatch = await runReadSlicesTool(
+    const defaultBatch = await runReadSlicesTool(
       { cwd: repo, lineRanges: ['big1.ts:1-90', 'big2.ts:1-90', 'big3.ts:1-90'] },
       { env },
     );
-    assert.equal(bigBatch.isError, false);
-    assert.ok(!bigBatch.text.includes('truncated'), `25KB batch should fit in 36KB cap:\n${bigBatch.text.slice(-300)}`);
-    assert.ok(bigBatch.text.includes('c_89'), 'expected tail of 3rd file intact');
+    assert.equal(defaultBatch.isError, false);
+    assert.ok(Buffer.byteLength(defaultBatch.text, 'utf8') <= 9600, `default batch exceeded 9600 B: ${Buffer.byteLength(defaultBatch.text, 'utf8')}`);
+    assert.ok(defaultBatch.text.includes('truncated <= 9600 B') && defaultBatch.text.includes('continue at'), defaultBatch.text.slice(-300));
+
+    const optInBatch = await runReadSlicesTool(
+      { cwd: repo, lineRanges: ['big1.ts:1-90', 'big2.ts:1-90', 'big3.ts:1-90'], maxChars: 36864 },
+      { env },
+    );
+    assert.equal(optInBatch.isError, false);
+    assert.ok(!optInBatch.text.includes('truncated'), `25KB opt-in batch should fit in 36KB cap:\n${optInBatch.text.slice(-300)}`);
+    assert.ok(optInBatch.text.includes('c_89'), 'expected tail of 3rd file intact');
 
     // 2. When a batch DOES truncate, intact 1st file is cached while clipped 2nd & omitted 3rd are NOT poisoned
     fs.writeFileSync(path.join(repo, 's1.ts'), mkLines('p', 6, 40), 'utf8');
@@ -2052,6 +2061,174 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.equal(finalDrift.length, 1, `expected only nonexistent route drift: ${JSON.stringify(finalDrift)}`);
     assert.ok(finalDrift[0]!.message.includes('/api/cbre/does-not-exist'), JSON.stringify(finalDrift));
     assert.ok(!finalDrift.some((f) => f.message.includes('/api/collections/')), JSON.stringify(finalDrift));
+
+    closeAllStores();
+  });
+
+  it('v0.7.4: 9.6KB read_slices default cap, Rust loop_io Atomic/mpsc suppression, #[cfg(test)] clone exclusion, and true apply_edits delta', async () => {
+    const repo = mkTmp('besra-g17-v074-');
+    const dataDir = mkTmp('besra-g17-v074-db-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    execFileSync('git', ['init', '-q'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['config', 'user.email', 'test@besra.local'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['config', 'user.name', 'Besra Test'], { cwd: repo, windowsHide: true });
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'web'), { recursive: true });
+
+    // 1. read_slices default cap <= 9,600 B, explicit maxChars: 20000 returns full ~14 KB
+    const mkLines = (tag: string, n: number): string =>
+      Array.from({ length: n }, (_, i) => `export const ${tag}_${i} = "${'z'.repeat(65)}";`).join('\n');
+    fs.writeFileSync(path.join(repo, 'web/a.ts'), mkLines('a', 80), 'utf8');
+    fs.writeFileSync(path.join(repo, 'web/b.ts'), mkLines('b', 80), 'utf8');
+    const { runReadSlicesTool } = await import('../src/tools/read-slices.js');
+    const defRead = await runReadSlicesTool({ cwd: repo, lineRanges: ['web/a.ts:1-80', 'web/b.ts:1-80'] }, { env });
+    assert.ok(Buffer.byteLength(defRead.text, 'utf8') <= 9600, `got ${Buffer.byteLength(defRead.text, 'utf8')} B`);
+    assert.ok(defRead.text.includes('continue at'), defRead.text.slice(-200));
+    const fullRead = await runReadSlicesTool({ cwd: repo, lineRanges: ['web/a.ts:1-80', 'web/b.ts:1-80'], maxChars: 20000 }, { env });
+    assert.ok(!fullRead.text.includes('truncated'), fullRead.text.slice(-200));
+    assert.ok(fullRead.text.includes('b_79'));
+
+    // 2. Rust loop_io suppresses Atomic*::load and mpsc::Sender::send while keeping sqlx & reqwest HTTP
+    fs.writeFileSync(
+      path.join(repo, 'src/worker.rs'),
+      [
+        'pub fn poll_and_sync(items: &[i32], stop: &AtomicBool, tx: &Sender<i32>, pool: &PgPool, client: &Client, url: &str) {',
+        '    for item in items {',
+        '        if stop.load(Ordering::Relaxed) { break; }',
+        '        let _ = HUD_SEQ.load(SeqCst);',
+        '        let _ = tx.send(*item);',
+        '        let _ = tx_events.send(*item);',
+        '        let _ = sqlx::query("SELECT 1").fetch_all(pool);',
+        '        let _ = client.post(url).json(item).send();',
+        '    }',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 3. Rust #[cfg(test)] clone exclusion: production pair MUST flag, inline test pair MUST NOT
+    const dupBody = (label: string, v: string): string =>
+      [
+        `    let mut acc = String::new();`,
+        `    let s1 = "${label}";`,
+        `    let s2 = format!("{}_{}", s1, ${v});`,
+        `    if s2.len() > 3 {`,
+        `        acc.push_str(&s2);`,
+        `        acc.push(':');`,
+        `    }`,
+        `    let parts: Vec<&str> = acc.split(':').collect();`,
+        `    let mut count = 0usize;`,
+        `    for p in parts {`,
+        `        if !p.is_empty() {`,
+        `            count += p.len();`,
+        `        }`,
+        `    }`,
+        `    if count > 10 {`,
+        `        acc.push_str("hi");`,
+        `    } else {`,
+        `        acc.push_str("lo");`,
+        `    }`,
+        `    let res = format!("{}:{}", acc, count);`,
+        `    res`,
+      ].join('\n');
+    fs.writeFileSync(
+      path.join(repo, 'src/parser.rs'),
+      [
+        'pub fn parse_alpha(v: &str) -> String {',
+        dupBody('alpha', 'v'),
+        '}',
+        '',
+        'pub fn parse_beta(v: &str) -> String {',
+        dupBody('beta', 'v'),
+        '}',
+        '',
+        '#[cfg(test)]',
+        'mod tests {',
+        '    #[test]',
+        '    fn test_case_one() {',
+        dupBody('test1', '"a"').replace('    res', '        assert!(!res.is_empty());'),
+        '    }',
+        '',
+        '    #[test]',
+        '    fn test_case_two() {',
+        dupBody('test2', '"b"').replace('    res', '        assert!(!res.is_empty());'),
+        '    }',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 4. File with 1 pre-existing loop_io for true apply_edits delta verification
+    fs.writeFileSync(
+      path.join(repo, 'web/legacy.js'),
+      [
+        'export async function loadAll(ids) {',
+        '  for (const id of ids) {',
+        "    await fetch('/api/item/' + id);",
+        '  }',
+        '  return ids.length;',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    execFileSync('git', ['add', '.'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo, windowsHide: true });
+
+    await ensureRepoSynced(repo, { fastKernel: true, env });
+    const store = openRepoStore(repo, { env });
+    const workerLoops = store.db
+      .prepare(
+        `SELECT l.line, l.io_kind, l.snippet FROM loop_io_sites l
+         JOIN files f ON f.id = l.file_id
+         WHERE f.rel_path = 'src/worker.rs'
+         ORDER BY l.line`,
+      )
+      .all() as Array<{ line: number; io_kind: string; snippet: string }>;
+    assert.equal(workerLoops.length, 2, `expected only sqlx + client.post loop_io, got ${JSON.stringify(workerLoops)}`);
+    assert.equal(workerLoops[0]!.line, 7, JSON.stringify(workerLoops));
+    assert.equal(workerLoops[0]!.io_kind, 'db_query', JSON.stringify(workerLoops));
+    assert.equal(workerLoops[1]!.line, 8, JSON.stringify(workerLoops));
+    assert.equal(workerLoops[1]!.io_kind, 'http', JSON.stringify(workerLoops));
+    store.close();
+
+    const report = await runArchCheck(repo, { scope: 'all', fastKernel: true, env });
+    const rsClones = report.findings.filter((f) => f.rule === 'function_clone' && f.file === 'src/parser.rs');
+    assert.equal(rsClones.length, 1, `expected only production clone pair, got ${JSON.stringify(rsClones)}`);
+    assert.ok(rsClones[0]!.message.includes('parse_beta') && !rsClones[0]!.message.includes('test_case'), JSON.stringify(rsClones));
+
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+    const unrelatedEdit = await runApplyEditsTool(
+      { cwd: repo, edits: [{ path: 'web/legacy.js', hunks: [{ target: 'return ids.length;', replacement: 'return ids.length + 0;' }] }] },
+      { env },
+    );
+    assert.equal(unrelatedEdit.isError, false, unrelatedEdit.text);
+    assert.ok(unrelatedEdit.text.includes('clean (0 new; 1 pre-existing)'), unrelatedEdit.text);
+
+    const newIoEdit = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: [
+          {
+            path: 'web/legacy.js',
+            hunks: [{ target: 'return ids.length + 0;', replacement: "for (const id of ids) { await fetch('/api/extra/' + id); }\n  return ids.length + 0;" }],
+          },
+        ],
+      },
+      { env },
+    );
+    assert.equal(newIoEdit.isError, false, newIoEdit.text);
+    assert.ok(newIoEdit.text.includes('+1 loop_io (1 pre-existing)'), newIoEdit.text);
+
+    // Resident token budget check (0 delta, <= 950)
+    const { getBesraToolDefinitions } = await import('../src/mcp/server.js');
+    const { estimateTokens } = await import('../src/core/budget.js');
+    const fullDefs = getBesraToolDefinitions({ readOnly: false });
+    const agents = fs.readFileSync(path.join(process.cwd(), 'src', 'templates', 'AGENTS.md'), 'utf8');
+    const toolTok = estimateTokens(JSON.stringify(fullDefs));
+    const agentsTok = estimateTokens(agents);
+    assert.ok(toolTok <= 599, `tool schemas grew: ${toolTok} > 599`);
+    assert.ok(toolTok + agentsTok + estimateTokens(await buildTurnZeroSnapshot(repo)) <= 950);
 
     closeAllStores();
   });
