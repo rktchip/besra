@@ -14,11 +14,11 @@ const EXTERNAL_FRAME_RE =
   /(?:node_modules[\\/]|vendor[\\/]|site-packages[\\/]|\.gradle[\\/]|node:internal[\\/]|\bat\s+(?:java\.|kotlin\.|sun\.|jdk\.)|^\s*runtime\/|^\s*testing\.tRunner)/i;
 
 const PASS_LINE_RE =
-  /^(?:\s*(?:ok\s+\d+\s+-|✓|✔|PASS\b|PASSED\b|---\s+PASS:|#\s*Subtest:.*pass\b)|\s*duration_ms:|\s*type:\s*'(?:test|suite)'|\s*\.\.\.$|\s*1\.\.\d+$)/i;
+  /^(?:\s*(?:ok\s+\d+\s+-|✓|✔|PASS\b|PASSED\b|---\s+PASS:|#\s*Subtest:.*pass\b|test\s+\S+\s+\.\.\.\s+(?:ok|ignored)\b|(?:Compiling|Checking|Blocking|Updating|Locking|Finished)\s+|running\s+\d+\s+tests?\b|Doc-tests\s+)|\s*duration_ms:|\s*type:\s*'(?:test|suite)'|\s*\.\.\.$|\s*1\.\.\d+$)/i;
 
-const BANNER_LINE_RE = /^(?:TAP version \d+|>\s+\S+@\S+\s+\S+|>\s+(?:tsc|node|vitest|jest|pytest|go test|cargo test|phpunit)\b|\s*[-=]{6,}\s*)$/;
+const BANNER_LINE_RE = /^(?:TAP version \d+|>\s+\S+@\S+\s+\S+|>\s+(?:tsc|node|vitest|jest|pytest|go test|cargo test|phpunit)\b|\s*Running\s+(?:unittests|tests[\\/])|\s*[-=]{6,}\s*)$/;
 
-const KEEP_SUMMARY_RE = /^(?:#\s*(?:tests|suites|pass|fail|cancelled|skipped|todo)\b|Tests:\s+|Test Suites:\s+|FAILED|FAIL\b|Error:|ERROR:|AssertionError|Expected|Actual|\+\s|\-\s|\d+\s+passed|\d+\s+failed)/i;
+const KEEP_SUMMARY_RE = /^(?:#\s*(?:tests|suites|pass|fail|cancelled|skipped|todo)\b|Tests:\s+|Test Suites:\s+|FAILED|FAIL\b|Error:|ERROR:|AssertionError|Expected|Actual|\+\s|\-\s|\d+\s+passed|\d+\s+failed|test result:)/i;
 
 const DIAG_TS_RE = /^([^\s:(][^:(]*\.[A-Za-z0-9]+)\(\d+,\d+\):|^([^\s:][^:]*\.[A-Za-z0-9]+):\d+:\d+\s*(?:-|:\s*(?:error|warning))/i;
 const DIAG_RS_LOC_RE = /^\s*-->\s+([^:\s]+):\d+:\d+/;

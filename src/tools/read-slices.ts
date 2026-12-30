@@ -1,7 +1,14 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { openRepoStore } from '../adapters/sqlite-store.js';
-import { enforceByteBudget, READ_SLICES_BATCH_MAX_BYTES, READ_SLICES_SAFE_DEFAULT_BYTES, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
+import {
+  enforceByteBudget,
+  READ_SLICES_BATCH_MAX_BYTES,
+  READ_SLICES_SAFE_DEFAULT_BYTES,
+  sliceUtf8,
+  TOOL_HARD_MAX_BYTES,
+  utf8Bytes,
+} from '../core/budget.js';
 import {
   isGeneratedOrMinifiedFile,
   isSecretEnvFile,
@@ -566,7 +573,7 @@ export async function runReadSlicesTool(
   const ambiguities: string[] = [];
   const blockedSecrets: string[] = [];
   const deduped: string[] = [];
-  const emitted: Array<{ text: string; cache?: { abs: string; rel: string; span: string } }> = [];
+  const emitted: Array<{ text: string; label?: string; cache?: { abs: string; rel: string; span: string } }> = [];
 
   const allowPath = (rawPath: string): { abs: string; rel: string } | null => {
     const posix = rawPath.replaceAll('\\', '/');
@@ -635,7 +642,7 @@ export async function runReadSlicesTool(
   if (store && Array.isArray(input.outlines)) {
     for (const rawP of input.outlines.slice(0, 20)) {
       const ok = allowPath(rawP);
-      if (ok) emitted.push({ text: queryFileSkeleton(store, ok.rel, 1600, { repoRoot: cwd }) });
+      if (ok) emitted.push({ text: queryFileSkeleton(store, ok.rel, 1600, { repoRoot: cwd }), label: ok.rel });
     }
   }
 
@@ -768,6 +775,7 @@ export async function runReadSlicesTool(
     if (isCacheHit(req.abs, req.rel, span)) continue;
     emitted.push({
       text: formatFileRanges(req.abs, req.rel, req.ranges, req.fromSymbol ? 'symbol' : 'slice', force),
+      label: `${req.rel}:${span}`,
       cache: { abs: req.abs, rel: req.rel, span },
     });
   }
@@ -794,23 +802,48 @@ export async function runReadSlicesTool(
       : defaultCap;
   const sections = emitted.map((e) => e.text);
   const combined = notices.length > 0 ? `${sections.join('\n\n')}\n${notices.join('\n')}` : sections.join('\n\n');
-  if (Buffer.byteLength(combined, 'utf8') > cap) {
+  if (utf8Bytes(combined) > cap) {
+    const estReserve = Math.min(200, Math.floor(cap / 4));
+    const rawHead = sliceUtf8(combined, Math.max(128, cap - estReserve));
+    let head = rawHead;
+    if (rawHead.length < combined.length) {
+      const lastNl = rawHead.lastIndexOf('\n');
+      if (lastNl > Math.floor(rawHead.length * 0.5)) {
+        head = rawHead.slice(0, lastNl);
+      }
+    }
+    const headBytes = utf8Bytes(head);
+    const omittedLabels: string[] = [];
     // Only cache entries that fit completely before the truncation cut so clipped files never need force:true.
     let offset = 0;
-    const safeLimit = cap - 96;
     for (const e of emitted) {
-      const len = Buffer.byteLength(e.text, 'utf8');
-      if (offset + len <= safeLimit && e.cache) {
-        markEmitted(e.cache.abs, e.cache.rel, e.cache.span);
+      const len = utf8Bytes(e.text);
+      if (offset + len <= headBytes) {
+        if (e.cache) markEmitted(e.cache.abs, e.cache.rel, e.cache.span);
+      } else if (offset >= headBytes && e.label) {
+        omittedLabels.push(e.label);
       }
       offset += len + 2;
     }
-    const approxHead = enforceByteBudget(combined, Math.max(256, cap - 72), '');
-    const resumeAt = findTruncateResumePointer(approxHead);
-    const notice = resumeAt
-      ? `\n... [truncated <= ${cap} B; continue at ${resumeAt}]`
-      : `\n... [truncated to <= ${cap} B]`;
-    return { text: enforceByteBudget(combined, cap, notice), isError: false };
+    const resumeAt = findTruncateResumePointer(head);
+    const formatNotice = (omittedPart: string): string =>
+      resumeAt
+        ? `\n... [truncated <= ${cap} B; continue at ${resumeAt}${omittedPart}]`
+        : `\n... [truncated to <= ${cap} B${omittedPart}]`;
+    let omittedPart = '';
+    if (omittedLabels.length > 0) {
+      const shown = omittedLabels.slice(0, 3).join(', ');
+      const extra = omittedLabels.length > 3 ? ` +${omittedLabels.length - 3} more` : '';
+      omittedPart = `; omitted: ${shown}${extra}; split >200L across parallel calls`;
+    }
+    let notice = formatNotice(omittedPart);
+    if (headBytes + utf8Bytes(notice) > cap && omittedLabels.length > 0) {
+      notice = formatNotice(`; +${omittedLabels.length} omitted; parallelize >200L`);
+    }
+    if (headBytes + utf8Bytes(notice) > cap) {
+      return { text: enforceByteBudget(combined, cap, notice), isError: false };
+    }
+    return { text: `${head}${notice}`, isError: false };
   }
   for (const e of emitted) {
     if (e.cache) markEmitted(e.cache.abs, e.cache.rel, e.cache.span);

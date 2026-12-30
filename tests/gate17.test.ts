@@ -2232,4 +2232,152 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
 
     closeAllStores();
   });
+
+  it('v0.7.5: CRLF single closest-match hint, clean-newline read_slices truncation with omitted list, and resident budget', async () => {
+    const { runApplyEditsTool } = await import('../src/tools/apply-edits.js');
+    const { runReadSlicesTool } = await import('../src/tools/read-slices.js');
+    const { getBesraToolDefinitions } = await import('../src/mcp/server.js');
+    const { estimateTokens } = await import('../src/core/budget.js');
+
+    const repo = mkTmp('besra-g17-v075-');
+    const dataDir = mkTmp('besra-g17-v075-db-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+
+    // 1. Multi-hunk apply_edits on CRLF file: hunk #1 matches, hunk #2 fails -> single accurate [closest-match] for hunk #2
+    const crlfLines = Array.from({ length: 40 }, (_, i) => `export const item_${i} = ${i};`);
+    crlfLines[4] = 'export const firstMatch = true;';
+    crlfLines[28] = 'export const secondReal = 42;';
+    const crlfFile = path.join(repo, 'win.ts');
+    fs.writeFileSync(crlfFile, crlfLines.join('\r\n') + '\r\n', 'utf8');
+
+    const editFail = await runApplyEditsTool(
+      {
+        cwd: repo,
+        edits: [
+          {
+            path: 'win.ts',
+            hunks: [
+              { target: 'export const firstMatch = true;', replacement: 'export const firstMatch = false;' },
+              { target: 'export const secondReal = 999;', replacement: 'export const secondReal = 100;' },
+            ],
+          },
+        ],
+      },
+      { defaultCwd: repo, env },
+    );
+    assert.equal(editFail.isError, true);
+    assert.ok(!editFail.text.includes('Closest match near line'), `vendor duplicate closest-match should be stripped:\n${editFail.text}`);
+    const matchHdr = /\[closest-match win\.ts:(\d+)-(\d+)\]/.exec(editFail.text);
+    assert.ok(matchHdr, `expected [closest-match win.ts:a-b], got:\n${editFail.text}`);
+    const startLine = Number(matchHdr![1]);
+    const endLine = Number(matchHdr![2]);
+    assert.ok(startLine <= 29 && endLine >= 29, `closest-match should point to hunk #2 (line 29), got ${startLine}-${endLine}:\n${editFail.text}`);
+    assert.ok(!editFail.text.includes('firstMatch'), `must not falsely report hunk #1 as mismatched:\n${editFail.text}`);
+
+    // 2. Multi-slice read_slices hitting 9,600 B default cap: clean newline snap + omitted list + uncached retry
+    const bigBody = Array.from({ length: 220 }, (_, i) => `export const line_${String(i).padStart(3, '0')} = "${'x'.repeat(32)}_${i}";`).join('\n') + '\n';
+    const tailBody = Array.from({ length: 20 }, (_, i) => `export const tail_${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'big.ts'), bigBody, 'utf8');
+    fs.writeFileSync(path.join(repo, 'tail.ts'), tailBody, 'utf8');
+
+    const truncRes = await runReadSlicesTool(
+      { cwd: repo, lineRanges: ['big.ts:1-220', 'tail.ts:1-20'] },
+      { env },
+    );
+    assert.equal(truncRes.isError, false);
+    assert.ok(Buffer.byteLength(truncRes.text, 'utf8') <= 9600, `expected <= 9600 B, got ${Buffer.byteLength(truncRes.text, 'utf8')}`);
+    assert.ok(truncRes.text.includes('continue at big.ts:'), `expected continue pointer:\n${truncRes.text.slice(-300)}`);
+    assert.ok(truncRes.text.includes('omitted: tail.ts:1-20'), `expected omitted slice name in footer:\n${truncRes.text.slice(-300)}`);
+    assert.ok(truncRes.text.includes('split >200L across parallel calls'), `expected parallel split hint in footer:\n${truncRes.text.slice(-300)}`);
+    const footerIdx = truncRes.text.lastIndexOf('\n... [truncated');
+    assert.ok(footerIdx > 0, `expected truncation footer:\n${truncRes.text.slice(-300)}`);
+    const lineBeforeFooter = truncRes.text.slice(truncRes.text.lastIndexOf('\n', footerIdx - 1) + 1, footerIdx);
+    assert.ok(/^\d+:\s+export const line_\d{3} = "x{32}_\d{3}";$/.test(lineBeforeFooter), `expected clean newline cut before footer, got line: ${JSON.stringify(lineBeforeFooter)}`);
+
+    const retryTail = await runReadSlicesTool(
+      { cwd: repo, lineRanges: ['tail.ts:1-20'] },
+      { env },
+    );
+    assert.equal(retryTail.isError, false);
+    assert.ok(retryTail.text.includes('tail_19'), `omitted slice must emit cleanly without force:true:\n${retryTail.text}`);
+
+    // 2b. Rust/Cargo condenser shrinks >10 KB passing output while keeping all test result summaries
+    const { condenseCheckOutput } = await import('../src/tools/check-condenser.js');
+    const rustOutLines = [
+      '   Compiling weaver-core v0.1.0 (C:\\Src\\elfish\\crates\\weaver-core)',
+      '    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.20s',
+      '     Running unittests src\\lib.rs (target\\debug\\deps\\weaver_core-abc.exe)',
+      'running 160 tests',
+      ...Array.from({ length: 160 }, (_, i) => `test mod_a::case_${i}_very_long_deterministic_unit_test_name ... ok`),
+      'test result: ok. 160 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s',
+      '     Running unittests src\\lib.rs (target\\debug\\deps\\weaver_app-def.exe)',
+      'running 12 tests',
+      'test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s',
+      '     Running unittests src\\main.rs (target\\debug\\deps\\ELFish-ghi.exe)',
+      'running 147 tests',
+      'test result: ok. 147 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.91s',
+    ];
+    const rustRaw = rustOutLines.join('\n');
+    assert.ok(Buffer.byteLength(rustRaw, 'utf8') > 10_000, `expected >10KB fixture, got ${Buffer.byteLength(rustRaw, 'utf8')}`);
+    const rustCond = condenseCheckOutput(rustRaw);
+    assert.ok(rustCond.reductionPct >= 85, `expected >=85% reduction, got ${rustCond.reductionPct}%:\n${rustCond.text}`);
+    assert.ok(!rustCond.text.includes('case_10_very_long_deterministic_unit_test_name ... ok'), 'passing Rust test line should be stripped');
+    assert.equal((rustCond.text.match(/^test result: ok\./gm) ?? []).length, 3, `expected all 3 test result summaries:\n${rustCond.text}`);
+
+    // 2c. Tauri-style Cargo workspace resolves excluded src-tauri + member crates and deduplicates redundant cargo check
+    const { buildAffectedTestCommands, resolveTouchedCargoManifests, runChecksTool } = await import('../src/tools/run-checks.js');
+    const wsRepo = mkTmp('besra-g17-tauri-');
+    const wsDb = mkTmp('besra-g17-tauri-db-');
+    const wsEnv = { ...process.env, BESRA_DATA_DIR: wsDb };
+    fs.mkdirSync(path.join(wsRepo, 'crates', 'core', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(wsRepo, 'src-tauri', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsRepo, 'Cargo.toml'), '[workspace]\nmembers = ["crates/core"]\nexclude = ["src-tauri"]\n', 'utf8');
+    fs.writeFileSync(path.join(wsRepo, 'crates', 'core', 'Cargo.toml'), '[package]\nname = "core"\nversion = "0.1.0"\n', 'utf8');
+    fs.writeFileSync(path.join(wsRepo, 'crates', 'core', 'src', 'lib.rs'), 'pub fn a() -> i32 { 1 }\n', 'utf8');
+    fs.writeFileSync(path.join(wsRepo, 'src-tauri', 'Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\n', 'utf8');
+    fs.writeFileSync(path.join(wsRepo, 'src-tauri', 'src', 'main.rs'), 'fn main() {}\n', 'utf8');
+
+    const resolved = resolveTouchedCargoManifests(wsRepo, ['crates/core/src/lib.rs', 'src-tauri/src/main.rs']);
+    assert.deepEqual(
+      resolved.map((r) => r.command).sort(),
+      [
+        'cargo test --manifest-path "crates/core/Cargo.toml" --lib',
+        'cargo test --manifest-path "src-tauri/Cargo.toml" --bins',
+      ],
+    );
+    const built = buildAffectedTestCommands(
+      wsRepo,
+      wsEnv,
+      undefined,
+      undefined,
+      true,
+      true,
+      ['crates/core/src/lib.rs', 'src-tauri/src/main.rs'],
+    );
+    const builtCmds = built.commands.map((c) => c.command);
+    assert.ok(builtCmds.includes('cargo test --manifest-path "crates/core/Cargo.toml" --lib'), JSON.stringify(builtCmds));
+    assert.ok(builtCmds.includes('cargo test --manifest-path "src-tauri/Cargo.toml" --bins'), JSON.stringify(builtCmds));
+    assert.ok(!builtCmds.some((c) => c.startsWith('cargo check')), `redundant cargo check should be deduplicated: ${JSON.stringify(builtCmds)}`);
+
+    // 2d. Passing run_checks output is kept ultra-compact and capped <= 9,600 B
+    const passCmd = `node -e "for(let i=0;i<120;i++) console.log('test pkg::t'+i+'_passing_case_padding_line ... ok'); console.log('test result: ok. 120 passed; 0 failed; 0 ignored');"`;
+    const passRes = await runChecksTool(
+      { cwd: repo, commands: [{ name: 'noisy-rust-pass', command: passCmd }] },
+      { defaultCwd: repo, env },
+    );
+    assert.equal(passRes.isError, false, passRes.text);
+    assert.ok(!passRes.text.includes('t10_passing_case_padding_line'), `noisy passing lines must be omitted:\n${passRes.text}`);
+    assert.ok(passRes.text.includes('test result: ok. 120 passed'), passRes.text);
+    assert.ok(Buffer.byteLength(passRes.text, 'utf8') < 600, `expected ultra-compact pass (<600 B), got ${Buffer.byteLength(passRes.text, 'utf8')}`);
+
+    // 3. Resident token budget rail (<= 599 tools, <= 950 total)
+    const fullDefs = getBesraToolDefinitions({ readOnly: false });
+    const agents = fs.readFileSync(path.join(process.cwd(), 'src', 'templates', 'AGENTS.md'), 'utf8');
+    const toolTok = estimateTokens(JSON.stringify(fullDefs));
+    const agentsTok = estimateTokens(agents);
+    assert.ok(toolTok <= 599, `tool schemas grew: ${toolTok} > 599`);
+    assert.ok(toolTok + agentsTok + estimateTokens(await buildTurnZeroSnapshot(repo)) <= 950, `total resident tokens exceeded 950`);
+
+    closeAllStores();
+  });
 });

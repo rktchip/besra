@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { runChecks, type CheckCommandSpec, type RunChecksInput } from '../adapters/agy-fast.js';
 import { openRepoStore } from '../adapters/sqlite-store.js';
 import { computeRepoTreeStamp, detectChangedFilesWithBasis, runArchCheck, type DiffBasis } from '../checks/engine.js';
-import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
+import { enforceByteBudget, READ_SLICES_SAFE_DEFAULT_BYTES, TOOL_HARD_MAX_BYTES, utf8Bytes } from '../core/budget.js';
 import { resolveAllowNativeBinary, type BesraProfile } from '../core/config.js';
 import { normalizeRepoRoot } from '../core/paths.js';
 import { ensureRepoSynced } from '../core/sync.js';
@@ -185,6 +185,8 @@ export function detectProjectCheckProviders(repoRoot: string): DetectedCheckProv
   }
   if (exists('Cargo.toml')) {
     providers.push({ id: 'cargo', kind: 'compile', command: 'cargo check' });
+  } else if (exists('src-tauri/Cargo.toml')) {
+    providers.push({ id: 'cargo', kind: 'compile', command: 'cargo check --manifest-path "src-tauri/Cargo.toml"' });
   }
 
   return providers;
@@ -229,16 +231,70 @@ function detectJsTestRunner(
   return { runner: 'node' };
 }
 
-function buildAffectedTestCommands(
+function isCargoPackageManifest(absToml: string): boolean {
+  try {
+    return /^\s*\[package\]/m.test(fs.readFileSync(absToml, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+export function resolveTouchedCargoManifests(
+  repoRoot: string,
+  dirty: readonly string[],
+): Array<{ dirRel: string; slug: string; command: string }> {
+  const rustDirty = dirty
+    .map((f) => f.replaceAll('\\', '/').replace(/^\.\//, ''))
+    .filter((f) => (f.endsWith('.rs') || /(?:^|\/)Cargo\.toml$/.test(f)) && !/(?:^|\/)target\//.test(f));
+  if (rustDirty.length === 0) return [];
+
+  const seenDirs = new Set<string>();
+  const normRoot = path.resolve(repoRoot);
+  for (const rel of rustDirty) {
+    const absFile = path.resolve(normRoot, rel);
+    let cur = rel.endsWith('Cargo.toml') ? path.dirname(absFile) : path.dirname(absFile);
+    while (cur.startsWith(normRoot)) {
+      const candidate = path.join(cur, 'Cargo.toml');
+      if (fs.existsSync(candidate) && isCargoPackageManifest(candidate)) {
+        const dirRel = path.relative(normRoot, cur).replaceAll('\\', '/') || '.';
+        seenDirs.add(dirRel);
+        break;
+      }
+      if (cur === normRoot) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+
+  const out: Array<{ dirRel: string; slug: string; command: string }> = [];
+  for (const dirRel of [...seenDirs].slice(0, 6)) {
+    const absDir = dirRel === '.' ? normRoot : path.join(normRoot, dirRel);
+    const hasLib = fs.existsSync(path.join(absDir, 'src', 'lib.rs'));
+    const hasMain = fs.existsSync(path.join(absDir, 'src', 'main.rs'));
+    const targetFlag = hasLib && !hasMain ? ' --lib' : hasMain && !hasLib ? ' --bins' : '';
+    const manifestFlag = dirRel === '.' ? '' : ` --manifest-path "${dirRel}/Cargo.toml"`;
+    const slug = dirRel === '.' ? 'root' : dirRel.replaceAll('/', '-');
+    out.push({ dirRel, slug, command: `cargo test${manifestFlag}${targetFlag}` });
+  }
+  if (out.length === 0 && fs.existsSync(path.join(normRoot, 'Cargo.toml'))) {
+    return [{ dirRel: '.', slug: 'workspace', command: 'cargo test --workspace' }];
+  }
+  return out;
+}
+
+export function buildAffectedTestCommands(
   repoRoot: string,
   env?: NodeJS.ProcessEnv,
   basis?: DiffBasis,
   baseRef?: string,
   includeCompile = false,
   includeTests = true,
+  touchedFiles?: readonly string[],
 ): { commands: CheckCommandSpec[]; basis: string; linkedTestPaths: string[]; providerIds: string[]; skippedNotes: string[]; pyDirty: string[] } {
   const detected = detectChangedFilesWithBasis(repoRoot, basis ?? 'working-tree', baseRef, !basis);
-  const dirty = detected.files;
+  const extraDirty = (touchedFiles ?? []).map((f) => f.replaceAll('\\', '/').replace(/^\.\//, '')).filter(Boolean);
+  const dirty = [...new Set([...detected.files, ...extraDirty])];
   const pyDirty = dirty.filter((f) => f.endsWith('.py') && fs.existsSync(path.join(repoRoot, f)));
   const projectProviders = detectProjectCheckProviders(repoRoot);
   const providerIds: string[] = [];
@@ -397,6 +453,32 @@ function buildAffectedTestCommands(
       const pkgs = [...new Set(goTests.map((f) => `./${f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '.'}`))];
       cmds.push({ name: 'affected-go-tests', command: `go test ${pkgs.join(' ')}` });
     }
+    const cargoTargets = resolveTouchedCargoManifests(repoRoot, dirty);
+    if (cargoTargets.length > 0) {
+      providerIds.push('cargo');
+      const testedDirs = new Set<string>();
+      for (const ct of cargoTargets) {
+        testedDirs.add(ct.dirRel);
+        cmds.push({ name: `affected-cargo-${ct.slug}`, command: ct.command });
+      }
+      if (includeCompile) {
+        const rootCargo = path.join(repoRoot, 'Cargo.toml');
+        const rootWorkspaceOnly = fs.existsSync(rootCargo) && !isCargoPackageManifest(rootCargo);
+        for (let i = cmds.length - 1; i >= 0; i--) {
+          const c = cmds[i]!;
+          if (!c.name?.startsWith('compile-')) continue;
+          const cmd = c.command.trim();
+          if (cmd === 'cargo check' && (testedDirs.has('.') || rootWorkspaceOnly)) {
+            cmds.splice(i, 1);
+            continue;
+          }
+          const m = /^cargo check --manifest-path "([^"]+)\/Cargo\.toml"$/.exec(cmd);
+          if (m?.[1] && testedDirs.has(m[1])) {
+            cmds.splice(i, 1);
+          }
+        }
+      }
+    }
     if (cmds.length === 0 && manifest.scripts.test) {
       providerIds.push('manifest-test');
       cmds.push({ name: 'manifest-test', command: manifest.scripts.test });
@@ -488,7 +570,15 @@ export async function runChecksTool(
     effectiveCommands = [];
   } else if (effectiveCommands.length === 0 && (input.affectedTests || input.compile)) {
     await ensureRepoSynced(cwd, { env: opts?.env, fastKernel: opts?.fastKernel });
-    const built = buildAffectedTestCommands(cwd, opts?.env, effBasis, effBaseRef, Boolean(input.compile), Boolean(input.affectedTests));
+    const built = buildAffectedTestCommands(
+      cwd,
+      opts?.env,
+      effBasis,
+      effBaseRef,
+      Boolean(input.compile),
+      Boolean(input.affectedTests),
+      input.touchedFiles,
+    );
     effectiveCommands = built.commands;
     trackedTestPaths = built.linkedTestPaths;
     pyDirtyFiles = built.pyDirty;
@@ -674,6 +764,15 @@ export async function runChecksTool(
             ? `${condensed.text}${timeoutNote}\n[condensed ${condensed.origBytes}B -> ${condensed.condensedBytes}B (-${condensed.reductionPct}%); pass raw: true for full output]`
             : `${condensed.text}${timeoutNote}`;
         parts.push(header);
+      } else if (!anyRaw && !hasFailure && utf8Bytes(cleanText) > 1_500) {
+        const condensed = condenseCheckOutput(cleanText);
+        if (condensed.condensedBytes < condensed.origBytes) {
+          parts.push(
+            `${condensed.text}\n[condensed ${condensed.origBytes}B -> ${condensed.condensedBytes}B (-${condensed.reductionPct}%); pass raw: true for full output]`,
+          );
+        } else {
+          parts.push(cleanText);
+        }
       } else {
         parts.push(cleanText);
       }
@@ -699,8 +798,12 @@ export async function runChecksTool(
     }
   }
 
+  const outputCap =
+    Boolean(input.raw) || effectiveCommands.some((c) => Boolean(c.raw))
+      ? TOOL_HARD_MAX_BYTES
+      : READ_SLICES_SAFE_DEFAULT_BYTES;
   return {
-    text: enforceByteBudget(parts.join('\n\n'), TOOL_HARD_MAX_BYTES),
+    text: enforceByteBudget(parts.join('\n\n'), outputCap),
     isError,
   };
 }

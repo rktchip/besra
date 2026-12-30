@@ -14,7 +14,7 @@ import { runBatchSearchTool } from '../tools/batch-search.js';
 import { runReadSlicesTool } from '../tools/read-slices.js';
 import { runChecksTool, type BesraRunChecksInput } from '../tools/run-checks.js';
 
-export const BESRA_VERSION = '0.7.4';
+export const BESRA_VERSION = '0.7.5';
 
 export interface BesraServerOptions {
   readOnly?: boolean;
@@ -124,7 +124,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
     },
     {
       name: 'read_slices',
-      description: 'Batch lineRanges ("a.ts:1-40"), symbols (["Cls::fn"]), outlines, slices ([{path,ranges}]). Emits import deps. <=9.6KB/call.',
+      description: 'Read lineRanges ("a.ts:1-40"), symbols (["Cls::fn"]), outlines, slices. Emits deps. <=9.6KB (~200L)/call; parallelize.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -158,7 +158,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
 
   defs.push({
     name: 'run_checks',
-    description: '1-12 cmds + compile + affectedTests + archCheck:{scope,basis,baseRef} (working-tree|staged|vs-ref|vs-merge-base). raw.',
+    description: 'Condenses 1-12 cmds, compile, affectedTests, archCheck:{scope,basis,baseRef} (working-tree|staged|vs-ref|vs-merge-base).',
     inputSchema: {
       type: 'object',
       properties: {

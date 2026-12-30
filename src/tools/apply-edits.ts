@@ -7,7 +7,7 @@ import { openRepoStore } from '../adapters/sqlite-store.js';
 import { runArchCheck } from '../checks/engine.js';
 import { runDefaultChecks } from '../checks/rules-default.js';
 import { checkBesraConfigTamper, findUnreasonedSuppressions } from '../cli/guard.js';
-import { APPLY_EDITS_MAX_BYTES, TOOL_HARD_MAX_BYTES, enforceByteBudget, utf8Bytes } from '../core/budget.js';
+import { APPLY_EDITS_MAX_BYTES, READ_SLICES_SAFE_DEFAULT_BYTES, enforceByteBudget, utf8Bytes } from '../core/budget.js';
 import { getUndoDir, isSecretEnvFile, normalizeRepoRoot, resolveSafeRepoPath, toPosixRelPath } from '../core/paths.js';
 import { syncTouchedFiles } from '../core/sync.js';
 import { computeAstRenameHunks } from './ast-rename.js';
@@ -469,10 +469,12 @@ function buildMismatchHint(
     }
     const content = beforeTexts.get(relPath);
     if (content === undefined) continue;
+    const normContent = content.replace(/\r\n/g, '\n');
     for (const hunk of entry.hunks) {
       if (!hunk?.target) continue;
-      if (!content.includes(hunk.target)) {
-        const win = findClosestMatchWindow(content, hunk.target, 12, 500);
+      const normTarget = hunk.target.replace(/\r\n/g, '\n');
+      if (!normContent.includes(normTarget)) {
+        const win = findClosestMatchWindow(normContent, normTarget, 12, 500);
         if (win) {
           return `\n[closest-match ${relPath}:${win.startLine}-${win.endLine}]\n${win.snippet}`;
         }
@@ -730,8 +732,11 @@ export async function runApplyEditsTool(
 
   if (res.isError) {
     const hint = buildMismatchHint(repoRoot, resolvedEntries, beforeTexts);
+    const baseText = hint
+      ? res.text.replace(/\n  Closest match near line \d+[\s\S]*?(?=\n- |$)/g, '')
+      : res.text;
     return {
-      text: enforceByteBudget(`${res.text}${hint}`, APPLY_EDITS_MAX_BYTES),
+      text: enforceByteBudget(`${baseText}${hint}`, APPLY_EDITS_MAX_BYTES),
       isError: true,
     };
   }
@@ -838,7 +843,7 @@ export async function runApplyEditsTool(
     if (besraVerifyMode === 'auto' && isDocsOrCommentOnlyDiff(touchedRelPaths, beforeTexts, afterTexts)) {
       const verifyBlock = '\n[verify PASS]\nverify(auto): skipped (docs/comment-only diff)';
       return {
-        text: enforceByteBudget(`${res.text}${footer}${verifyBlock}`, TOOL_HARD_MAX_BYTES),
+        text: enforceByteBudget(`${res.text}${footer}${verifyBlock}`, READ_SLICES_SAFE_DEFAULT_BYTES),
         isError: false,
         undoId,
       };
@@ -884,7 +889,7 @@ export async function runApplyEditsTool(
       verifyBlock = `\n[verify PASS]${tail}\n${verifyRes.text}`;
     }
     return {
-      text: enforceByteBudget(`${res.text}${footer}${verifyBlock}`, TOOL_HARD_MAX_BYTES),
+      text: enforceByteBudget(`${res.text}${footer}${verifyBlock}`, READ_SLICES_SAFE_DEFAULT_BYTES),
       isError: verifyRes.isError,
       undoId,
     };
