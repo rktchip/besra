@@ -10,7 +10,7 @@ import { runArchCheck } from '../src/checks/engine.js';
 import { runDefaultChecks } from '../src/checks/rules-default.js';
 import { buildTurnZeroSnapshot } from '../src/cli/session-start.js';
 import { isAllowedDocPath, walkRepoSourceFiles } from '../src/core/paths.js';
-import { ensureRepoSynced } from '../src/core/sync.js';
+import { ensureRepoSynced, INDEX_SCHEMA_VERSION } from '../src/core/sync.js';
 import { extractSqlFile } from '../src/extractors/entities/sql-ddl.js';
 import { extractApiCallPathsFromLine } from '../src/extractors/protocol.js';
 import { extractTsFile } from '../src/extractors/ts-extractor.js';
@@ -1057,7 +1057,7 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     const rebuilt = await ensureRepoSynced(repo, { fastKernel: false, env });
     assert.equal(rebuilt.strategy, 'cold');
     const store2 = openRepoStore(repo, { env });
-    assert.equal(store2.getMeta('index_schema_version'), '10');
+    assert.equal(store2.getMeta('index_schema_version'), INDEX_SCHEMA_VERSION);
     store2.close();
 
     // --- 3. True AST-backed astRename across Rust, TypeScript, and Python ---
@@ -1909,5 +1909,150 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
     assert.equal(roDefs.length, 4);
     const total = estimateTokens(JSON.stringify(fullDefs)) + estimateTokens(loadAgentsTemplate()) + estimateTokens(buildSessionStartSnapshot(docRepo));
     assert.ok(total <= 950, `total resident tokens ${total} > 950`);
+  });
+
+  it('v0.7.3: incremental route re-linking, wildcard prefix match, PowerShell subexpr/glued-query APIs, PocketBase built-ins, and loop_io callee scoping', async () => {
+    const repo = mkTmp('besra-g17-v073-');
+    const dataDir = mkTmp('besra-g17-v073-db-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    execFileSync('git', ['init', '-q'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['config', 'user.email', 'test@besra.local'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['config', 'user.name', 'Besra Test'], { cwd: repo, windowsHide: true });
+
+    fs.mkdirSync(path.join(repo, 'web'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'engine'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'pb_hooks'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(repo, 'web/app.js'),
+      [
+        'export async function runActions(slug) {',
+        "  await fetch('/api/outlook/open', { method: 'POST' });",
+        "  await fetch('/api/reports/seller-activity/' + slug, { method: 'POST' });",
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'engine/bridge.ps1'),
+      [
+        'function Invoke-BridgeStub {',
+        '  return $true',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'pb_hooks/02_api.pb.js'),
+      "routerAdd('GET', '/api/cbre/deliverability/check', (e) => { return e.json(200, { ok: true }); });\n",
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'engine/db.ps1'),
+      [
+        'function Test-PbCalls {',
+        '  param($rec, $qStr)',
+        '  Invoke-PbApi -Method "GET" -Path "/api/cbre/deliverability/check$qStr"',
+        '  Invoke-PbApi -Method "PATCH" -Path "/api/collections/campaign_contacts/records/$($rec.id)"',
+        '  Invoke-PbApi -Method "GET" -Path "/api/cbre/does-not-exist"',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'web/enrich.js'),
+      [
+        'async function flushBatches(batches) {',
+        '  for (const batch of batches) {',
+        '    await Promise.allSettled(',
+        '      batch.map((payload) =>',
+        "        fetch('/api/outlook/open', { method: 'POST', body: JSON.stringify(payload) }),",
+        '      ),',
+        '    );',
+        '  }',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    execFileSync('git', ['add', '.'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo, windowsHide: true });
+
+    // Cold sync: /api/outlook/open and /api/reports/seller-activity are not defined yet
+    await ensureRepoSynced(repo, { fastKernel: true, env });
+    const coldReport = await runArchCheck(repo, { scope: 'all', fastKernel: true, env });
+    const coldDrift = coldReport.findings.filter((f) => f.rule === 'api_contract_drift');
+    assert.ok(coldDrift.some((f) => f.message.includes('/api/outlook/open')), `expected /api/outlook/open drift: ${JSON.stringify(coldDrift)}`);
+
+    // Bug 1 & 2: edit ONLY engine/bridge.ps1 to add exact + wildcard routes
+    fs.writeFileSync(
+      path.join(repo, 'engine/bridge.ps1'),
+      [
+        'function Invoke-BridgeRoute {',
+        '  param($path, $method)',
+        "  if ($path -eq '/api/outlook/open' -and $method -eq 'POST') { return @{ ok = $true } }",
+        "  if ($path -match '^/api/reports/seller-activity/(.+)$' -and $method -eq 'POST') { return @{ ok = $true } }",
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    execFileSync('git', ['add', 'engine/bridge.ps1'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['commit', '-qm', 'add bridge routes'], { cwd: repo, windowsHide: true });
+
+    const incSync = await ensureRepoSynced(repo, { fastKernel: true, env });
+    assert.ok(
+      incSync.strategy === 'git' || incSync.strategy === 'mtime' || incSync.strategy === 'touched',
+      `expected incremental sync (git/mtime/touched), got ${incSync.strategy}`,
+    );
+
+    const store = openRepoStore(repo, { env });
+    const appEdges = store.db
+      .prepare(
+        `SELECT e.to_fqn, e.to_file_id FROM edges e
+         JOIN files f ON f.id = e.from_file_id
+         WHERE f.rel_path = 'web/app.js' AND e.kind = 'calls' AND e.to_fqn LIKE 'api:%'
+         ORDER BY e.to_fqn`,
+      )
+      .all() as Array<{ to_fqn: string; to_file_id: number | null }>;
+    assert.equal(appEdges.length, 2, JSON.stringify(appEdges));
+    assert.ok(appEdges.every((e) => e.to_file_id !== null), `expected all web/app.js api edges linked: ${JSON.stringify(appEdges)}`);
+
+    // Bug 3: PowerShell $qStr and $($rec.id) normalization
+    const dbEdges = store.db
+      .prepare(
+        `SELECT e.to_fqn, e.to_file_id FROM edges e
+         JOIN files f ON f.id = e.from_file_id
+         WHERE f.rel_path = 'engine/db.ps1' AND e.kind = 'calls' AND e.to_fqn LIKE 'api:%'
+         ORDER BY e.to_fqn`,
+      )
+      .all() as Array<{ to_fqn: string; to_file_id: number | null }>;
+    const dbTargets = dbEdges.map((e) => e.to_fqn);
+    assert.ok(dbTargets.includes('api:/api/cbre/deliverability/check'), JSON.stringify(dbEdges));
+    assert.ok(dbTargets.includes('api:/api/collections/campaign_contacts/records/*'), JSON.stringify(dbEdges));
+    assert.ok(!dbTargets.some((t) => t.includes('**.id')), JSON.stringify(dbEdges));
+    const checkEdge = dbEdges.find((e) => e.to_fqn === 'api:/api/cbre/deliverability/check');
+    assert.ok(checkEdge && checkEdge.to_file_id !== null, `expected deliverability/check linked: ${JSON.stringify(dbEdges)}`);
+
+    // Bug 5: Rust kernel loop_io callee-only matching on Promise.allSettled wrapper
+    const enrichLoops = store.db
+      .prepare(
+        `SELECT l.line, l.io_kind, l.snippet FROM loop_io_sites l
+         JOIN files f ON f.id = l.file_id
+         WHERE f.rel_path = 'web/enrich.js'
+         ORDER BY l.line`,
+      )
+      .all() as Array<{ line: number; io_kind: string; snippet: string }>;
+    assert.equal(enrichLoops.length, 1, `expected only fetch() loop_io site, got ${JSON.stringify(enrichLoops)}`);
+    assert.equal(enrichLoops[0]!.line, 5, JSON.stringify(enrichLoops));
+    store.close();
+
+    // Bug 4 + control: built-in PocketBase route suppressed, nonexistent route still flagged
+    const finalReport = await runArchCheck(repo, { scope: 'all', fastKernel: true, env });
+    const finalDrift = finalReport.findings.filter((f) => f.rule === 'api_contract_drift');
+    assert.equal(finalDrift.length, 1, `expected only nonexistent route drift: ${JSON.stringify(finalDrift)}`);
+    assert.ok(finalDrift[0]!.message.includes('/api/cbre/does-not-exist'), JSON.stringify(finalDrift));
+    assert.ok(!finalDrift.some((f) => f.message.includes('/api/collections/')), JSON.stringify(finalDrift));
+
+    closeAllStores();
   });
 });

@@ -863,6 +863,14 @@ export function runDefaultChecks(
     store.db.prepare("SELECT 1 FROM symbols WHERE kind = 'route' AND name LIKE '%/api/%' LIMIT 1").get(),
   );
   if (hasApiRoutes) {
+    const hasPocketBase = Boolean(
+      store.db.prepare("SELECT 1 FROM entities WHERE source_kind = 'pocketbase_collection' LIMIT 1").get() ||
+        store.db
+          .prepare("SELECT 1 FROM files WHERE rel_path LIKE 'pb_hooks/%' OR rel_path LIKE '%/pb_hooks/%' LIMIT 1")
+          .get(),
+    );
+    const POCKETBASE_BUILTIN_API_RE =
+      /^\/api\/(?:collections|files|realtime|health|admins|backups|logs|settings|batch)(?:\/|$)/i;
     const brokenApi = queryScopedRows<{ rel_path: string; line: number; to_fqn: string }>(
       store,
       `SELECT f.rel_path, e.line, e.to_fqn FROM edges e JOIN files f ON f.id = e.from_file_id
@@ -872,13 +880,15 @@ export function runDefaultChecks(
       changedFiles,
     );
     for (const ba of brokenApi) {
+      const apiPath = ba.to_fqn.slice(4);
+      if (hasPocketBase && POCKETBASE_BUILTIN_API_RE.test(apiPath)) continue;
       findings.push({
         rule: 'api_contract_drift',
         severity: 'warn',
         file: ba.rel_path,
         line: ba.line,
-        message: `API call "${ba.to_fqn.slice(4)}" matches no indexed backend route.`,
-        fix: `Verify route handler exists for ${ba.to_fqn.slice(4)}.`,
+        message: `API call "${apiPath}" matches no indexed backend route.`,
+        fix: `Verify route handler exists for ${apiPath}.`,
       });
     }
   }

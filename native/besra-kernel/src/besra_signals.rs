@@ -841,7 +841,30 @@ fn walk_ast_extras(root_node: Node, initial_in_loop: bool, ctx: &mut AstExtrasCt
             }
 
             if now_loop && !ctx.seen_io.contains(&line) {
-                let unquoted = strip_string_literals(text);
+                let args_node = node.child_by_field_name("arguments").or_else(|| {
+                    let n = node.named_child_count();
+                    (n > 0)
+                        .then(|| node.named_child(n - 1))
+                        .flatten()
+                        .filter(|c| {
+                            matches!(
+                                c.kind(),
+                                "arguments" | "argument_list" | "call_suffix" | "value_arguments"
+                            )
+                        })
+                });
+                let callee_head = if let Some(an) = args_node {
+                    let stop = node
+                        .child_by_field_name("type_arguments")
+                        .map(|t| t.start_byte())
+                        .filter(|&b| b >= node.start_byte() && b <= an.start_byte())
+                        .unwrap_or(an.start_byte());
+                    let head = ctx.src.get(node.start_byte()..stop).unwrap_or(text);
+                    format!("{}()", head.trim_end())
+                } else {
+                    text.to_string()
+                };
+                let unquoted = strip_string_literals(&callee_head);
                 if ctx.io_re.is_match(&unquoted) {
                     ctx.seen_io.insert(line);
                     let io_kind = if unquoted.contains("send")

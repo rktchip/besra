@@ -917,8 +917,8 @@ export class BesraStore {
       for (const r of routes) {
         if (r.normPath === want) return { id: r.id, fileId: r.fileId };
         if (r.normPath.endsWith('/*')) {
-          const prefix = r.normPath.slice(0, -1);
-          if (want.startsWith(prefix)) return { id: r.id, fileId: r.fileId };
+          const base = r.normPath.slice(0, -2);
+          if (want === base || want.startsWith(`${base}/`)) return { id: r.id, fileId: r.fileId };
         }
         const rSegs = r.normPath.split('/');
         if (rSegs.length !== wantSegs.length) continue;
@@ -1032,9 +1032,11 @@ export class BesraStore {
       for (const r of this.db.prepare(`SELECT rel_path FROM files WHERE id IN (${ph})`).all(...dirtyFileIds) as Array<{ rel_path: string }>) {
         dirtyTargetSet.add(r.rel_path);
       }
-      for (const r of this.db.prepare(`SELECT name, fqn FROM symbols WHERE file_id IN (${ph})`).all(...dirtyFileIds) as Array<{ name: string; fqn: string }>) {
+      let hasDirtyRoutes = false;
+      for (const r of this.db.prepare(`SELECT name, fqn, kind FROM symbols WHERE file_id IN (${ph})`).all(...dirtyFileIds) as Array<{ name: string; fqn: string; kind: string }>) {
         if (r.name) dirtyTargetSet.add(r.name);
         if (r.fqn) dirtyTargetSet.add(r.fqn);
+        if (r.kind === 'route') hasDirtyRoutes = true;
       }
       const seenEdgeIds = new Set<number>(directEdges.map((e) => Number(e.id)));
       const edges: EdgeRow[] = [...directEdges];
@@ -1058,6 +1060,24 @@ export class BesraStore {
               seenEdgeIds.add(eid);
               edges.push(e);
             }
+          }
+        }
+      }
+      if (hasDirtyRoutes) {
+        const unresolvedSeams = this.db
+          .prepare(
+            `SELECT id, from_file_id, to_fqn, kind, to_file_id, to_symbol_id, confidence
+             FROM edges
+             WHERE to_file_id IS NULL
+               AND kind = 'calls'
+               AND (to_fqn LIKE 'api:%' OR to_fqn LIKE 'ipc:%')`,
+          )
+          .all() as EdgeRow[];
+        for (const e of unresolvedSeams) {
+          const eid = Number(e.id);
+          if (!seenEdgeIds.has(eid)) {
+            seenEdgeIds.add(eid);
+            edges.push(e);
           }
         }
       }

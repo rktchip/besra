@@ -180,7 +180,12 @@ export function extractPowerShellFile(
     apiCallRe.lastIndex = 0;
     let am: RegExpExecArray | null;
     while ((am = apiCallRe.exec(raw)) !== null) {
-      const normApi = am[1]!.replace(/\$[A-Za-z0-9_{}()]+/g, '*').replace(/\/+$/, '') || '/api';
+      const normApi =
+        am[1]!
+          .replace(/(?<=[A-Za-z0-9_-])(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\})$/, '')
+          .replace(/\$\([^)]+\)/g, '*')
+          .replace(/\$\{[^}]+\}|\$[A-Za-z0-9_]+/g, '*')
+          .replace(/\/+$/, '') || '/api';
       const target = `api:${normApi}`;
       const callKey = `${activeFn?.fqn ?? ''}|${target}`;
       if (!seenCalls.has(callKey)) {
