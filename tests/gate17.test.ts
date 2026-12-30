@@ -2380,4 +2380,131 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
 
     closeAllStores();
   });
+
+  it('v0.7.6: universal 9.6KB caps, git water-filling & actionable truncation, PASS warning preservation, prod-first symbol ranking, and build-variant skip', async () => {
+    const { ARCH_MAP_DEFAULT_BYTES, APPLY_EDITS_MAX_BYTES, estimateTokens } = await import('../src/core/budget.js');
+    const { runBatchSearchTool } = await import('../src/tools/batch-search.js');
+    const { runChecksTool } = await import('../src/tools/run-checks.js');
+    const { runArchMapTool } = await import('../src/tools/arch-map.js');
+    const { detectSubprojects } = await import('../src/extractors/manifest-extractor.js');
+    const { buildTurnZeroSnapshot } = await import('../src/cli/session-start.js');
+    const { getBesraToolDefinitions } = await import('../src/mcp/server.js');
+    const { execFileSync } = await import('node:child_process');
+
+    // 1. Universal <= 9,600 B anti-cliff caps
+    assert.equal(ARCH_MAP_DEFAULT_BYTES, 9_600);
+    assert.equal(APPLY_EDITS_MAX_BYTES, 9_600);
+
+    // 2. batch_search(type: "git"): historical file dump hint + mixed-batch water-filling
+    const gitRepo = mkTmp('besra-g17-v076-git-');
+    const gitDb = mkTmp('besra-g17-v076-git-db-');
+    const gitEnv = { ...process.env, BESRA_DATA_DIR: gitDb };
+    execFileSync('git', ['init'], { cwd: gitRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitRepo, stdio: 'ignore' });
+    const bigLines = Array.from({ length: 260 }, (_, i) => `export const row_${i} = "payload_${'a'.repeat(30)}_${i}";`).join('\n') + '\n';
+    fs.writeFileSync(path.join(gitRepo, 'big.ts'), bigLines, 'utf8');
+    fs.writeFileSync(path.join(gitRepo, 'tiny.ts'), 'export const NEEDLE_TOKEN = 1;\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: gitRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: gitRepo, stdio: 'ignore' });
+    const updatedBig = bigLines.replace(/payload_/g, 'changed_');
+    fs.writeFileSync(path.join(gitRepo, 'big.ts'), updatedBig, 'utf8');
+    execFileSync('git', ['add', 'big.ts'], { cwd: gitRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'update big'], { cwd: gitRepo, stdio: 'ignore' });
+
+    const dumpRes = await runBatchSearchTool(
+      { cwd: gitRepo, queries: [{ type: 'git', pattern: 'show HEAD:big.ts' }] },
+      { defaultCwd: gitRepo, env: gitEnv },
+    );
+    assert.equal(dumpRes.isError, false, dumpRes.text);
+    assert.ok(dumpRes.text.includes('historical file dump'), `expected historical file dump hint:\n${dumpRes.text.slice(-300)}`);
+    assert.ok(dumpRes.text.includes('git diff -U2 HEAD HEAD -- big.ts'), dumpRes.text.slice(-300));
+
+    const mixedRes = await runBatchSearchTool(
+      {
+        cwd: gitRepo,
+        queries: [
+          { type: 'text', pattern: 'NEEDLE_TOKEN' },
+          { type: 'git', pattern: 'show HEAD' },
+        ],
+      },
+      { defaultCwd: gitRepo, env: gitEnv },
+    );
+    assert.equal(mixedRes.isError, false, mixedRes.text);
+    assert.ok(mixedRes.text.includes('NEEDLE_TOKEN'), mixedRes.text);
+    assert.ok(mixedRes.text.includes('big.ts'), mixedRes.text);
+    assert.ok(mixedRes.text.includes('narrow with -- <file> / --stat / -S <sym>'), `expected actionable git diff truncation hint:\n${mixedRes.text.slice(-350)}`);
+    assert.ok(Buffer.byteLength(mixedRes.text, 'utf8') <= 9_200, `mixed batch exceeded inline cap: ${Buffer.byteLength(mixedRes.text, 'utf8')}`);
+
+    // 3. run_checks PASS preserves compiler warnings + test summary while stripping noisy ok lines & vendor tips
+    const warnCmd =
+      `node -e "console.log('warning: unused import: Foo'); console.log(' --> src/main.rs:12:5'); ` +
+      `for(let i=0;i<120;i++) console.log('test mod::t'+i+'_passing_case_padding_line ... ok'); ` +
+      `console.log('warning: elfish generated 1 warning'); ` +
+      `console.log('test result: ok. 120 passed; 0 failed; 0 ignored');"`;
+    const warnRes = await runChecksTool(
+      { cwd: gitRepo, commands: [{ name: 'cargo-warn-pass', command: warnCmd }] },
+      { defaultCwd: gitRepo, env: gitEnv },
+    );
+    assert.equal(warnRes.isError, false, warnRes.text);
+    assert.ok(warnRes.text.includes('warning: unused import: Foo'), `PASS must keep warning header:\n${warnRes.text}`);
+    assert.ok(warnRes.text.includes('--> src/main.rs:12:5'), `PASS must keep warning location:\n${warnRes.text}`);
+    assert.ok(warnRes.text.includes('test result: ok. 120 passed'), `PASS must keep summary:\n${warnRes.text}`);
+    assert.ok(!warnRes.text.includes('t10_passing_case_padding_line ... ok'), `PASS must strip ok chatter:\n${warnRes.text}`);
+    assert.ok(!warnRes.text.includes('Tip: use run_command'), `PASS must strip vendor tips:\n${warnRes.text}`);
+    assert.ok(Buffer.byteLength(warnRes.text, 'utf8') < 1_200, `expected <1200 B, got ${Buffer.byteLength(warnRes.text, 'utf8')}`);
+
+    // 4. arch_map({ target }) ranks production symbols above inline Rust #[cfg(test)] tests
+    const rsRepo = mkTmp('besra-g17-v076-rs-');
+    const rsDb = mkTmp('besra-g17-v076-rs-db-');
+    const rsEnv = { ...process.env, BESRA_DATA_DIR: rsDb };
+    fs.mkdirSync(path.join(rsRepo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(rsRepo, 'Cargo.toml'), '[package]\nname = "ztest"\nversion = "0.1.0"\n', 'utf8');
+    const testFns = Array.from(
+      { length: 10 },
+      (_, i) => `    #[test]\n    fn checks_topmost_layer_case_${i}() { let _ = topmost_layer_ok(); }`,
+    ).join('\n');
+    fs.writeFileSync(
+      path.join(rsRepo, 'src', 'topmost.rs'),
+      `pub fn is_topmost_window() -> bool { true }\n#[cfg(test)]\nmod tests {\n${testFns}\n}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(rsRepo, 'src', 'companion_group.rs'),
+      `pub fn apply_topmost_layer() -> bool { true }\n`,
+      'utf8',
+    );
+    const mapRes = await runArchMapTool(
+      { cwd: rsRepo, target: 'topmost layer' },
+      { defaultCwd: rsRepo, env: rsEnv },
+    );
+    assert.equal(mapRes.isError, false, mapRes.text);
+    const prodIdx1 = mapRes.text.indexOf('is_topmost_window');
+    const prodIdx2 = mapRes.text.indexOf('apply_topmost_layer');
+    const firstTestIdx = mapRes.text.indexOf('checks_topmost_layer_case_');
+    assert.ok(prodIdx1 >= 0 && prodIdx2 >= 0, `expected both prod symbols in arch_map:\n${mapRes.text}`);
+    if (firstTestIdx >= 0) {
+      assert.ok(prodIdx1 < firstTestIdx && prodIdx2 < firstTestIdx, `prod symbols must outrank #[cfg(test)] tests:\n${mapRes.text}`);
+    }
+
+    // 5. detectSubprojects skips custom build-variant dirs like target-custom/
+    const subRepo = mkTmp('besra-g17-v076-sub-');
+    fs.mkdirSync(path.join(subRepo, 'crates', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(subRepo, 'target-custom', 'pkgbuild'), { recursive: true });
+    fs.writeFileSync(path.join(subRepo, 'crates', 'core', 'Cargo.toml'), '[package]\nname = "core"\nversion = "0.1.0"\n', 'utf8');
+    fs.writeFileSync(path.join(subRepo, 'target-custom', 'pkgbuild', 'Cargo.toml'), '[package]\nname = "pkgbuild"\nversion = "0.1.0"\n', 'utf8');
+    const subs = detectSubprojects(subRepo).map((s) => s.rootRel);
+    assert.ok(subs.includes('crates/core'), JSON.stringify(subs));
+    assert.ok(!subs.some((s) => s.startsWith('target-custom')), `build variant dir should be skipped: ${JSON.stringify(subs)}`);
+
+    // 6. Resident token rail check (<= 599 tools, <= 950 total)
+    const fullDefs = getBesraToolDefinitions({ readOnly: false });
+    const agents = fs.readFileSync(path.join(process.cwd(), 'src', 'templates', 'AGENTS.md'), 'utf8');
+    const toolTok = estimateTokens(JSON.stringify(fullDefs));
+    const agentsTok = estimateTokens(agents);
+    assert.ok(toolTok <= 599, `tool schemas grew: ${toolTok} > 599`);
+    assert.ok(toolTok + agentsTok + estimateTokens(await buildTurnZeroSnapshot(rsRepo)) <= 950, `total resident tokens exceeded 950`);
+
+    closeAllStores();
+  });
 });

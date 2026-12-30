@@ -73,7 +73,7 @@ export function queryScopedRows<T>(
   return store.db.prepare(scopedSql(ph)).all(...changedFiles) as T[];
 }
 
-function createRustTestLineChecker(repoRoot: string): (relPath: string, line: number) => boolean {
+export function createRustTestLineChecker(repoRoot: string): (relPath: string, line: number) => boolean {
   const cache = new Map<string, Array<[number, number]>>();
   const TEST_ATTR_RE = /#\[\s*(?:cfg\(\s*(?:test\s*\)|all\(\s*test\s*,)|(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*\])/g;
   const parseRanges = (src: string): Array<[number, number]> => {
@@ -203,6 +203,18 @@ function createRustTestLineChecker(repoRoot: string): (relPath: string, line: nu
     }
     return ranges.some(([s, e]) => line >= s && line <= e);
   };
+}
+
+export function isLikelyTestSymbol(
+  relPath: string,
+  layer: string,
+  name: string,
+  startLine: number,
+  isRustTestLine?: (rel: string, line: number) => boolean,
+): boolean {
+  if (layer === 'test') return true;
+  if (isRustTestLine?.(relPath, startLine)) return true;
+  return /^(?:test_|Test[A-Z]|Benchmark[A-Z]|spec_)/.test(name);
 }
 
 export function runDefaultChecks(

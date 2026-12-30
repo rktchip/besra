@@ -1,6 +1,6 @@
-export const ARCH_MAP_DEFAULT_BYTES = 12_288;
+export const ARCH_MAP_DEFAULT_BYTES = 9_600;
 export const ARCH_MAP_HARD_MAX_BYTES = 24_576;
-export const APPLY_EDITS_MAX_BYTES = 12_000;
+export const APPLY_EDITS_MAX_BYTES = 9_600;
 export const TOOL_HARD_MAX_BYTES = 20_480;
 export const READ_SLICES_BATCH_MAX_BYTES = 36_864;
 export const READ_SLICES_SAFE_DEFAULT_BYTES = 9_600;

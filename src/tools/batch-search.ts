@@ -1,8 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runBatchSearch, type BatchSearchInput, type SearchQuery } from '../adapters/agy-fast.js';
 import { openRepoStore } from '../adapters/sqlite-store.js';
-import { enforceByteBudget, TOOL_HARD_MAX_BYTES } from '../core/budget.js';
+import { enforceByteBudget, TOOL_HARD_MAX_BYTES, utf8Bytes } from '../core/budget.js';
 import { resolveAllowNativeBinary } from '../core/config.js';
 import { DEFAULT_IGNORE_DIRS, isGeneratedOrMinifiedFile, isSecretEnvFile, normalizeRepoRoot } from '../core/paths.js';
 import { ensureRepoSynced } from '../core/sync.js';
@@ -123,6 +124,84 @@ const MUTATING_GIT_SUBCOMMANDS = new Set([
   'rebase', 'reflog', 'reset', 'restore', 'revert', 'rm', 'stash', 'submodule',
   'switch', 'worktree',
 ]);
+
+const GIT_TRUNC_RE = /\.\.\.\s*\[truncated:\s*showed\s+(\d+)\s+of\s+(\d+)\s+(chars|bytes)\]/i;
+
+function tokenizeGitArgs(raw: string): string[] {
+  const args: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    args.push(m[1] ?? m[2] ?? m[3]!);
+  }
+  return args[0]?.toLowerCase() === 'git' ? args.slice(1) : args;
+}
+
+function isHistoricalFileDump(pattern: string): boolean {
+  const cleanPat = pattern.trim().replace(/^git\s+/i, '');
+  return /^show\s+\S+:\S+/i.test(cleanPat);
+}
+
+function annotateTruncatedGitSection(sec: string, pattern: string, cwd: string, batchLen: number): string {
+  const m = GIT_TRUNC_RE.exec(sec);
+  if (!m) return sec;
+  const shown = m[1]!;
+  const total = m[2]!;
+  const unit = m[3]!;
+  const cleanPat = pattern.trim().replace(/^git\s+/i, '');
+
+  if (isHistoricalFileDump(cleanPat)) {
+    const revFile = /^show\s+(\S+?):(\S+)/i.exec(cleanPat);
+    const diffHint = revFile ? `git diff -U2 ${revFile[1]} HEAD -- ${revFile[2]}` : 'git diff -U2 <rev> HEAD -- <file>';
+    return sec.replace(
+      GIT_TRUNC_RE,
+      `... [truncated: showed ${shown} of ${total} ${unit} — historical file dump; use "${diffHint}" or run_command for specific line ranges]`,
+    );
+  }
+
+  if (/^(?:show|diff)\b/i.test(cleanPat)) {
+    let statSummary = '';
+    if (!/\s--stat\b/.test(cleanPat) && !/&&|\|\||[;|`$]/.test(cleanPat)) {
+      const toks = tokenizeGitArgs(cleanPat);
+      const sub = toks[0]?.toLowerCase();
+      if (sub === 'show' || sub === 'diff') {
+        const filtered = toks.slice(1).filter((t) => !/^-U\d+$/.test(t) && t !== '-p' && t !== '--patch');
+        const statArgs = sub === 'show' ? ['-C', cwd, 'show', '--stat', '--format=', ...filtered] : ['-C', cwd, 'diff', '--stat', ...filtered];
+        try {
+          const statOut = execFileSync('git', statArgs, {
+            encoding: 'utf8',
+            timeout: 1500,
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          });
+          const statLines = statOut
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l && l.includes('|'))
+            .slice(0, 5)
+            .map((l) => l.replace(/\s+/g, ' '));
+          if (statLines.length > 0) {
+            let joined = statLines.join('; ');
+            if (joined.length > 320) joined = `${joined.slice(0, 317)}...`;
+            statSummary = `; files: ${joined}`;
+          }
+        } catch {
+          // ignore git stat failure
+        }
+      }
+    }
+    const soloHint = batchLen > 1 ? ', run as solo query,' : '';
+    return sec.replace(
+      GIT_TRUNC_RE,
+      `... [truncated: showed ${shown} of ${total} ${unit}${statSummary}; narrow with -- <file> / --stat / -S <sym>${soloHint} or use run_command for full diff]`,
+    );
+  }
+
+  return sec.replace(
+    GIT_TRUNC_RE,
+    `... [truncated: showed ${shown} of ${total} ${unit}; narrow with -n / -- <file> / -S <sym> or use run_command for full output]`,
+  );
+}
 
 const BINARY_MEDIA_RE = /\.(?:png|jpe?g|gif|ico|webp|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/i;
 
@@ -567,6 +646,8 @@ export async function runBatchSearchTool(
   const finalSections = outLines.join('\n').split(/(?=^## Query \d+ )/m);
   const perQueryCapBytes = Math.max(1200, Math.floor((requestedChars ?? TOOL_HARD_MAX_BYTES) / Math.max(1, batchLen)));
   const reranked: string[] = [];
+  const starvedGit: Array<{ pos: number; qIdx: number; origQ: SearchQuery; bytes: number; pattern: string }> = [];
+  const gitMetaByPos = new Map<number, { qIdx: number; pattern: string }>();
 
   for (const sec of finalSections) {
     const qm = /^## Query (\d+) \[([^\]]+)\] (.+?)$/m.exec(sec);
@@ -595,6 +676,14 @@ export async function runBatchSearchTool(
     const bodyLines = lines.slice(1);
     if (!isContent || sec.includes('(no matches)') || sec.includes('ERROR:')) {
       const passthrough = [header, ...bodyLines].join('\n');
+      const pos = reranked.length;
+      if (qKind === 'git' && origQ) {
+        const pat = origPatterns[qIdx] ?? origQ.pattern ?? '';
+        gitMetaByPos.set(pos, { qIdx, pattern: pat });
+        if (GIT_TRUNC_RE.test(passthrough)) {
+          starvedGit.push({ pos, qIdx, origQ, bytes: utf8Bytes(passthrough), pattern: pat });
+        }
+      }
       if (rgIndices[qIdx] !== undefined) packetResults.set(rgIndices[qIdx]!, passthrough.trimEnd());
       reranked.push(passthrough);
       continue;
@@ -793,6 +882,53 @@ export async function runBatchSearchTool(
     const outSec = `${outSectionLines.join('\n')}\n`;
     if (rgIndices[qIdx] !== undefined) packetResults.set(rgIndices[qIdx]!, outSec.trimEnd());
     reranked.push(outSec);
+  }
+
+  // Water-fill spare batch budget into a starved git diff/show/log query (never historical full-file dumps).
+  if (batchLen >= 2 && starvedGit.length > 0) {
+    const pick = starvedGit.find((g) => !isHistoricalFileDump(g.pattern));
+    if (pick) {
+      const rgSet = new Set(rgIndices);
+      let otherBytes = 0;
+      for (let p = 0; p < reranked.length; p++) {
+        if (p !== pick.pos) otherBytes += utf8Bytes(reranked[p]!);
+      }
+      for (const [k, v] of packetResults.entries()) {
+        if (!rgSet.has(k)) otherBytes += utf8Bytes(v);
+      }
+      const spareBudget = hardBudget - otherBytes - 250;
+      if (spareBudget >= 2_000 && pick.bytes < Math.min(spareBudget - 600, 5_500)) {
+        try {
+          const retryChars = Math.min(spareBudget, hardBudget - 250);
+          const retryRes = await runBatchSearch(
+            { cwd, queries: [pick.origQ], maxChars: retryChars },
+            allowNativeBinary ? undefined : { forceNodeFallback: true },
+          );
+          const retryHeader = reranked[pick.pos]!.split('\n')[0]!;
+          const retryBody = retryRes.text.split('\n').slice(1).join('\n');
+          const retrySec = `${retryHeader}\n${retryBody}`;
+          if (utf8Bytes(retrySec) > pick.bytes) {
+            reranked[pick.pos] = retrySec;
+            if (rgIndices[pick.qIdx] !== undefined) {
+              packetResults.set(rgIndices[pick.qIdx]!, retrySec.trimEnd());
+            }
+          }
+        } catch {
+          // keep original clipped section
+        }
+      }
+    }
+  }
+
+  for (const [pos, meta] of gitMetaByPos.entries()) {
+    const cur = reranked[pos];
+    if (cur && GIT_TRUNC_RE.test(cur)) {
+      const annotated = annotateTruncatedGitSection(cur, meta.pattern, cwd, batchLen);
+      reranked[pos] = annotated;
+      if (rgIndices[meta.qIdx] !== undefined) {
+        packetResults.set(rgIndices[meta.qIdx]!, annotated.trimEnd());
+      }
+    }
   }
 
   let finalText: string;

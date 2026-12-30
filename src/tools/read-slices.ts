@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { openRepoStore } from '../adapters/sqlite-store.js';
+import { createRustTestLineChecker } from '../checks/rules-default.js';
 import {
   enforceByteBudget,
   READ_SLICES_BATCH_MAX_BYTES,
@@ -96,7 +97,12 @@ function looksLikeFileQualifier(spec: string, sep: string, cwd: string): boolean
   }
 }
 
-function scoreSymbolMatch(hit: SymbolHitRow, sym: string, cwdSubdir: string): number {
+function scoreSymbolMatch(
+  hit: SymbolHitRow,
+  sym: string,
+  cwdSubdir: string,
+  isInlineTest = false,
+): number {
   const fqnLower = hit.fqn.toLowerCase();
   const symLower = sym.toLowerCase();
   const nameLower = hit.name.toLowerCase();
@@ -109,7 +115,7 @@ function scoreSymbolMatch(hit: SymbolHitRow, sym: string, cwdSubdir: string): nu
   else score += 100;
 
   if (cwdSubdir && hit.rel_path.toLowerCase().startsWith(`${cwdSubdir.toLowerCase()}/`)) score += 250;
-  if (hit.layer !== 'test') score += 80;
+  if (hit.layer !== 'test' && !isInlineTest) score += 80;
   if (!/bench/i.test(hit.rel_path)) score += 40;
   if (hit.kind === 'class' || hit.kind === 'struct' || hit.kind === 'interface' || hit.kind === 'function') score += 30;
   else if (hit.kind === 'method') score += 20;
@@ -649,6 +655,7 @@ export async function runReadSlicesTool(
   // 2. Symbols (bare names, qualified C++/Rust `Ns::Cls::fn`, OR `path#sym` / `path/file.cpp::sym1,sym2`)
   const resolvedRanges: Array<{ abs: string; rel: string; ranges: Array<[number, number]>; fromSymbol?: boolean }> = [];
   if (store && Array.isArray(input.symbols) && input.symbols.length > 0) {
+    const isRustTestLine = createRustTestLineChecker(cwd);
     const candStmt = store.stmt(
       `SELECT f.rel_path, s.fqn, s.name, s.kind, s.start_line, s.end_line, f.layer
        FROM symbols s JOIN files f ON f.id = s.file_id
@@ -726,7 +733,7 @@ export async function runReadSlicesTool(
       }
 
       const ranked = hits
-        .map((h) => ({ h, score: scoreSymbolMatch(h, sym, relSubdir) }))
+        .map((h) => ({ h, score: scoreSymbolMatch(h, sym, relSubdir, isRustTestLine(h.rel_path, Number(h.start_line))) }))
         .sort((a, b) => b.score - a.score || a.h.rel_path.localeCompare(b.h.rel_path) || a.h.start_line - b.h.start_line);
       const best = ranked[0]!.h;
       const uniqueOthers = ranked

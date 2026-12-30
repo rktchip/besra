@@ -14,7 +14,7 @@ import { runBatchSearchTool } from '../tools/batch-search.js';
 import { runReadSlicesTool } from '../tools/read-slices.js';
 import { runChecksTool, type BesraRunChecksInput } from '../tools/run-checks.js';
 
-export const BESRA_VERSION = '0.7.5';
+export const BESRA_VERSION = '0.7.6';
 
 export interface BesraServerOptions {
   readOnly?: boolean;
@@ -97,7 +97,7 @@ export function getBesraToolDefinitions(opts?: { readOnly?: boolean; localLlm?: 
   const defs: McpToolDefinition[] = [
     {
       name: 'arch_map',
-      description: '() compact | (target) auto | file+paths[] | impact | docs. Batch queries[]<=4. <=12KB.',
+      description: '() compact | (target) auto | file+paths[] | impact | docs. Batch queries[]<=4. <=9.6KB.',
       inputSchema: {
         type: 'object',
         properties: {

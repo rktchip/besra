@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { BesraStore } from '../adapters/sqlite-store.js';
 import { computeRepoTreeStamp } from '../checks/engine.js';
+import { createRustTestLineChecker, isLikelyTestSymbol } from '../checks/rules-default.js';
 import { packCardSections, type CardSection } from '../core/budget.js';
 import { queryCoChangedFiles } from '../core/cochange.js';
 import { detectRepoStacks } from '../core/config.js';
@@ -338,23 +339,96 @@ export function queryArea(store: BesraStore, target: string, maxBytes: number): 
       fields_json: string;
     }>;
 
-    let ftsSymHits: Array<{ rel_path: string; name: string; signature: string; start_line: number; end_line: number; kind: string }> = [];
+    let ftsSymHits: Array<{ rel_path: string; layer: string; name: string; signature: string; start_line: number; end_line: number; kind: string }> = [];
     const ftsQ = buildSafeFtsQuery(target);
     if (ftsQ) {
       try {
         ftsSymHits = store.db
           .prepare(
-            `SELECT f.rel_path, s.name, s.signature, s.start_line, s.end_line, s.kind
+            `SELECT f.rel_path, f.layer, s.name, s.signature, s.start_line, s.end_line, s.kind
              FROM symbols_fts fts
              JOIN symbols s ON s.id = fts.symbol_id
              JOIN files f ON f.id = s.file_id
              WHERE symbols_fts MATCH ?
              ORDER BY bm25(symbols_fts)
-             LIMIT 10`,
+             LIMIT 40`,
           )
           .all(ftsQ) as typeof ftsSymHits;
       } catch {
         ftsSymHits = [];
+      }
+    }
+
+    const wantsTests = /\b(?:test|tests|spec|mock|fixture)s?\b/i.test(target);
+    const isRustTestLine = createRustTestLineChecker(store.repoRoot);
+    const queryToks = norm
+      .split(/[^a-z0-9_]+/)
+      .filter((t) => t.length >= 3);
+    const pathTokenScore = (relPath: string): number => {
+      if (queryToks.length === 0) return 0;
+      const pl = relPath.toLowerCase();
+      let s = 0;
+      for (const tok of queryToks) {
+        if (pl.includes(tok)) s++;
+      }
+      return s;
+    };
+    let rankedSymHits = ftsSymHits;
+    if (!wantsTests && ftsSymHits.length > 0) {
+      const prodHits: typeof ftsSymHits = [];
+      const testHits: typeof ftsSymHits = [];
+      for (const s of ftsSymHits) {
+        if (isLikelyTestSymbol(s.rel_path, s.layer, s.name, Number(s.start_line), isRustTestLine)) {
+          testHits.push(s);
+        } else {
+          prodHits.push(s);
+        }
+      }
+      const sortByPathBoost = (arr: typeof ftsSymHits): typeof ftsSymHits =>
+        arr
+          .map((s, idx) => ({ s, idx, boost: pathTokenScore(s.rel_path) }))
+          .sort((a, b) => b.boost - a.boost || a.idx - b.idx)
+          .map((x) => x.s);
+      rankedSymHits = [...sortByPathBoost(prodHits), ...sortByPathBoost(testHits)].slice(0, 10);
+    } else {
+      rankedSymHits = ftsSymHits.slice(0, 10);
+    }
+    // Surface production files whose path/stem strongly matches query tokens even if FTS symbol BM25 missed them.
+    if (!wantsTests && queryToks.length > 0 && rankedSymHits.length > 0) {
+      const presentFiles = new Set(rankedSymHits.map((s) => s.rel_path));
+      const extraFiles = files
+        .filter((f) => f.layer !== 'test' && !presentFiles.has(f.rel_path))
+        .map((f) => {
+          const base = path.posix.basename(f.rel_path).toLowerCase();
+          const stem = base.includes('.') ? base.slice(0, base.indexOf('.')) : base;
+          const exactStem = queryToks.some((t) => stem === t || stem.replace(/[-_]/g, '') === t.replace(/[-_]/g, ''));
+          return { f, score: pathTokenScore(f.rel_path), exactStem };
+        })
+        .filter((x) => x.exactStem || x.score >= 2)
+        .sort((a, b) => (b.exactStem ? 1 : 0) - (a.exactStem ? 1 : 0) || b.score - a.score || Number(b.f.fan_in) - Number(a.f.fan_in));
+      if (extraFiles.length > 0) {
+        const topSymStmt = store.db.prepare(
+          `SELECT name, signature, start_line, end_line, kind FROM symbols WHERE file_id = ? ORDER BY start_line LIMIT 20`,
+        );
+        const promoted: typeof rankedSymHits = [];
+        for (const ef of extraFiles.slice(0, 2)) {
+          const syms = topSymStmt.all(ef.f.id) as Array<{ name: string; signature: string; start_line: number; end_line: number; kind: string }>;
+          const firstProd = syms.find((sy) => !isLikelyTestSymbol(ef.f.rel_path, ef.f.layer, sy.name, Number(sy.start_line), isRustTestLine));
+          if (firstProd) {
+            promoted.push({ rel_path: ef.f.rel_path, layer: ef.f.layer, ...firstProd });
+          } else {
+            promoted.push({
+              rel_path: ef.f.rel_path,
+              layer: ef.f.layer,
+              name: path.posix.basename(ef.f.rel_path),
+              signature: `file (${ef.f.loc} lines)`,
+              start_line: 1,
+              end_line: Math.min(Number(ef.f.loc) || 1, 200),
+              kind: 'file',
+            });
+          }
+        }
+        rankedSymHits = [...promoted, ...rankedSymHits].slice(0, 10);
       }
     }
 
@@ -393,7 +467,7 @@ export function queryArea(store: BesraStore, target: string, maxBytes: number): 
       const fldNote = matchingFields.length > 0 ? ` [fields: ${matchingFields.join(', ')}]` : '';
       return `- [${e.source_kind}] ${e.name} (${e.rel_path}:${e.start_line}-${e.end_line})${fldNote}`;
     });
-    const symLines = ftsSymHits.map(
+    const symLines = rankedSymHits.map(
       (s) => `- ${s.rel_path}:${s.start_line}-${s.end_line} [${s.kind}] ${s.name} :: ${s.signature.slice(0, 90)}`,
     );
     const docLines = docHits.map(

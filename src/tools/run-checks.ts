@@ -507,6 +507,13 @@ export async function runBasicArchCheck(
 const PY_ENV_CACHE_KEY = 'py_env_unavail_v1';
 const PY_ENV_CACHE_TTL_MS = 86_400_000;
 
+function stripVendorTips(text: string): string {
+  return text.replace(
+    /\nTip:\s*(?:for 1 lightweight command|use run_command for 1 command|omit outputMode)[^\n]*/g,
+    '',
+  );
+}
+
 function computePyEnvFingerprint(repoRoot: string, cmdStr: string): string {
   const binMatch = /^("[^"]+"|\S+(?:\s+-m\s+pytest)?)/.exec(cmdStr.trim());
   const bin = binMatch?.[1] ?? findPytestBin(repoRoot) ?? 'pytest';
@@ -652,7 +659,7 @@ export async function runChecksTool(
               );
             } else {
               hasFailure = true;
-              parts.push(pcRes.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, ''));
+              parts.push(stripVendorTips(pcRes.text));
             }
           }
         }
@@ -667,11 +674,11 @@ export async function runChecksTool(
         commands: strippedCommands,
         concurrency: input.concurrency,
         timeoutSec: effectiveTimeout,
-        outputMode: input.outputMode ?? (anyRaw ? 'full' : 'compact'),
+        outputMode: input.outputMode ?? 'full',
         maxChars: input.maxChars,
         failFast: input.failFast,
       });
-      cleanText = res.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, '');
+      cleanText = stripVendorTips(res.text);
       isTimeout = /\[TIMEOUT\b|timed out/i.test(cleanText);
       hasFailure = res.isError || isTimeout || /\b[1-9]\d*\s+failed\b|\[FAIL\b/i.test(cleanText);
 
@@ -712,7 +719,7 @@ export async function runChecksTool(
               `[affectedTests env-unavailable: pytest skipped (missing external/OS dep: ${missingMods.join(', ')}); fallback py_compile PASS (${pySlice.length} .py file(s))]`,
             );
           } else {
-            parts.push(pcRes.text.replace(/\nTip: for 1 lightweight command, prefer run_command[^\n]*/g, ''));
+            parts.push(stripVendorTips(pcRes.text));
           }
         }
       }
@@ -764,12 +771,16 @@ export async function runChecksTool(
             ? `${condensed.text}${timeoutNote}\n[condensed ${condensed.origBytes}B -> ${condensed.condensedBytes}B (-${condensed.reductionPct}%); pass raw: true for full output]`
             : `${condensed.text}${timeoutNote}`;
         parts.push(header);
-      } else if (!anyRaw && !hasFailure && utf8Bytes(cleanText) > 1_500) {
-        const condensed = condenseCheckOutput(cleanText);
-        if (condensed.condensedBytes < condensed.origBytes) {
-          parts.push(
-            `${condensed.text}\n[condensed ${condensed.origBytes}B -> ${condensed.condensedBytes}B (-${condensed.reductionPct}%); pass raw: true for full output]`,
-          );
+      } else if (!anyRaw && !hasFailure) {
+        const condensed = condenseCheckOutput(cleanText, { mode: 'pass' });
+        if (condensed.text) {
+          if (condensed.origBytes > 1_500 && condensed.reductionPct >= 25) {
+            parts.push(
+              `${condensed.text}\n[condensed ${condensed.origBytes}B -> ${condensed.condensedBytes}B (-${condensed.reductionPct}%); pass raw: true for full output]`,
+            );
+          } else {
+            parts.push(condensed.text);
+          }
         } else {
           parts.push(cleanText);
         }

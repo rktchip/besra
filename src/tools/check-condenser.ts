@@ -20,6 +20,11 @@ const BANNER_LINE_RE = /^(?:TAP version \d+|>\s+\S+@\S+\s+\S+|>\s+(?:tsc|node|vi
 
 const KEEP_SUMMARY_RE = /^(?:#\s*(?:tests|suites|pass|fail|cancelled|skipped|todo)\b|Tests:\s+|Test Suites:\s+|FAILED|FAIL\b|Error:|ERROR:|AssertionError|Expected|Actual|\+\s|\-\s|\d+\s+passed|\d+\s+failed|test result:)/i;
 
+const WARNING_HDR_RE = /^(?:warning(?:\[[^\]]+\])?:\s|.*\bwarning\s+TS\d+:|.*:\d+:\d+:\s*warning:|.*\bwarning:\s)/i;
+const WARNING_CTX_RE = /^(?:\s*-->\s|\s*\d*\s*\|\s|\s*(?:note|help):)/i;
+const WARNING_SUMMARY_RE = /^\s*warning:\s+.*\bgenerated\s+\d+\s+warnings?\b/i;
+const PASS_HDR_RE = /^(?:Checks:\s+\d+\/\d+\s+passed|##\s*\[PASS\]|-\s*\[PASS\b)/i;
+
 const DIAG_TS_RE = /^([^\s:(][^:(]*\.[A-Za-z0-9]+)\(\d+,\d+\):|^([^\s:][^:]*\.[A-Za-z0-9]+):\d+:\d+\s*(?:-|:\s*(?:error|warning))/i;
 const DIAG_RS_LOC_RE = /^\s*-->\s+([^:\s]+):\d+:\d+/;
 const DIAG_PY_RE = /^\s*File\s+"([^"]+)",\s+line\s+\d+|^FAILED\s+([^:\s]+)::|^([^\s:][^:]*\.py):\d+:/;
@@ -71,10 +76,92 @@ function prioritizeByTouchedFiles(lines: readonly string[], touchedFiles: readon
  * collapses consecutive external stack frames, and optionally sorts touched-file
  * diagnostics first while collapsing downstream cascades across untouched files.
  */
-export function condenseCheckOutput(rawOutput: string, opts?: { touchedFiles?: readonly string[] }): CondenseResult {
+export function condenseCheckOutput(
+  rawOutput: string,
+  opts?: { touchedFiles?: readonly string[]; mode?: 'pass' | 'fail' },
+): CondenseResult {
   const origBytes = utf8Bytes(rawOutput);
   const cleaned = rawOutput.replace(ANSI_RE, '').replace(/\r\n/g, '\n');
   const lines = cleaned.split('\n');
+
+  if (opts?.mode === 'pass') {
+    const out: string[] = [];
+    const warnings: string[][] = [];
+    let curWarn: string[] | null = null;
+    let warnCtxLeft = 0;
+    let droppedWarnings = 0;
+    let sawWarnSummary = false;
+    let extraNoise: string[] = [];
+
+    const flushWarn = (): void => {
+      if (curWarn) {
+        if (warnings.length < 10) warnings.push(curWarn);
+        else droppedWarnings++;
+        curWarn = null;
+        warnCtxLeft = 0;
+      }
+    };
+
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      const trimmed = line.trim();
+      if (!trimmed) {
+        flushWarn();
+        continue;
+      }
+      if (curWarn && warnCtxLeft > 0 && WARNING_CTX_RE.test(line)) {
+        curWarn.push(line);
+        warnCtxLeft--;
+        continue;
+      }
+      flushWarn();
+      if (WARNING_SUMMARY_RE.test(trimmed)) {
+        sawWarnSummary = true;
+        continue;
+      }
+      if (WARNING_HDR_RE.test(trimmed)) {
+        curWarn = [line];
+        warnCtxLeft = 3;
+        continue;
+      }
+      if (PASS_HDR_RE.test(trimmed) || KEEP_SUMMARY_RE.test(trimmed)) {
+        out.push(line);
+        continue;
+      }
+      if (
+        BANNER_LINE_RE.test(trimmed) ||
+        EXTERNAL_FRAME_RE.test(line) ||
+        PASS_LINE_RE.test(line) ||
+        /^\$\s+\S+/.test(trimmed)
+      ) {
+        continue;
+      }
+      extraNoise.push(line);
+    }
+    flushWarn();
+
+    const kept: string[] = [...out];
+    if (origBytes <= 1_500 && extraNoise.length > 0) {
+      kept.push(...extraNoise.slice(0, 20));
+    }
+    const seenWarn = new Set<string>();
+    for (const w of warnings) {
+      const key = w.map((l) => l.trim()).join('\n');
+      if (seenWarn.has(key)) continue;
+      seenWarn.add(key);
+      kept.push(...w);
+    }
+    if (droppedWarnings > 0) {
+      kept.push(`(+${droppedWarnings} more warning${droppedWarnings === 1 ? '' : 's'}; pass raw: true for full output)`);
+    } else if (sawWarnSummary && warnings.length === 0) {
+      kept.push('(compiler reported warnings; pass raw: true for full output)');
+    }
+    const text = kept.join('\n').trim();
+    const condensedBytes = utf8Bytes(text);
+    const reductionPct =
+      origBytes > 0 ? Math.max(0, Math.round(((origBytes - condensedBytes) / origBytes) * 100)) : 0;
+    return { text, origBytes, condensedBytes, reductionPct };
+  }
 
   const stage1: string[] = [];
   let extFrameCount = 0;

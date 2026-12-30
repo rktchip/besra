@@ -123,7 +123,7 @@ export function detectSubprojects(repoRoot: string): SubprojectInfo[] {
       return;
     }
     for (const ent of ents) {
-      if (!ent.isDirectory() || ent.name.startsWith('.') || SUBPROJECT_SKIP_DIRS.has(ent.name)) continue;
+      if (!ent.isDirectory() || ent.name.startsWith('.') || SUBPROJECT_SKIP_DIRS.has(ent.name) || /^(?:target|build|cmake-build|dist|out)[-_]/i.test(ent.name)) continue;
       const subAbs = path.join(dir, ent.name);
       const subRel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
       const before = out.length;

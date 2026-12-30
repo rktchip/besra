@@ -865,14 +865,18 @@ export async function runApplyEditsTool(
     if (verifyRes.isError) {
       verifyBlock = `\n[verify FAIL (edits kept on disk; undo: besra undo ${undoId})]\n${verifyRes.text}`;
     } else {
-      const passLines = [...verifyRes.text.matchAll(/\[PASS[^\]]*\]\s+([^\s(`:]+)[^\n]*/g)];
       const sumParts: string[] = [];
       let sawTestPass = false;
-      for (const m of passLines) {
+      const inlinePassRe = /\[PASS[^\]]*\]\s+([^\s(`:]+)[^\n]*/g;
+      for (const m of verifyRes.text.matchAll(inlinePassRe)) {
         const lbl = m[1]!;
         const full = m[0];
         if (lbl.startsWith('affected-') || lbl === 'manifest-test') sawTestPass = true;
-        const cntM = /Tests\s+(\d+)\s+passed\b/i.exec(full) ?? /(\d+)\s+passed\b/i.exec(full);
+        let cntM = /Tests\s+(\d+)\s+passed\b/i.exec(full) ?? /(\d+)\s+passed\b/i.exec(full);
+        if (!cntM && m.index !== undefined) {
+          const nextSection = verifyRes.text.slice(m.index + full.length).split(/\n(?:##\s*\[|-\s*\[)/)[0] ?? '';
+          cntM = /test result:\s*ok\.\s*(\d+)\s+passed\b/i.exec(nextSection) ?? /Tests\s+(\d+)\s+passed\b/i.exec(nextSection) ?? /(\d+)\s+passed\b/i.exec(nextSection);
+        }
         const cleanLbl = lbl.replace(/^(?:compile|affected)-/, '');
         sumParts.push(cntM ? `${cleanLbl} ${cntM[1]} passed` : `${cleanLbl} PASS`);
       }
