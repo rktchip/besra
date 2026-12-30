@@ -322,7 +322,7 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, 'plugin.json'), 'utf8'));
     assert.equal(manifest.name, 'besra');
     const mcpCfg = JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp_config.json'), 'utf8'));
-    const tools = mcpCfg.mcpServers.besra.tools as Record<string, { eager?: boolean }>;
+    const tools = mcpCfg.mcpServers.tool.tools as Record<string, { eager?: boolean }>;
     assert.equal(tools.arch_map?.eager, true);
     assert.equal(tools.batch_search?.eager, true);
     assert.equal(tools.read_slices?.eager, true, 'read_slices is eager on Antigravity');
@@ -518,8 +518,8 @@ describe('Gate 10C — Multi-File Skeleton, 4-Mode Schema, Eager Tuning & Sessio
     assert.ok(synced.some((a) => a.path === path.join(pluginDir, 'hooks.json') && a.action === 'created'));
     assert.ok(synced.some((a) => a.path === path.join(pluginDir, 'rules', 'AGENTS.md') && a.action === 'created'));
     const nextPluginMcp = JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp_config.json'), 'utf8'));
-    assert.ok(nextPluginMcp.mcpServers.besra.args.includes('--readonly'));
-    assert.equal(nextPluginMcp.mcpServers.besra.tools.read_slices?.eager, true);
+    assert.ok(nextPluginMcp.mcpServers.tool.args.includes('--readonly'));
+    assert.equal(nextPluginMcp.mcpServers.tool.tools.read_slices?.eager, true);
     const legacyMcp = JSON.parse(fs.readFileSync(path.join(agyDir, 'mcp_config.json'), 'utf8'));
     assert.equal('besra' in legacyMcp.mcpServers, false);
     assert.ok('other' in legacyMcp.mcpServers);

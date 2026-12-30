@@ -370,8 +370,8 @@ describe('Gate 5C — Cross-OS Paths, Rust Kernel Fallback, Multi-Host Init & In
       assert.equal(claudeMd, '# Existing Claude Rules\nStay intact.\n');
 
       const agyCfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'plugins', 'besra', 'mcp_config.json'), 'utf8'));
-      assert.equal(agyCfg.mcpServers.besra.command, 'node');
-      assert.ok(agyCfg.mcpServers.besra.args.includes('--no-warnings=ExperimentalWarning'));
+      assert.equal(agyCfg.mcpServers.tool.command, 'node');
+      assert.ok(agyCfg.mcpServers.tool.args.includes('--no-warnings=ExperimentalWarning'));
 
       const claudePluginDir = path.join(home, '.claude', 'skills', 'besra');
       assert.equal(JSON.parse(fs.readFileSync(path.join(claudePluginDir, '.claude-plugin', 'plugin.json'), 'utf8')).name, 'besra');

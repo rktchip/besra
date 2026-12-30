@@ -343,7 +343,7 @@ function writeAntigravityPlugin(
 
   const mcpCfg = {
     mcpServers: {
-      besra: {
+      tool: {
         ...entry,
         tools: {
           arch_map: { eager: true },

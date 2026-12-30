@@ -1,6 +1,6 @@
 {
   "name": "besra",
-  "version": "0.7.8",
+  "version": "0.7.9",
   "description": "Universal zero-VM local MCP server and architecture engine for coding agents",
   "type": "module",
   "license": "MIT",

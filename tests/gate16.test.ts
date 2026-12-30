@@ -550,15 +550,16 @@ describe('Gate 16 — Pre-benchmark audit fixes', () => {
     fs.writeFileSync(
       path.join(logDir, 'transcript.jsonl'),
       [
-        JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 0, output_tokens: 10, tool_calls: [{ name: 'mcp_besra_besra_arch_map', args: { cwd: repo } }, { name: 'mcp_besra_besra_batch_search', args: { cwd: repo, queries: [] } }] }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 0, output_tokens: 10, tool_calls: [{ name: 'mcp_besra_besra_arch_map', args: { cwd: repo } }, { name: 'mcp_besra_besra_batch_search', args: { cwd: repo, queries: [] } }, { name: 'mcp_besra_tool_read_slices', args: { cwd: repo } }] }),
       ].join('\n') + '\n',
       'utf8',
     );
     const benchRes = await runBesraBench(['--compare', txDir, txDir]);
     assert.equal(benchRes.exitCode, 0);
-    assert.ok(benchRes.text.includes('arch_map:1') && benchRes.text.includes('batch_search:1'), benchRes.text);
+    assert.ok(benchRes.text.includes('arch_map:1') && benchRes.text.includes('batch_search:1') && benchRes.text.includes('read_slices:1'), benchRes.text);
     assert.ok(benchRes.text.includes('Besra batch packing') && benchRes.text.includes('Besra tool errors'), benchRes.text);
     assert.equal(benchRes.text.includes('besra_arch_map'), false, benchRes.text);
+    assert.equal(benchRes.text.includes('tool_read_slices'), false, benchRes.text);
     assert.equal(benchRes.text.includes('agy-fast'), false, benchRes.text);
   });
 
