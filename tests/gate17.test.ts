@@ -2556,4 +2556,35 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
 
     closeAllStores();
   });
+
+  it('v0.7.8: docs-only and explicit doc-file batch_search queries get full match budget while mixed queries keep reserved Docs bucket', async () => {
+    const { runBatchSearchTool } = await import('../src/tools/batch-search.js');
+    const repo = mkTmp('besra-g17-v078-');
+    const dataDir = mkTmp('besra-g17-v078-db-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    const docLines = Array.from({ length: 12 }, (_, i) => `- pill_feature_${i}: describes floating pill behavior ${i}.`).join('\n') + '\n';
+    fs.writeFileSync(path.join(repo, 'README.md'), docLines, 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'app.ts'), 'export const x = "pill_feature_0";\n', 'utf8');
+
+    // Explicit doc-file search must NOT be starved to 2 lines
+    const docOnly = await runBatchSearchTool(
+      { cwd: repo, queries: [{ type: 'text', path: 'README.md', pattern: 'pill_feature_' }] },
+      { defaultCwd: repo, env },
+    );
+    assert.equal(docOnly.isError, false, docOnly.text);
+    assert.ok(docOnly.text.includes('pill_feature_0'), docOnly.text);
+    assert.ok(docOnly.text.includes('pill_feature_11'), `expected all 12 matches in docs-only query:\n${docOnly.text}`);
+    assert.ok(!docOnly.text.includes('### Docs (reserved bucket'), `docs-only query should not use 2-line reserved bucket:\n${docOnly.text}`);
+
+    // Mixed code+doc search keeps the reserved Docs bucket
+    const mixed = await runBatchSearchTool(
+      { cwd: repo, queries: [{ type: 'text', pattern: 'pill_feature_' }] },
+      { defaultCwd: repo, env },
+    );
+    assert.equal(mixed.isError, false, mixed.text);
+    assert.ok(mixed.text.includes('### Docs (reserved bucket'), `mixed query should keep reserved Docs bucket:\n${mixed.text}`);
+
+    closeAllStores();
+  });
 });

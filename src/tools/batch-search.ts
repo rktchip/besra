@@ -806,7 +806,11 @@ export async function runBatchSearchTool(
       }
     }
 
-    const rankedBlocks = codeBlocks
+    const isDocsOnlyQuery = codeBlocks.length === 0 && docBlocks.length > 0;
+    const primaryBlocks = isDocsOnlyQuery ? docBlocks : codeBlocks;
+    const bucketDocBlocks = isDocsOnlyQuery ? [] : docBlocks;
+
+    const rankedBlocks = primaryBlocks
       .map((b, i) => ({ b, i, rank: classifyPathRank(b.relPath) }))
       .sort((a, b) => a.rank - b.rank || a.i - b.i)
       .map((x) => x.b);
@@ -863,7 +867,7 @@ export async function runBatchSearchTool(
     }
 
     // Reserved docs bucket — rendered after the code hits, before the hidden footer.
-    const docBucket = allocateDocsBucket(docBlocks, qTokens, 3, 2);
+    const docBucket = allocateDocsBucket(bucketDocBlocks, qTokens, 3, 2);
     const docsLines = renderDocsBlock(docBucket.slots, docBucket.rolledFiles, docBucket.rolledLines, docBucket.rolledFileSummaries);
     const docShownLines = docBucket.slots.reduce((sum, s) => sum + s.lines.length, 0);
     const totalShownAll = totalShown + docShownLines;
