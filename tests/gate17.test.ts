@@ -2507,4 +2507,53 @@ describe('Gate 17 — Zero-Tweak First-Run Hardening (v0.3.1)', () => {
 
     closeAllStores();
   });
+
+  it('v0.7.7: standalone JS node --check fast-path & stale cached build-variant subproject filtering', async () => {
+    const { buildAffectedTestCommands } = await import('../src/tools/run-checks.js');
+    const { openRepoStore } = await import('../src/adapters/sqlite-store.js');
+    const { ensureRepoSynced } = await import('../src/core/sync.js');
+    const { buildTurnZeroSnapshot } = await import('../src/cli/session-start.js');
+    const { execFileSync } = await import('node:child_process');
+
+    // 1. Standalone JS edit in a Rust repo with dirty .rs file runs node --check instead of cargo test
+    const repo = mkTmp('besra-g17-v077-');
+    const dataDir = mkTmp('besra-g17-v077-db-');
+    const env = { ...process.env, BESRA_DATA_DIR: dataDir };
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'ui'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'crates', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src', 'main.rs'), 'fn main() {}\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'ui', 'viewer.js'), 'export const ok = true;\n', 'utf8');
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'src', 'main.rs'), 'fn main() { println!("dirty"); }\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'ui', 'viewer.js'), 'export const ok = false;\n', 'utf8');
+
+    const jsBuilt = buildAffectedTestCommands(repo, env, undefined, undefined, true, true, ['ui/viewer.js']);
+    assert.deepEqual(
+      jsBuilt.commands.map((c) => c.command),
+      ['node --check "ui/viewer.js"'],
+    );
+    assert.deepEqual(jsBuilt.providerIds, ['node-check']);
+
+    // 2. Stale cached subprojects_json omits target-sendshelf/pkgbuild while keeping crates/core(rust)
+    await ensureRepoSynced(repo, { env });
+    const store = openRepoStore(repo, { env });
+    store.setMeta(
+      'subprojects_json',
+      JSON.stringify([
+        { rootRel: 'crates/core', kind: 'rust' },
+        { rootRel: 'target-sendshelf/pkgbuild', kind: 'rust' },
+      ]),
+    );
+    const snap = await buildTurnZeroSnapshot(repo, { env, disableShadowSync: true });
+    assert.ok(snap.includes('crates/core(rust)'), `expected crates/core(rust) in snapshot:\n${snap}`);
+    assert.ok(!snap.includes('target-sendshelf/pkgbuild'), `stale build-variant subproject must be filtered:\n${snap}`);
+
+    closeAllStores();
+  });
 });

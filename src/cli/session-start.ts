@@ -386,7 +386,9 @@ export async function buildTurnZeroSnapshot(
   const manifestLine = formatSessionManifestLine(extractRuntimeManifest(root));
   const handoffLine = readHandoffCompactLine(root);
   const effectiveSubs = subprojects.length > 0 ? subprojects : detectSubprojects(root);
-  const nonRootSubs = effectiveSubs.filter((s) => s.rootRel !== '.');
+  const nonRootSubs = effectiveSubs.filter(
+    (s) => s.rootRel !== '.' && !/(?:^|\/)(?:target|build|cmake-build|dist|out)[-_]/i.test(s.rootRel),
+  );
   const cwdHint = root.replaceAll('\\', '/');
   const headerLine = `[besra] ${cwdHint} | ${indexSummary}`;
   const mcpLine = `MCP: pass cwd="${cwdHint}"; start with arch_map({target,cwd}) before read_file.`;

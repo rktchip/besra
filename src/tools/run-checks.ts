@@ -294,6 +294,30 @@ export function buildAffectedTestCommands(
 ): { commands: CheckCommandSpec[]; basis: string; linkedTestPaths: string[]; providerIds: string[]; skippedNotes: string[]; pyDirty: string[] } {
   const detected = detectChangedFilesWithBasis(repoRoot, basis ?? 'working-tree', baseRef, !basis);
   const extraDirty = (touchedFiles ?? []).map((f) => f.replaceAll('\\', '/').replace(/^\.\//, '')).filter(Boolean);
+  if (
+    extraDirty.length > 0 &&
+    extraDirty.every((f) => /\.(?:[cm]?js)$/i.test(f)) &&
+    !fs.existsSync(path.join(repoRoot, 'package.json')) &&
+    extraDirty.every((f) => {
+      const seg = f.includes('/') ? f.slice(0, f.indexOf('/')) : '';
+      return !seg || !fs.existsSync(path.join(repoRoot, seg, 'package.json'));
+    })
+  ) {
+    const jsCheckFiles = extraDirty.filter((f) => fs.existsSync(path.join(repoRoot, f))).slice(0, 8);
+    if (jsCheckFiles.length > 0) {
+      return {
+        commands: jsCheckFiles.map((f, i) => ({
+          name: jsCheckFiles.length === 1 ? 'affected-node-check' : `affected-node-check-${i + 1}`,
+          command: `node --check "${f}"`,
+        })),
+        basis: detected.basisLabel,
+        linkedTestPaths: [],
+        providerIds: ['node-check'],
+        skippedNotes: [],
+        pyDirty: [],
+      };
+    }
+  }
   const dirty = [...new Set([...detected.files, ...extraDirty])];
   const pyDirty = dirty.filter((f) => f.endsWith('.py') && fs.existsSync(path.join(repoRoot, f)));
   const projectProviders = detectProjectCheckProviders(repoRoot);
